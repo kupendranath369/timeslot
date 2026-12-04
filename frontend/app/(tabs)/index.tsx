@@ -212,6 +212,27 @@ export default function Home() {
               </Card>
             )}
 
+            {d.user.role !== "employee" && (
+              <Card
+                testID="home-team-card"
+                onPress={() => router.push("/team")}
+                style={styles.approvals}
+              >
+                <View
+                  style={[styles.icon, { backgroundColor: colors.infoSoft, marginBottom: 0 }]}
+                >
+                  <Ionicons name="people" size={18} color={colors.info} />
+                </View>
+                <View style={{ flex: 1 }}>
+                  <T variant="h3">Team today</T>
+                  <T variant="caption">
+                    Who&apos;s in office, WFH, late or on leave
+                  </T>
+                </View>
+                <Ionicons name="chevron-forward" size={20} color={colors.muted} />
+              </Card>
+            )}
+
             <Animated.View
               entering={FadeInDown.delay(200).duration(350)}
               style={{ gap: spacing.sm }}

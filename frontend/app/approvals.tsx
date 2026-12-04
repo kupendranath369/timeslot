@@ -36,7 +36,7 @@ import { radius, spacing, useTheme } from "@/src/theme";
 type Seg = "leaves" | "regularizations" | "claims" | "to_pay";
 
 export default function Approvals() {
-  const { user } = useAuth();
+  const { user, ready } = useAuth();
   const { colors } = useTheme();
   const insets = useSafeAreaInsets();
   const [seg, setSeg] = useState<Seg>("leaves");
@@ -45,7 +45,8 @@ export default function Approvals() {
     queryFn: () => api<Record<Seg, any[]>>("/approvals"),
     enabled: !!user && user.role !== "employee",
   });
-  if (!user || user.role === "employee") return <Redirect href="/(tabs)" />;
+  if (!ready) return <View style={{ flex: 1, backgroundColor: colors.surface }} />;
+  if (!user || user.role === "employee") return <Redirect href={user ? "/(tabs)" : "/login"} />;
 
   const isHr = user.role === "hr_admin";
   const opts: { key: Seg; label: string }[] = [

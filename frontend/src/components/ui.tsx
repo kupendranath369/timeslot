@@ -155,6 +155,7 @@ export function StatusBadge({ status, testID }: { status: string; testID?: strin
     paid: [colors.infoSoft, colors.info],
     published: [colors.successSoft, colors.success],
     draft: [colors.surfaceTertiary, colors.onSurfaceTertiary],
+    cancelled: [colors.surfaceTertiary, colors.muted],
   };
   const [bg, fg] = m[status] ?? [colors.surfaceTertiary, colors.onSurfaceTertiary];
   return (

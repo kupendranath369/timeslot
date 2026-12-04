@@ -7,6 +7,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { api } from "@/src/api";
 import { MonthGrid, MonthNav } from "@/src/components/calendar";
+import { CancelRequestButton } from "@/src/components/CancelRequestButton";
 import { RegularizeSheet } from "@/src/components/RegularizeSheet";
 import {
   Button,
@@ -200,7 +201,7 @@ export default function Attendance() {
             { key: "log", label: "Daily log" },
             {
               key: "requests",
-              label: `My requests${regs.data?.length ? ` (${regs.data.length})` : ""}`,
+              label: `My requests${regs.data?.filter((r) => r.status === "pending").length ? ` (${regs.data.filter((r) => r.status === "pending").length})` : ""}`,
             },
           ]}
         />
@@ -286,6 +287,9 @@ export default function Attendance() {
                       {r.comment}
                     </T>
                   </View>
+                )}
+                {r.status === "pending" && (
+                  <CancelRequestButton kind="regularization" id={r.id} />
                 )}
               </Card>
             ))}

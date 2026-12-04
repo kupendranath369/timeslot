@@ -91,11 +91,20 @@ export default function Profile() {
                 testID="profile-approvals-link"
               />
             )}
+            {canApprove && (
+              <MenuRow
+                icon="people-outline"
+                label="Team today"
+                sub="Who's in office, WFH, late or on leave"
+                onPress={() => router.push("/team")}
+                testID="profile-team-link"
+              />
+            )}
             {user.role === "hr_admin" && (
               <MenuRow
                 icon="settings-outline"
                 label="HR admin console"
-                sub="Employees, offices, posts, payroll"
+                sub="Employees, offices, holidays, posts, payroll"
                 onPress={() => router.push("/admin")}
                 testID="profile-admin-link"
               />

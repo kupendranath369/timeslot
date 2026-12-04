@@ -35,6 +35,7 @@ function AppStack() {
         <Stack.Screen name="profile" />
         <Stack.Screen name="approvals" />
         <Stack.Screen name="admin" />
+        <Stack.Screen name="team" />
       </Stack>
     </>
   );

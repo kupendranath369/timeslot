@@ -13,6 +13,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { api } from "@/src/api";
 import { ApplyLeaveSheet } from "@/src/components/ApplyLeaveSheet";
+import { CancelRequestButton } from "@/src/components/CancelRequestButton";
 import {
   Card,
   ChipRow,
@@ -29,7 +30,7 @@ import { font, radius, spacing, useTheme } from "@/src/theme";
 
 import { useDashboard } from "@/src/hooks";
 
-type Filter = "all" | "pending" | "approved" | "rejected";
+type Filter = "all" | "pending" | "approved" | "rejected" | "cancelled";
 const ANNUAL = { casual: 12, sick: 10, earned: 18 };
 
 export default function Leaves() {
@@ -140,6 +141,7 @@ export default function Leaves() {
                 { key: "pending", label: "Pending" },
                 { key: "approved", label: "Approved" },
                 { key: "rejected", label: "Rejected" },
+                { key: "cancelled", label: "Cancelled" },
               ]}
             />
 
@@ -187,6 +189,9 @@ export default function Leaves() {
                           {l.comment}
                         </T>
                       </View>
+                    )}
+                    {l.status === "pending" && (
+                      <CancelRequestButton kind="leave" id={l.id} />
                     )}
                   </Card>
                 ))}

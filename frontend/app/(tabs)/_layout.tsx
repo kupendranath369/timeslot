@@ -9,8 +9,9 @@ import { usesNativeTabs } from "@/src/navigation";
 import { font, useTheme } from "@/src/theme";
 
 export default function TabsLayout() {
-  const { user } = useAuth();
+  const { user, ready } = useAuth();
   const { colors, scheme } = useTheme();
+  if (!ready) return null;
   if (!user) return <Redirect href="/login" />;
 
   if (usesNativeTabs) {

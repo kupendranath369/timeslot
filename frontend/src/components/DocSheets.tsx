@@ -1,3 +1,5 @@
+import { File, Paths } from "expo-file-system";
+import * as MailComposer from "expo-mail-composer";
 import * as Print from "expo-print";
 import * as Sharing from "expo-sharing";
 import { useState } from "react";
@@ -57,44 +59,120 @@ function docHtml(d: Doc) {
   <div style="color:#8E8E93;font-size:12px">Time Mark Technologies Pvt. Ltd. · ${d.category}</div><p style="white-space:pre-wrap;line-height:1.6;font-size:14px">${d.body}</p></body></html>`;
 }
 
-async function exportPdf(html: string, name: string) {
+type PdfAction = "print" | "share" | "email";
+
+// Render the HTML to a PDF with a readable file name (e.g. Payslip-November-2026.pdf).
+async function namedPdf(html: string, fileName: string) {
+  const { uri } = await Print.printToFileAsync({ html });
+  try {
+    const dest = new File(Paths.cache, fileName);
+    if (dest.exists) dest.delete();
+    new File(uri).copy(dest);
+    return dest.uri;
+  } catch {
+    return uri;
+  }
+}
+
+async function runPdf(action: PdfAction, html: string, fileName: string, title: string): Promise<"web-fallback" | void> {
   if (Platform.OS === "web") {
+    await Print.printAsync({ html });
+    return action === "print" ? undefined : "web-fallback";
+  }
+  if (action === "print") {
     await Print.printAsync({ html });
     return;
   }
-  const { uri } = await Print.printToFileAsync({ html });
-  if (await Sharing.isAvailableAsync()) await Sharing.shareAsync(uri, { mimeType: "application/pdf", dialogTitle: name, UTI: "com.adobe.pdf" });
+  const uri = await namedPdf(html, fileName);
+  if (action === "email" && (await MailComposer.isAvailableAsync())) {
+    await MailComposer.composeAsync({
+      subject: `${title} – Time Mark`,
+      body: `Hi,\n\nPlease find attached my ${title}.\n\nRegards`,
+      attachments: [uri],
+    });
+    return;
+  }
+  if (await Sharing.isAvailableAsync()) await Sharing.shareAsync(uri, { mimeType: "application/pdf", dialogTitle: title, UTI: "com.adobe.pdf" });
   else await Print.printAsync({ uri });
 }
 
 function usePdf() {
   const toast = useToast();
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState<PdfAction | null>(null);
   return {
     busy,
-    run: async (html: string, name: string) => {
-      setBusy(true);
+    run: async (action: PdfAction, html: string, fileName: string, title: string) => {
+      setBusy(action);
       try {
-        await exportPdf(html, name);
+        const r = await runPdf(action, html, fileName, title);
+        if (r === "web-fallback") toast("Sharing to WhatsApp or email works in the mobile app. Use Save as PDF here.", "info");
       } catch {
         toast("Couldn't create the PDF. Please try again.", "error");
       } finally {
-        setBusy(false);
+        setBusy(null);
       }
     },
   };
 }
 
+function PdfActions({ html, fileName, title, testID }: { html: string; fileName: string; title: string; testID: string }) {
+  const pdf = usePdf();
+  return (
+    <View style={{ gap: spacing.sm }}>
+      <View style={{ flexDirection: "row", gap: spacing.sm }}>
+        <Button
+          testID={`${testID}-share-button`}
+          variant="secondary"
+          icon="logo-whatsapp"
+          title="Share"
+          loading={pdf.busy === "share"}
+          disabled={!!pdf.busy}
+          onPress={() => pdf.run("share", html, fileName, title)}
+          style={{ flex: 1 }}
+        />
+        <Button
+          testID={`${testID}-email-button`}
+          variant="secondary"
+          icon="mail-outline"
+          title="Email"
+          loading={pdf.busy === "email"}
+          disabled={!!pdf.busy}
+          onPress={() => pdf.run("email", html, fileName, title)}
+          style={{ flex: 1 }}
+        />
+      </View>
+      <Button
+        testID={`${testID}-download-button`}
+        title="Download / Print PDF"
+        icon="download-outline"
+        loading={pdf.busy === "print"}
+        disabled={!!pdf.busy}
+        onPress={() => pdf.run("print", html, fileName, title)}
+      />
+    </View>
+  );
+}
+
+const safeName = (s: string) => s.replace(/[^A-Za-z0-9]+/g, "-").replace(/^-|-$/g, "");
+
 export function PayslipSheet({ slip, onClose }: { slip: Payslip | null; onClose: () => void }) {
   const { colors } = useTheme();
-  const pdf = usePdf();
   return (
     <Sheet
       visible={!!slip}
       onClose={onClose}
       title={slip?.month_label ?? "Payslip"}
       testID="payslip-sheet"
-      footer={<Button testID="payslip-download-button" title="Download / Print PDF" icon="download-outline" loading={pdf.busy} onPress={() => slip && pdf.run(payslipHtml(slip), `Payslip ${slip.month_label}`)} />}
+      footer={
+        slip && (
+          <PdfActions
+            testID="payslip"
+            html={payslipHtml(slip)}
+            fileName={`Payslip-${safeName(slip.month_label)}-${slip.employee_code}.pdf`}
+            title={`payslip for ${slip.month_label}`}
+          />
+        )
+      }
     >
       {slip && (
         <>
@@ -149,14 +227,13 @@ function Section({ title, items, total, totalLabel, negative }: { title: string;
 }
 
 export function DocumentSheet({ doc, onClose }: { doc: Doc | null; onClose: () => void }) {
-  const pdf = usePdf();
   return (
     <Sheet
       visible={!!doc}
       onClose={onClose}
       title={doc?.title ?? "Document"}
       testID="document-sheet"
-      footer={<Button testID="document-download-button" title="Download / Print PDF" icon="download-outline" loading={pdf.busy} onPress={() => doc && pdf.run(docHtml(doc), doc.title)} />}
+      footer={doc && <PdfActions testID="document" html={docHtml(doc)} fileName={`${safeName(doc.title)}.pdf`} title={doc.title} />}
     >
       <T variant="label">{doc?.category}</T>
       <T variant="body" style={{ lineHeight: 22 }}>

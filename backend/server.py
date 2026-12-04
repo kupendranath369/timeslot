@@ -46,6 +46,7 @@ INDEXES: dict[str, list[IndexModel]] = {
     "claims": [IndexModel([("user_id", ASCENDING), ("created_at", DESCENDING)], name="user_created"), IndexModel([("approver_id", ASCENDING), ("status", ASCENDING)], name="approver_status")],
     "payslips": [IndexModel([("user_id", ASCENDING), ("month", DESCENDING)], name="user_month", unique=True)],
     "announcements": [IndexModel([("created_at", DESCENDING)], name="created_desc")],
+    "holidays": [IndexModel([("date", ASCENDING)], name="date"), IndexModel([("id", ASCENDING)], name="id", unique=True)],
     "files": [IndexModel([("storage_path", ASCENDING)], name="storage_path", unique=True)],
 }
 
@@ -126,14 +127,14 @@ HOLIDAYS = {
 }
 
 
-def is_off_day(d: date) -> bool:
-    return d.weekday() >= 5 or d.isoformat() in HOLIDAYS
+def is_off_day(d: date, hol: Optional[dict] = None) -> bool:
+    return d.weekday() >= 5 or d.isoformat() in (HOLIDAYS if hol is None else hol)
 
 
-def business_days(start: date, end: date) -> float:
+def business_days(start: date, end: date, hol: Optional[dict] = None) -> float:
     n, d = 0, start
     while d <= end:
-        if not is_off_day(d):
+        if not is_off_day(d, hol):
             n += 1
         d += timedelta(days=1)
     return float(n)
@@ -210,6 +211,11 @@ async def approver_for(user: dict) -> str:
 async def user_names(ids: list[str]) -> dict:
     docs = await db.users.find({"id": {"$in": list(set(ids))}}, {"_id": 0, "id": 1, "name": 1, "designation": 1}).to_list(500)
     return {d["id"]: d for d in docs}
+
+
+async def holiday_map(office_id: Optional[str]) -> dict:
+    docs = await db.holidays.find({"$or": [{"office_ids": []}, {"office_ids": office_id}]}, NO_ID).to_list(500)
+    return {d["date"]: d["name"] for d in docs}
 
 
 # ---------------------------------------------------------------- models
@@ -294,6 +300,12 @@ class ShiftUpdate(BaseModel):
     shift_start: str = Field(..., pattern=r"^\d{2}:\d{2}$")
     shift_end: str = Field(..., pattern=r"^\d{2}:\d{2}$")
     grace_minutes: int = Field(15, ge=0, le=120)
+
+
+class HolidayIn(BaseModel):
+    date: str = Field(..., pattern=r"^\d{4}-\d{2}-\d{2}$")
+    name: str = Field(..., min_length=2, max_length=60)
+    office_ids: List[str] = []  # empty = all offices
 
 
 class PayrollIn(BaseModel):
@@ -435,6 +447,7 @@ async def attendance_month(month: str = Query(..., pattern=r"^\d{4}-\d{2}$"), us
             leave_days.add(d.isoformat())
             d += timedelta(days=1)
     today = today_ist()
+    hol = await holiday_map(user.get("office_id"))
     joined = user.get("joining_date") or "2000-01-01"
     days, counts = [], {"present": 0, "late": 0, "wfh": 0, "absent": 0, "leave": 0, "holiday": 0}
     d = first
@@ -442,7 +455,7 @@ async def attendance_month(month: str = Query(..., pattern=r"^\d{4}-\d{2}$"), us
         k = d.isoformat()
         if k in by:
             st = by[k]["status"]
-        elif is_off_day(d):
+        elif is_off_day(d, hol):
             st = "holiday"
         elif k in leave_days:
             st = "leave"
@@ -452,7 +465,7 @@ async def attendance_month(month: str = Query(..., pattern=r"^\d{4}-\d{2}$"), us
             st = "none"
         if st in counts:
             counts[st] += 1
-        days.append({"date": k, "status": st, "holiday": HOLIDAYS.get(k)})
+        days.append({"date": k, "status": st, "holiday": hol.get(k)})
         d += timedelta(days=1)
     logs = sorted(recs, key=lambda r: r["date"], reverse=True)
     total_hours = round(sum(r.get("hours") or 0 for r in recs), 1)
@@ -489,8 +502,9 @@ async def apply_leave(body: LeaveIn, user: dict = Depends(current_user)):
         raise HTTPException(400, "End date must be on or after start date")
     if body.half_day and f != t:
         raise HTTPException(400, "Half-day leave must be for a single date")
-    days = 0.5 if body.half_day else business_days(f, t)
-    if body.half_day and is_off_day(f):
+    hol = await holiday_map(user.get("office_id"))
+    days = 0.5 if body.half_day else business_days(f, t, hol)
+    if body.half_day and is_off_day(f, hol):
         days = 0
     if days <= 0:
         raise HTTPException(400, "Selected dates fall on weekends or holidays")
@@ -518,7 +532,8 @@ async def leave_preview(from_date: str, to_date: str, half_day: bool = False, us
     f, t = parse_date(from_date), parse_date(to_date)
     if t < f:
         return {"days": 0}
-    return {"days": (0.5 if not is_off_day(f) else 0) if half_day else business_days(f, t)}
+    hol = await holiday_map(user.get("office_id"))
+    return {"days": (0.5 if not is_off_day(f, hol) else 0) if half_day else business_days(f, t, hol)}
 
 
 # ---------------------------------------------------------------- payslips & documents
@@ -714,6 +729,125 @@ async def decide(kind: Literal["leave", "regularization", "claim"], item_id: str
         update["$push"] = {"timeline": {"status": status, "at": now_utc().isoformat()}}
     await coll.update_one({"id": item_id}, update)
     return {"ok": True, "status": status}
+
+
+# ---------------------------------------------------------------- cancel own requests
+
+
+@api.post("/requests/{kind}/{item_id}/cancel")
+async def cancel_request(kind: Literal["leave", "regularization", "claim"], item_id: str, user: dict = Depends(current_user)):
+    coll = db[COLL[kind]]
+    item = await coll.find_one({"id": item_id, "user_id": user["id"]}, NO_ID)
+    if not item:
+        raise HTTPException(404, "Request not found")
+    if item["status"] != "pending":
+        raise HTTPException(400, "Only pending requests can be cancelled")
+    n = now_utc().isoformat()
+    update = {"$set": {"status": "cancelled", "cancelled_at": n}}
+    if kind == "claim":
+        update["$push"] = {"timeline": {"status": "cancelled", "at": n}}
+    await coll.update_one({"id": item_id}, update)
+    return {"ok": True, "status": "cancelled"}
+
+
+# ---------------------------------------------------------------- team board
+
+
+@api.get("/team/today")
+async def team_today(user: dict = Depends(require_roles("manager", "hr_admin"))):
+    q = {"active": True, "id": {"$ne": user["id"]}}
+    if user["role"] == "manager":
+        q["manager_id"] = user["id"]
+    members = await db.users.find(q, {"_id": 0, "password_hash": 0}).sort("name", 1).to_list(1000)
+    ids = [m["id"] for m in members]
+    t = today_ist()
+    tk = t.isoformat()
+    recs = {r["user_id"]: r for r in await db.attendance.find({"user_id": {"$in": ids}, "date": tk}, NO_ID).to_list(1000)}
+    leaves = {l["user_id"]: l for l in await db.leaves.find({"user_id": {"$in": ids}, "status": "approved", "from_date": {"$lte": tk}, "to_date": {"$gte": tk}}, NO_ID).to_list(1000)}
+    offices = {o["id"]: o for o in await db.offices.find({}, NO_ID).to_list(20)}
+    hol_cache: dict = {}
+    counts = {"in_office": 0, "wfh": 0, "late": 0, "on_leave": 0, "not_in": 0, "off": 0}
+    out = []
+    for m in members:
+        r, lv = recs.get(m["id"]), leaves.get(m["id"])
+        oid = m.get("office_id")
+        if oid not in hol_cache:
+            hol_cache[oid] = await holiday_map(oid)
+        if r:
+            status = "wfh" if r.get("mode") == "wfh" else ("late" if r.get("status") == "late" else "in_office")
+        elif lv:
+            status = "on_leave"
+        elif is_off_day(t, hol_cache[oid]):
+            status = "off"
+        else:
+            status = "not_in"
+        counts[status] += 1
+        out.append({
+            "id": m["id"], "name": m["name"], "email": m["email"], "designation": m.get("designation", ""),
+            "office": offices.get(oid, {}).get("city", ""), "status": status,
+            "punch_in": r.get("punch_in") if r else None, "punch_out": r.get("punch_out") if r else None,
+            "hours": r.get("hours", 0) if r else 0, "leave_type": lv.get("leave_type") if lv else None,
+            "leave_to": lv.get("to_date") if lv else None, "holiday": hol_cache[oid].get(tk),
+        })
+    return {"date": tk, "counts": counts, "members": out}
+
+
+# ---------------------------------------------------------------- holidays
+
+
+@api.get("/holidays")
+async def list_holidays(year: Optional[int] = None, all_offices: bool = False, user: dict = Depends(current_user)):
+    y = year or today_ist().year
+    q: dict = {"date": {"$gte": f"{y}-01-01", "$lte": f"{y}-12-31"}}
+    if not (all_offices and user["role"] == "hr_admin"):
+        q["$or"] = [{"office_ids": []}, {"office_ids": user.get("office_id")}]
+    return await db.holidays.find(q, NO_ID).sort("date", 1).to_list(500)
+
+
+async def _validate_offices(ids: List[str]):
+    if ids:
+        found = await db.offices.count_documents({"id": {"$in": ids}})
+        if found != len(set(ids)):
+            raise HTTPException(400, "Unknown office selected")
+
+
+async def _check_duplicate(body: HolidayIn, exclude: Optional[str] = None):
+    q: dict = {"date": body.date}
+    if exclude:
+        q["id"] = {"$ne": exclude}
+    if body.office_ids:
+        q["$or"] = [{"office_ids": []}, {"office_ids": {"$in": body.office_ids}}]
+    if await db.holidays.find_one(q):
+        raise HTTPException(400, "A holiday already exists on this date for the selected office(s)")
+
+
+@api.post("/admin/holidays")
+async def create_holiday(body: HolidayIn, user: dict = Depends(require_roles("hr_admin"))):
+    parse_date(body.date)
+    await _validate_offices(body.office_ids)
+    await _check_duplicate(body)
+    doc = {"id": new_id(), **body.model_dump(), "created_at": now_utc().isoformat()}
+    await db.holidays.insert_one(dict(doc))
+    return {k: v for k, v in doc.items() if k != "_id"}
+
+
+@api.put("/admin/holidays/{hid}")
+async def update_holiday(hid: str, body: HolidayIn, user: dict = Depends(require_roles("hr_admin"))):
+    parse_date(body.date)
+    await _validate_offices(body.office_ids)
+    await _check_duplicate(body, hid)
+    res = await db.holidays.update_one({"id": hid}, {"$set": body.model_dump()})
+    if not res.matched_count:
+        raise HTTPException(404, "Holiday not found")
+    return await db.holidays.find_one({"id": hid}, NO_ID)
+
+
+@api.delete("/admin/holidays/{hid}")
+async def delete_holiday(hid: str, user: dict = Depends(require_roles("hr_admin"))):
+    res = await db.holidays.delete_one({"id": hid})
+    if not res.deleted_count:
+        raise HTTPException(404, "Holiday not found")
+    return {"ok": True}
 
 
 # ---------------------------------------------------------------- announcements
@@ -930,6 +1064,17 @@ async def seed():
     await db.meta.insert_one({"id": "seed_v1", "at": now_utc().isoformat()})
 
 
+async def seed_holidays():
+    if await db.meta.find_one({"id": "holidays_v1"}):
+        return
+    for k, name in HOLIDAYS.items():
+        await db.holidays.update_one({"date": k, "office_ids": []}, {"$setOnInsert": {"id": new_id(), "date": k, "name": name, "office_ids": [], "created_at": now_utc().isoformat()}}, upsert=True)
+    extra = [("2026-09-14", "Ganesh Chaturthi", ["bom"]), ("2026-11-01", "Karnataka Rajyotsava", ["blr"]), ("2026-03-14", "Holi (Delhi NCR)", ["del"])]
+    for k, name, offs in extra:
+        await db.holidays.update_one({"date": k, "name": name}, {"$setOnInsert": {"id": new_id(), "date": k, "name": name, "office_ids": offs, "created_at": now_utc().isoformat()}}, upsert=True)
+    await db.meta.insert_one({"id": "holidays_v1", "at": now_utc().isoformat()})
+
+
 app.include_router(api)
 
 app.add_middleware(CORSMiddleware, allow_credentials=False, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
@@ -940,6 +1085,7 @@ async def startup():
     app.state.index_task = asyncio.create_task(ensure_indexes())
     try:
         await seed()
+        await seed_holidays()
     except Exception as exc:
         logger.exception("seed failed: %s", exc)
     try:

@@ -9,6 +9,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { api } from "@/src/api";
 import { useAuth, User } from "@/src/auth";
+import { HolidaysAdmin } from "@/src/components/HolidaysAdmin";
 import { StackHeader } from "@/src/components/StackHeader";
 import {
   Avatar,
@@ -26,14 +27,15 @@ import { fmtShort, inr, roleLabel } from "@/src/format";
 import { useToast } from "@/src/toast";
 import { radius, spacing, useTheme } from "@/src/theme";
 
-type Seg = "people" | "offices" | "posts" | "payroll";
+type Seg = "people" | "offices" | "holidays" | "posts" | "payroll";
 
 export default function Admin() {
-  const { user } = useAuth();
+  const { user, ready } = useAuth();
   const { colors } = useTheme();
   const insets = useSafeAreaInsets();
   const [seg, setSeg] = useState<Seg>("people");
-  if (!user || user.role !== "hr_admin") return <Redirect href="/(tabs)" />;
+  if (!ready) return <View style={{ flex: 1, backgroundColor: colors.surface }} />;
+  if (!user || user.role !== "hr_admin") return <Redirect href={user ? "/(tabs)" : "/login"} />;
   return (
     <View
       style={{ flex: 1, backgroundColor: colors.surface }}
@@ -48,6 +50,7 @@ export default function Admin() {
           options={[
             { key: "people", label: "People" },
             { key: "offices", label: "Offices" },
+            { key: "holidays", label: "Holidays" },
             { key: "posts", label: "Posts" },
             { key: "payroll", label: "Payroll" },
           ]}
@@ -65,6 +68,7 @@ export default function Admin() {
       >
         {seg === "people" && <People />}
         {seg === "offices" && <Offices />}
+        {seg === "holidays" && <HolidaysAdmin />}
         {seg === "posts" && <Posts />}
         {seg === "payroll" && <Payroll />}
       </KeyboardAwareScrollView>

@@ -21,7 +21,13 @@ Cloud storage for receipts (Emergent Object Storage) · Real PDF + on-screen pre
 - HR admin: employees add/edit, office geofences, shift timings, announcements, payroll generate/publish
 - Tested: iteration_1 — backend 17/17, frontend flows pass; date-picker overlap fixed after.
 
+## Iteration 2 (Dec 2026)
+- Team today board (/team) for managers (direct reports) & HR (everyone): in office / WFH / late / on leave / not in / holiday, filters, auto-refresh
+- Cancel own pending leave / regularization / claim (POST /api/requests/{kind}/{id}/cancel), Cancelled badge + filter
+- Holiday calendar per office (holidays collection, HR CRUD in admin "Holidays" tab) driving attendance calendar, leave day counts and team board
+- Payslip & document PDF Share (native share sheet → WhatsApp etc.) and Email (mail composer with attachment); web falls back to print
+- Tested: iteration_2 backend 11/11, frontend pass; follow-up fixes (holiday chip, auth-ready guards, duplicate holiday check)
+
 ## Backlog
-- P1: Cancel own pending requests; delete announcements; holiday calendar management by HR
-- P1: Team attendance overview for managers
+- P1: Delete/edit announcements; confirmation before destructive actions
 - P2: Split admin.tsx; leave accrual automation; CSV export of payroll

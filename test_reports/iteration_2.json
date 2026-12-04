@@ -1,0 +1,45 @@
+{
+  "summary": "Iteration 2 tested 4 new features: Team board, Cancel requests, Holiday calendar and Payslip share. Backend: 11/11 pytest pass, covering /team/today RBAC and counts, cancelling all 3 request kinds (owner only, pending only, claim timeline entry, freed balance and overlap, removed from approvals, cannot be approved after cancel), holiday CRUD RBAC and validation, and the effect of a blr holiday on /attendance/month and /leaves/preview (a holiday moved to Mumbai only no longer affects the Bengaluru user). Frontend at 375x667, all passing: manager home-team-card opens /team with summary counts, 6 filter chips filter correctly, 3 direct reports; HR profile-team-link shows 4 members; employee has no team card. Cancel buttons in Leaves, Attendance 'My requests' and Payslips Claims all work: toast shows, badge becomes Cancelled, button disappears. HR admin Holidays segment: year prev/next, add (name, date picker, office toggle), edit (fields prefilled, office added), delete, all with toasts. Payslip sheet share/email/download buttons all call window.print on web; share and email show the expected info toast. No deprecated Expo packages found. Minor issues listed below.",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {"endpoint": "POST/PUT /api/admin/holidays", "issue": "No duplicate check: HR can add two holidays on the same date for overlapping offices. The holiday_map dict silently keeps one name."}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [
+      {"component": "Team screen summary + filters", "issue": "Status 'off' (weekend/holiday) is left out of the team-summary counts and the team-filter chips (app/team.tsx:70,103). On a weekend or company holiday the summary shows all zeros and there is no chip for the 'Holiday' members.", "testID": "team-summary", "priority": "MEDIUM"},
+      {"component": "Deep-link / page refresh", "issue": "A full reload (or deep link) of /leaves, /admin or /team lands on Home. app/admin.tsx:37 and app/team.tsx:55 redirect when user is null and never check useAuth().ready, so the redirect fires before the session loads.", "testID": "team-screen", "priority": "LOW"},
+      {"component": "Leaves filter chips", "issue": "Filters are All/Pending/Approved/Rejected only; there is no 'Cancelled' chip (app/(tabs)/leaves.tsx:33). Cancelled items only appear under All.", "testID": "leaves filter", "priority": "LOW"}
+    ],
+    "integration_issues": [],
+    "design_issues": [
+      {"screen": "Leaves / Attendance / Claims", "issues": ["CancelRequestButton is 40px tall (below the 44px minimum touch target)", "Cancel runs on one tap with no confirmation, so an accidental tap cannot be undone (spec says one tap, but an Alert confirm or undo toast is advisable)", "Attendance 'My requests (N)' count includes cancelled items"]},
+      {"screen": "Admin > Holidays", "issues": ["Delete holiday runs immediately with no confirmation"]},
+      {"screen": "Team today", "issues": ["Label 'Not in yet' is still shown after shift end (17:30+ IST). Consider 'Absent' or 'No punch' after shift start + grace.", "home-team-card shows only static text; showing live counts there (e.g. '3 in · 1 late') would add value"]}
+    ],
+    "react_native_issues": []
+  },
+  "test_report_links": ["/app/backend/tests/test_iter2_team_cancel_holidays.py", "/app/backend/tests/iter2_ui_fixtures.py", "/app/test_reports/pytest/pytest_iter2.xml"],
+  "action_items": [
+    "Include the 'off' status (label Holiday/Weekly off) in the team.tsx summary counts and the filter chips",
+    "In app/admin.tsx and app/team.tsx, render a loader while !ready (useAuth().ready) before redirecting, so refresh/deep links stay on the page",
+    "Add a 'Cancelled' filter chip to Leaves",
+    "Optional: confirm dialog for cancel request and delete holiday; CancelRequestButton min height 44",
+    "Optional: backend duplicate-holiday guard (same date + overlapping office_ids returns 400)",
+    "Optional: HolidaysAdmin hardcodes OFFICES (src/components/HolidaysAdmin.tsx:14). Fetch them from the offices API so new offices appear."
+  ],
+  "critical_code_review_comments": [
+    "server.py cancel_request: correct owner scope (404 for non-owners) and pending-only guard; decide() rejects non-pending items, so a cancelled request cannot be approved.",
+    "server.py is 1090 lines (>700). Consider splitting into routers (attendance, leaves, pay, admin, holidays).",
+    "HolidaysAdmin OFFICES list is hardcoded on the frontend and duplicates the backend offices collection.",
+    "Seed and business_days default to the HOLIDAYS constant when hol=None (server.py:130,983,1015); only seeding uses that path, which is fine."
+  ],
+  "updated_files": ["/app/backend/tests/test_iter2_team_cancel_holidays.py (new)", "/app/backend/tests/iter2_ui_fixtures.py (new)"],
+  "success_rate": {"backend": "100% (11/11)", "frontend": "100% of requested flows (minor UX issues listed)"},
+  "seed_data_creation": "Created TEST_ records for employee@timemark.in, all now status 'cancelled' (no delete endpoint exists, so they remain): 5 sick leaves (TEST_cancel/TEST_reapply/TEST_full/TEST_after/TEST_ui_cancel), 2 claims (TEST_claim_cancel, TEST_ui_claim), 2 regularizations on 3 Dec (TEST_reg_cancel, TEST_ui_reg). They do not affect balances. All test holidays were deleted (verified none left). Seed data was not modified.",
+  "retest_needed": false,
+  "should_main_agent_self_test": true,
+  "context_for_next_testing_agent": "The bottom tab testIDs are tab-home/tab-attendance/tab-leaves/tab-payslips. page.goto to a deep route redirects to Home, so navigate by tapping tabs or header-profile-button > profile-admin-link / profile-team-link. Segments: attendance-segment-requests, pay-segment-claims, admin-segment-holidays. DateField day testID: {testID}-grid-day-YYYY-MM-DD. Run iter2_ui_fixtures.py to create fresh pending TEST_ items for the cancel UI tests.",
+  "rca_of_issue": "Deep-link reload redirect: AuthProvider loads the token asynchronously. On first render user is null, and admin.tsx/team.tsx immediately return <Redirect href='/(tabs)'> without waiting for ready. Fix: if (!ready) return loader."
+}

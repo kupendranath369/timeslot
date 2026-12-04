@@ -12,6 +12,7 @@ import {
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { api, authHeaders, fileUrl } from "@/src/api";
+import { CancelRequestButton } from "@/src/components/CancelRequestButton";
 import { ClaimSheet } from "@/src/components/ClaimSheet";
 import {
   Doc,
@@ -225,6 +226,9 @@ export default function Pay() {
                 </View>
                 <Tracker status={c.status} />
                 {!!c.comment && <T variant="caption">“{c.comment}”</T>}
+                {c.status === "pending" && (
+                  <CancelRequestButton kind="claim" id={c.id} />
+                )}
               </Card>
             ))
           ) : (
@@ -309,12 +313,16 @@ export default function Pay() {
 
 function Tracker({ status }: { status: string }) {
   const { colors } = useTheme();
-  if (status === "rejected")
+  if (status === "rejected" || status === "cancelled")
     return (
       <View style={styles.tracker}>
-        <Ionicons name="close-circle" size={16} color={colors.error} />
-        <T variant="caption" color="error">
-          Rejected by manager
+        <Ionicons
+          name="close-circle"
+          size={16}
+          color={status === "rejected" ? colors.error : colors.muted}
+        />
+        <T variant="caption" color={status === "rejected" ? "error" : "muted"}>
+          {status === "rejected" ? "Rejected by manager" : "Cancelled by you"}
         </T>
       </View>
     );

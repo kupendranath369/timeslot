@@ -63,7 +63,8 @@
           "photosPermission": "Attach receipt photos to expense claims",
           "cameraPermission": "Snap expense receipts for quick claims"
         }
-      ]
+      ],
+      "expo-mail-composer"
     ],
     "experiments": {
       "typedRoutes": true
