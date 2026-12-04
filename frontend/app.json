@@ -1,6 +1,6 @@
 {
   "expo": {
-    "name": "frontend",
+    "name": "Time Mark",
     "slug": "frontend",
     "version": "1.0.0",
     "orientation": "portrait",
@@ -9,14 +9,24 @@
     "userInterfaceStyle": "automatic",
     "ios": {
       "supportsTablet": true,
-      "bundleIdentifier": "com.emergent.esshrms.m31v84"
+      "bundleIdentifier": "com.emergent.esshrms.m31v84",
+      "infoPlist": {
+        "NSLocationWhenInUseUsageDescription": "Verify you're at the office when punching in",
+        "NSCameraUsageDescription": "Snap expense receipts for quick claims",
+        "NSPhotoLibraryUsageDescription": "Attach receipt photos to expense claims"
+      }
     },
     "android": {
       "adaptiveIcon": {
         "foregroundImage": "./assets/images/adaptive-icon.png",
         "backgroundColor": "#000000"
       },
-      "package": "com.emergent.esshrms.m31v84"
+      "package": "com.emergent.esshrms.m31v84",
+      "permissions": [
+        "ACCESS_FINE_LOCATION",
+        "ACCESS_COARSE_LOCATION",
+        "CAMERA"
+      ]
     },
     "web": {
       "bundler": "metro",
@@ -38,7 +48,22 @@
       "expo-image",
       "expo-secure-store",
       "expo-web-browser",
-      "expo-status-bar"
+      "expo-status-bar",
+      "@react-native-vector-icons/ionicons",
+      "expo-sharing",
+      [
+        "expo-location",
+        {
+          "locationWhenInUsePermission": "Verify you're at the office when punching in"
+        }
+      ],
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Attach receipt photos to expense claims",
+          "cameraPermission": "Snap expense receipts for quick claims"
+        }
+      ]
     ],
     "experiments": {
       "typedRoutes": true

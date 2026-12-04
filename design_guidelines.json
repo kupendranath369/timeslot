@@ -1,0 +1,272 @@
+{
+  "app_name": "Time Mark",
+  "personality": "1 iOS-Native Clean",
+  "personality_one_liner": "A fast, crisp, and zero-clutter workspace that prioritizes instant legibility and frictionless task completion.",
+  "color": {
+    "surface": {
+      "light": "#FFFFFF",
+      "dark": "#000000"
+    },
+    "onSurface": {
+      "light": "#1C1C1E",
+      "dark": "#F2F2F7"
+    },
+    "surfaceSecondary": {
+      "light": "#F2F2F7",
+      "dark": "#1C1C1E"
+    },
+    "onSurfaceSecondary": {
+      "light": "#1C1C1E",
+      "dark": "#FFFFFF"
+    },
+    "surfaceTertiary": {
+      "light": "#E5E5EA",
+      "dark": "#2C2C2E"
+    },
+    "onSurfaceTertiary": {
+      "light": "#3A3A3C",
+      "dark": "#EBEBF5"
+    },
+    "surfaceInverse": {
+      "light": "#1C1C1E",
+      "dark": "#F2F2F7"
+    },
+    "onSurfaceInverse": {
+      "light": "#FFFFFF",
+      "dark": "#1C1C1E"
+    },
+    "brand": {
+      "light": "#1B4332",
+      "dark": "#2D6A4F"
+    },
+    "onBrand": {
+      "light": "#FFFFFF",
+      "dark": "#FFFFFF"
+    },
+    "brandPrimary": {
+      "light": "#1B4332",
+      "dark": "#2D6A4F"
+    },
+    "onBrandPrimary": {
+      "light": "#FFFFFF",
+      "dark": "#FFFFFF"
+    },
+    "brandSecondary": {
+      "light": "#40916C",
+      "dark": "#52B788"
+    },
+    "onBrandSecondary": {
+      "light": "#FFFFFF",
+      "dark": "#000000"
+    },
+    "brandTertiary": {
+      "light": "#D8F3DC",
+      "dark": "#1B4332"
+    },
+    "onBrandTertiary": {
+      "light": "#081C15",
+      "dark": "#D8F3DC"
+    },
+    "success": {
+      "light": "#34C759",
+      "dark": "#32D74B"
+    },
+    "onSuccess": {
+      "light": "#FFFFFF",
+      "dark": "#000000"
+    },
+    "warning": {
+      "light": "#FF9500",
+      "dark": "#FF9F0A"
+    },
+    "onWarning": {
+      "light": "#FFFFFF",
+      "dark": "#000000"
+    },
+    "error": {
+      "light": "#FF3B30",
+      "dark": "#FF453A"
+    },
+    "onError": {
+      "light": "#FFFFFF",
+      "dark": "#000000"
+    },
+    "info": {
+      "light": "#007AFF",
+      "dark": "#0A84FF"
+    },
+    "onInfo": {
+      "light": "#FFFFFF",
+      "dark": "#FFFFFF"
+    },
+    "muted": {
+      "light": "#8E8E93",
+      "dark": "#98989D"
+    },
+    "border": {
+      "light": "#C6C6C8",
+      "dark": "#38383A"
+    },
+    "borderStrong": {
+      "light": "#8E8E93",
+      "dark": "#636366"
+    },
+    "divider": {
+      "light": "#E5E5EA",
+      "dark": "#38383A"
+    }
+  },
+  "typography": {
+    "displayFontFamily": "Geist",
+    "textFontFamily": "Geist",
+    "scale": {
+      "sm": 12,
+      "base": 14,
+      "lg": 16,
+      "xl": 20,
+      "2xl": 24
+    }
+  },
+  "spacing": {
+    "rule": "Generous iOS-native padding. Use md (12) or lg (16) inner padding for cards. Screen edge padding must be lg (16).",
+    "xs": 4,
+    "sm": 8,
+    "md": 12,
+    "lg": 16,
+    "xl": 24,
+    "2xl": 32,
+    "3xl": 48
+  },
+  "radius_tokens": {
+    "sm": 6,
+    "md": 12,
+    "lg": 20,
+    "pill": 999
+  },
+  "shadow_tier": 1,
+  "navigation": "bottom_tabs",
+  "icon_set": "Ionicons",
+  "glassmorphism": {
+    "enabled": true,
+    "do's": [
+      "Sticky headers over scrolling content",
+      "Bottom tab bar background",
+      "Bottom sheet drag handles/headers"
+    ],
+    "dont's": [
+      "Never blur list rows or form inputs",
+      "Never stack more than 2 blur surfaces per screen"
+    ]
+  },
+  "platform_libraries": {
+    "glass": {
+      "ios": "expo-glass-effect",
+      "android": "expo-blur",
+      "low_end_android_fallback": "solid surfaceSecondary"
+    },
+    "image": "expo-image",
+    "blur": "expo-blur",
+    "bottom_sheet": "@gorhom/bottom-sheet",
+    "animation": "react-native-reanimated",
+    "gesture": "react-native-gesture-handler"
+  },
+  "screens": [
+    {
+      "name": "Login",
+      "purpose": "Secure authentication with quick-login switcher for the 3 demo accounts (Employee, Manager, HR).",
+      "states": {
+        "loading": "Spinner on the login button, dimming the rest of the form.",
+        "empty": "N/A",
+        "error": "Inline red text below the input field and a toast notification."
+      },
+      "layout": "Clean, distraction-free screen. Centered Time Mark logo. Input fields with labels above. A bottom sheet or grid for quick-login demo accounts."
+    },
+    {
+      "name": "Home",
+      "purpose": "Primary dashboard providing immediate access to punching in/out and viewing critical balances.",
+      "states": {
+        "loading": "Skeleton blocks matching the exact dimensions of the punch card and leave balance cards.",
+        "empty": "N/A",
+        "error": "Card displaying 'Unable to load dashboard' with a subtle 'Retry' button."
+      },
+      "layout": "Greeting text at the top. Prominent 'Punch In/Out' hero card featuring a live shift timer ring and WFH/GPS toggle. Scrollable 2-column grid for Leave Balances (Casual, Sick, Earned). List of pending requests and announcements below."
+    },
+    {
+      "name": "Attendance",
+      "purpose": "Monthly tracking of presence, delays, and regularizations.",
+      "states": {
+        "loading": "Skeleton calendar grid and list.",
+        "empty": "No attendance records found for this month.",
+        "error": "Error loading calendar, pull to refresh."
+      },
+      "layout": "Month picker at the top. Calendar view using strict color-coded dots/highlights (Green Present, Amber Late, Blue WFH, Red Absent, Gray Holiday). Below the calendar, a daily punch log list with a 'Regularize' CTA for anomalies."
+    },
+    {
+      "name": "Leaves",
+      "purpose": "Requesting time off and viewing request history.",
+      "states": {
+        "loading": "Skeletons for leave history cards.",
+        "empty": "No leave requests yet. Illustration with a brief 'Apply for a leave to see it here' message.",
+        "error": "Toast: 'Failed to submit leave request'."
+      },
+      "layout": "Sticky 'Apply Leave' primary CTA at the bottom. The main view is a list of past/upcoming leave requests with status badges (Pending, Approved, Rejected). The Apply form uses a bottom sheet or a dedicated screen."
+    },
+    {
+      "name": "Payslips",
+      "purpose": "Financial document access and expense claims tracking.",
+      "states": {
+        "loading": "Skeleton rows for payslip records.",
+        "empty": "No payslips available for the selected financial year.",
+        "error": "Error fetching documents."
+      },
+      "layout": "Segmented control at the top: 'Payslips' vs 'Reimbursements'. Payslips tab shows a vertical list of months with a download/preview icon. Reimbursements tab shows claims with an 'Upload Receipt' FAB."
+    },
+    {
+      "name": "Approvals (Manager)",
+      "purpose": "Review and action pending team requests.",
+      "states": {
+        "loading": "Skeleton list items.",
+        "empty": "Zero inbox illustration: 'You are all caught up!'",
+        "error": "Toast: 'Unable to process approval'."
+      },
+      "layout": "List of pending requests (leaves, expenses, regularizations). Each card has prominent 'Approve' and 'Reject' buttons. Tapping a card opens a detailed view with a comment field."
+    }
+  ],
+  "images": {
+    "login_hero_bg": {
+      "url": "https://images.unsplash.com/photo-1576731753569-3e93a228048c?crop=entropy&cs=srgb&fm=jpg&ixid=M3w3NDQ2NDN8MHwxfHNlYXJjaHwyfHxtb2Rlcm4lMjBvZmZpY2UlMjBidWlsZGluZyUyMGV4dGVyaW9yJTIwZGF5dGltZXxlbnwwfHx8fDE3OTYzMTg5NTR8MA&ixlib=rb-4.1.0&q=85",
+      "dark": "https://images.unsplash.com/photo-1515263487990-61b07816b324?crop=entropy&cs=srgb&fm=jpg&ixid=M3w3NDQ2NDN8MHwxfHNlYXJjaHw0fHxtb2Rlcm4lMjBvZmZpY2UlMjBidWlsZGluZyUyMGV4dGVyaW9yJTIwZGF5dGltZXxlbnwwfHx8fDE3OTYzMTg5NTR8MA&ixlib=rb-4.1.0&q=85",
+      "alt": "Modern office building exterior for auth background"
+    },
+    "employee_avatar_1": {
+      "url": "https://images.unsplash.com/photo-1580489944761-15a19d654956?crop=entropy&cs=srgb&fm=jpg&ixid=M3w4NjA2MDV8MHwxfHNlYXJjaHwxfHxidXNpbmVzcyUyMHBlcnNvbiUyMHNtaWxpbmclMjBhdmF0YXIlMjBoZWFkc2hvdHxlbnwwfHx8fDE3OTYzMTg5NTR8MA&ixlib=rb-4.1.0&q=85",
+      "alt": "Employee avatar woman smiling"
+    },
+    "employee_avatar_2": {
+      "url": "https://images.unsplash.com/photo-1527980965255-d3b416303d12?crop=entropy&cs=srgb&fm=jpg&ixid=M3w4NjA2MDV8MHwxfHNlYXJjaHw0fHxidXNpbmVzcyUyMHBlcnNvbiUyMHNtaWxpbmclMjBhdmF0YXIlMjBoZWFkc2hvdHxlbnwwfHx8fDE3OTYzMTg5NTR8MA&ixlib=rb-4.1.0&q=85",
+      "alt": "Manager avatar man smiling"
+    },
+    "receipt_placeholder": {
+      "url": "https://images.pexels.com/photos/7680681/pexels-photo-7680681.jpeg?auto=compress&cs=tinysrgb&dpr=2&h=650&w=940",
+      "alt": "Receipt placeholder for expense claims"
+    }
+  },
+  "haptics": {
+    "punch_in": "notificationSuccess",
+    "punch_out": "notificationSuccess",
+    "tab_switch": "selection",
+    "toggle_wfh": "impactLight",
+    "approve_request": "impactMedium",
+    "reject_request": "notificationWarning"
+  },
+  "instructions_to_main_agent": [
+    "Adopt the iOS-Native Clean personality. Prioritize legibility, comfortable padding, and structural simplicity over heavy decorations.",
+    "The primary brand color is a dark Pine Green, providing a stable, professional feel. Ensure contrast ratios on this background are strictly adhered to.",
+    "For the Attendance Calendar and states, use the strictly defined semantic colors: Green for Present, Amber for Late, Blue for WFH, Red for Absent, Gray for Holiday. Map Blue to the 'info' token.",
+    "Implement a 'Gradient Scrim' over the hero office building image if text is placed on top of it (e.g., in the Login or Home header).",
+    "In the Home screen, build a prominent 'Punch In/Out' hero card with a circular progress ring timer representing the shift progression, inspired by Mohammad Azad's Attendance tracking designs found during research.",
+    "Ensure 'Submit' and 'Apply' actions are placed in sticky containers above the keyboard/home indicator, keeping them accessible regardless of scroll position.",
+    "All avatars must use real images (provided in the JSON) when available, falling back to clean initials inside a brandTertiary circle.",
+    "Ensure seamless Dark Mode support out-of-the-box by consuming the provided light/dark token structure. Backgrounds transition to true black/dark slate, while maintaining crisp contrast."
+  ]
+}

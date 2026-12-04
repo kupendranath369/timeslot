@@ -1,0 +1,50 @@
+{
+  "summary": "Iteration 1 (first run). Backend: 17/17 pytest tests pass, plus a manual check of payroll generate (draft). Covered: auth for all 3 demo roles, RBAC, dashboard summary, the punch geofence/WFH/in-out/3rd-call-400 flow, attendance month, regularize validation + duplicate check + approve upsert, leaves (balance check, overlap, half day, preview, approve deducts balance), payslips/documents, upload to object storage + token file download + 403 for other employees, the claim pending->approved->paid timeline, reject with comment, and admin employees/offices/shift/announcements/payroll. Frontend (390x844): quick login and manual login, tab navigation, office punch (location sheet -> 'Demo: simulate office location' -> timer runs -> punch out), manager WFH punch, attendance calendar + month nav + regularize submit, leave apply (day count, half day) + filter chips, claims submit + status tracker, payslip preview sheet, Form 16 document sheet, manager approve with comment / reject, HR admin console segments (People/Offices/Posts/Payroll), HR Payouts segment, Profile dark/light theme and sign out. All of these work. One real UI bug: the DateField calendar popover overlaps the next form fields. No deprecated Expo packages found (no expo-av, expo-barcode-scanner or expo-background-fetch).",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {"endpoint": "GET /api/attendance/month", "issue": "Days before the user's joining_date are marked 'absent'. A TEST employee created today shows Dec 1-3 as Absent (3) in the calendar. server.py:448 should treat d < joining_date as 'none'."},
+      {"endpoint": "POST /api/attendance/punch (punch-out)", "issue": "Office-mode punch-out still requires coordinates inside the geofence (server.py:400-405). An employee who has already left the office cannot punch out, and the location sheet appears again on punch-out. Consider allowing punch-out from anywhere and just recording the coordinates."},
+      {"endpoint": "POST /api/admin/payroll/generate", "issue": "replace_one overwrites existing payslips for a month that is already published. Calling it with publish=false silently unpublishes that month for every employee. Add a guard or confirmation."},
+      {"endpoint": "GET /api/files/{path}", "issue": "Any manager can download any user's receipt. Only the employee role is restricted (server.py:622). Restrict managers to files of their direct reports' claims."},
+      {"endpoint": "Leaves/Claims/Regularizations", "issue": "There is no cancel/withdraw endpoint, so employees cannot cancel a pending request."},
+      {"endpoint": "POST /api/announcements", "issue": "There is no delete or edit endpoint for announcements."}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [
+      {"component": "DateField (src/components/calendar.tsx:110)", "issue": "The wrapper View has style flex:1, so inside sheets the opened calendar popover is clipped or overlapped by the following field. In Apply Leave, the 'To' field and the 'Half day' row cover calendar rows 3-5 (e.g. 14-27 Dec cannot be tapped). After the picker closes, an empty gap remains. This blocks choosing most dates. It likely affects RegularizeSheet and ClaimSheet date fields too.", "testID": "leave-from-date / leave-to-date / regularize-date / claim-date", "priority": "HIGH"}
+    ],
+    "integration_issues": [],
+    "design_issues": [
+      {"screen": "Admin > Payroll", "issues": ["Published/draft runs show the badges 'Approved'/'Pending'. Use 'Published'/'Draft' instead."]},
+      {"screen": "Home", "issues": ["The 'Welcome back' toast covers the greeting header for about 3s after login (cosmetic)."]}
+    ],
+    "react_native_issues": [
+      {"component": "Toast pointerEvents prop", "issue": "Uses the pointerEvents prop, which is deprecated on react-native-web. Move it to style.pointerEvents. Reference: /app/frontend/src/toast.tsx:33"}
+    ]
+  },
+  "test_report_links": ["/app/backend/tests/test_timemark_api.py", "/app/backend/tests/make_ui_fixtures.py", "/app/backend/tests/cleanup_ui_fixtures.py", "/app/test_reports/pytest/pytest_results.xml"],
+  "action_items": [
+    "Fix the DateField popover layout in calendar.tsx: remove flex:1 from the wrapper (apply flex only in row layouts, e.g. via a style prop) so the calendar pushes the following content down instead of being overlapped.",
+    "attendance/month: do not mark days before joining_date as absent.",
+    "Allow office punch-out without being inside the geofence (just record coordinates), or show a clearer message.",
+    "Guard payroll generate against overwriting/unpublishing an already-published month.",
+    "Restrict /api/files access for managers to their reports' files.",
+    "Optional: add cancel for pending leave/claim/regularization requests; add announcement delete; rename the payroll badges to Published/Draft.",
+    "Move the Toast pointerEvents prop into style; split admin.tsx (712 lines) into smaller components."
+  ],
+  "critical_code_review_comments": [
+    "admin.tsx is 712 lines (over 700). Split it into People/Offices/Posts/Payroll components.",
+    "The JWT is accepted in the ?token= query string for /files, so tokens can end up in proxy/access logs. Acceptable for an image <Image> source, but keep token lifetime short.",
+    "Tab screens stay mounted, so duplicate testIDs exist (e.g. header-profile-button x2, back-button x2). Tests must use :visible. Not a user-facing bug.",
+    "RegularizeSheet isDisabled uses the device-local dayjs() date while the backend uses IST. Minor mismatch near midnight for non-IST devices."
+  ],
+  "updated_files": ["/app/backend/tests/test_timemark_api.py", "/app/backend/tests/make_ui_fixtures.py", "/app/backend/tests/cleanup_ui_fixtures.py"],
+  "success_rate": {"backend": "100% (17/17 + payroll generate manual check)", "frontend": "~93% (all flows work; the DateField overlap blocks picking most dates)"},
+  "seed_data_creation": "Created TEST_User0/1 (pytest) and TEST_UI Person (test_ui_0ff95e@timemark.in); all 3 deactivated, and the UI user's pending items rejected with comment TEST_cleanup. Side effects on non-test data: Aarav (employee) and Rohan (manager) were punched in/out today 2026-12-04 by the UI tests. Announcement 'TEST_Announce' remains (no delete endpoint). A December 2026 payroll draft (unpublished) was generated for the 5 active seed users. The blr office radius was changed and restored; the shift was re-saved with identical values. Seeded pending approvals were NOT touched, except the TEST_ items.",
+  "retest_needed": true,
+  "should_main_agent_self_test": true,
+  "context_for_next_testing_agent": "Run: EXPO_BACKEND_URL=https://ess-hrms--1bd1ctnn.preview.emergentagent.com pytest /app/backend/tests/test_timemark_api.py -p no:randomly (the frontend .env key is EXPO_PUBLIC_BACKEND_URL). The pytest file creates fresh TEST_ employees for punch/leave/claim flows, so seed users are not consumed. For the UI, run make_ui_fixtures.py to create a TEST user with a pending leave and claim, then cleanup_ui_fixtures.py <email> <id>. Sheets animate in, so wait about 1.5s before clicking fields. Use '[data-testid=header-profile-button]:visible'. Theme options are theme-toggle-system/light/dark. Calendar day testIDs are <field>-grid-day-YYYY-MM-DD.",
+  "rca_of_issue": "DateField overlap: calendar.tsx:110 wraps the field and its popover in <View style={{gap, flex: 1}}>. Inside a vertical sheet ScrollView, flex:1 gives the view a fixed share of the height instead of its content height. The popover overflows its parent, and the next sibling (the To field / Half day row) is drawn on top of it and captures taps. Fix: drop flex:1, or apply it only when DateField sits in a row."
+}

@@ -1,0 +1,174 @@
+import * as Print from "expo-print";
+import * as Sharing from "expo-sharing";
+import { useState } from "react";
+import { Platform, StyleSheet, View } from "react-native";
+
+import { Button, Sheet, T } from "@/src/components/ui";
+import { inr } from "@/src/format";
+import { useToast } from "@/src/toast";
+import { radius, spacing, useTheme } from "@/src/theme";
+
+export type Payslip = {
+  id: string;
+  month: string;
+  month_label: string;
+  employee_name: string;
+  employee_code: string;
+  designation: string;
+  department: string;
+  pan: string;
+  uan: string;
+  bank: string;
+  paid_days: number;
+  total_days: number;
+  earnings: { label: string; amount: number }[];
+  deductions: { label: string; amount: number }[];
+  gross: number;
+  total_deductions: number;
+  net_pay: number;
+};
+
+export type Doc = { id: string; title: string; category: string; body: string };
+
+// Printed documents use fixed print colours (paper is always white).
+function payslipHtml(p: Payslip) {
+  const rows = (items: { label: string; amount: number }[]) => items.map((i) => `<tr><td>${i.label}</td><td class="r">${inr(i.amount)}</td></tr>`).join("");
+  return `<html><head><meta name="viewport" content="width=device-width, initial-scale=1"/><style>
+  body{font-family:-apple-system,Helvetica,Arial,sans-serif;color:#1C1C1E;padding:32px;}
+  h1{color:#1B4332;margin:0;font-size:22px} .muted{color:#8E8E93;font-size:12px}
+  .grid{display:flex;gap:24px;margin:20px 0;flex-wrap:wrap} .grid div{min-width:160px}
+  table{width:100%;border-collapse:collapse;margin-top:8px} td,th{padding:8px 4px;border-bottom:1px solid #E5E5EA;font-size:13px;text-align:left}
+  .r{text-align:right} .cols{display:flex;gap:24px} .cols>div{flex:1}
+  .net{margin-top:24px;background:#D8F3DC;padding:16px;border-radius:12px;display:flex;justify-content:space-between;font-size:18px;font-weight:700;color:#081C15}
+  </style></head><body>
+  <h1>Time Mark Technologies Pvt. Ltd.</h1><div class="muted">Koramangala, Bengaluru 560034 · Payslip for ${p.month_label}</div>
+  <div class="grid"><div><div class="muted">Employee</div><b>${p.employee_name}</b> (${p.employee_code})</div>
+  <div><div class="muted">Designation</div>${p.designation} · ${p.department}</div>
+  <div><div class="muted">PAN / UAN</div>${p.pan} / ${p.uan}</div><div><div class="muted">Bank</div>${p.bank}</div>
+  <div><div class="muted">Paid days</div>${p.paid_days} / ${p.total_days}</div></div>
+  <div class="cols"><div><b>Earnings</b><table>${rows(p.earnings)}<tr><th>Gross earnings</th><th class="r">${inr(p.gross)}</th></tr></table></div>
+  <div><b>Deductions</b><table>${rows(p.deductions)}<tr><th>Total deductions</th><th class="r">${inr(p.total_deductions)}</th></tr></table></div></div>
+  <div class="net"><span>Net Pay</span><span>${inr(p.net_pay)}</span></div>
+  <p class="muted">This is a computer-generated payslip and does not require a signature.</p></body></html>`;
+}
+
+function docHtml(d: Doc) {
+  return `<html><body style="font-family:-apple-system,Helvetica,Arial,sans-serif;padding:32px;color:#1C1C1E"><h1 style="color:#1B4332;font-size:22px">${d.title}</h1>
+  <div style="color:#8E8E93;font-size:12px">Time Mark Technologies Pvt. Ltd. · ${d.category}</div><p style="white-space:pre-wrap;line-height:1.6;font-size:14px">${d.body}</p></body></html>`;
+}
+
+async function exportPdf(html: string, name: string) {
+  if (Platform.OS === "web") {
+    await Print.printAsync({ html });
+    return;
+  }
+  const { uri } = await Print.printToFileAsync({ html });
+  if (await Sharing.isAvailableAsync()) await Sharing.shareAsync(uri, { mimeType: "application/pdf", dialogTitle: name, UTI: "com.adobe.pdf" });
+  else await Print.printAsync({ uri });
+}
+
+function usePdf() {
+  const toast = useToast();
+  const [busy, setBusy] = useState(false);
+  return {
+    busy,
+    run: async (html: string, name: string) => {
+      setBusy(true);
+      try {
+        await exportPdf(html, name);
+      } catch {
+        toast("Couldn't create the PDF. Please try again.", "error");
+      } finally {
+        setBusy(false);
+      }
+    },
+  };
+}
+
+export function PayslipSheet({ slip, onClose }: { slip: Payslip | null; onClose: () => void }) {
+  const { colors } = useTheme();
+  const pdf = usePdf();
+  return (
+    <Sheet
+      visible={!!slip}
+      onClose={onClose}
+      title={slip?.month_label ?? "Payslip"}
+      testID="payslip-sheet"
+      footer={<Button testID="payslip-download-button" title="Download / Print PDF" icon="download-outline" loading={pdf.busy} onPress={() => slip && pdf.run(payslipHtml(slip), `Payslip ${slip.month_label}`)} />}
+    >
+      {slip && (
+        <>
+          <View style={[styles.net, { backgroundColor: colors.brandPrimary }]}>
+            <T variant="label" color="onBrandPrimary" style={{ opacity: 0.8 }}>
+              Net pay
+            </T>
+            <T variant="display" color="onBrandPrimary" testID="payslip-net-pay">
+              {inr(slip.net_pay)}
+            </T>
+            <T variant="caption" color="onBrandPrimary" style={{ opacity: 0.8 }}>
+              {slip.paid_days}/{slip.total_days} paid days · {slip.bank}
+            </T>
+          </View>
+          <Section title="Earnings" items={slip.earnings} total={slip.gross} totalLabel="Gross earnings" />
+          <Section title="Deductions" items={slip.deductions} total={slip.total_deductions} totalLabel="Total deductions" negative />
+          <View style={{ gap: 4 }}>
+            <T variant="caption">
+              {slip.employee_name} · {slip.employee_code} · {slip.designation}
+            </T>
+            <T variant="caption">
+              PAN {slip.pan} · UAN {slip.uan}
+            </T>
+          </View>
+        </>
+      )}
+    </Sheet>
+  );
+}
+
+function Section({ title, items, total, totalLabel, negative }: { title: string; items: { label: string; amount: number }[]; total: number; totalLabel: string; negative?: boolean }) {
+  const { colors } = useTheme();
+  return (
+    <View style={[styles.section, { backgroundColor: colors.surfaceSecondary }]}>
+      <T variant="label">{title}</T>
+      {items.map((i) => (
+        <View key={i.label} style={styles.line}>
+          <T variant="body" color="onSurfaceTertiary">
+            {i.label}
+          </T>
+          <T variant="mono">{(negative ? "- " : "") + inr(i.amount)}</T>
+        </View>
+      ))}
+      <View style={[styles.line, styles.total, { borderTopColor: colors.divider }]}>
+        <T variant="bodyMedium">{totalLabel}</T>
+        <T variant="mono" color={negative ? "error" : "onSurface"}>
+          {inr(total)}
+        </T>
+      </View>
+    </View>
+  );
+}
+
+export function DocumentSheet({ doc, onClose }: { doc: Doc | null; onClose: () => void }) {
+  const pdf = usePdf();
+  return (
+    <Sheet
+      visible={!!doc}
+      onClose={onClose}
+      title={doc?.title ?? "Document"}
+      testID="document-sheet"
+      footer={<Button testID="document-download-button" title="Download / Print PDF" icon="download-outline" loading={pdf.busy} onPress={() => doc && pdf.run(docHtml(doc), doc.title)} />}
+    >
+      <T variant="label">{doc?.category}</T>
+      <T variant="body" style={{ lineHeight: 22 }}>
+        {doc?.body}
+      </T>
+    </Sheet>
+  );
+}
+
+const styles = StyleSheet.create({
+  net: { padding: spacing.lg, borderRadius: radius.md, gap: 4 },
+  section: { padding: spacing.lg, borderRadius: radius.md, gap: spacing.sm },
+  line: { flexDirection: "row", justifyContent: "space-between", alignItems: "center" },
+  total: { borderTopWidth: StyleSheet.hairlineWidth, paddingTop: spacing.sm, marginTop: 4 },
+});

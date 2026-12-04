@@ -1,0 +1,416 @@
+import { Ionicons } from "@react-native-vector-icons/ionicons";
+import { Image } from "expo-image";
+import { router } from "expo-router";
+import { ComponentProps, ReactNode, useEffect } from "react";
+import {
+  ActivityIndicator,
+  Modal,
+  Platform,
+  Pressable,
+  ScrollView,
+  StyleProp,
+  StyleSheet,
+  Text,
+  TextInput,
+  TextInputProps,
+  TextProps,
+  TextStyle,
+  View,
+  ViewStyle,
+} from "react-native";
+import { KeyboardAvoidingView } from "react-native-keyboard-controller";
+import Animated, {
+  SlideInDown,
+  useAnimatedStyle,
+  useSharedValue,
+  withRepeat,
+  withTiming,
+} from "react-native-reanimated";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
+
+import { useAuth } from "@/src/auth";
+import { initials } from "@/src/format";
+import { font, makeStyles, radius, spacing, ThemeColors, useTheme } from "@/src/theme";
+
+export type IconName = ComponentProps<typeof Ionicons>["name"];
+
+// ---------------------------------------------------------------- Text
+type Variant = "display" | "title" | "h2" | "h3" | "body" | "bodyMedium" | "caption" | "label" | "mono";
+const variantStyle: Record<Variant, TextStyle> = {
+  display: { fontFamily: font.bold, fontSize: 32, letterSpacing: -0.8 },
+  title: { fontFamily: font.bold, fontSize: 24, letterSpacing: -0.5 },
+  h2: { fontFamily: font.semibold, fontSize: 20, letterSpacing: -0.3 },
+  h3: { fontFamily: font.semibold, fontSize: 16 },
+  body: { fontFamily: font.regular, fontSize: 14, lineHeight: 20 },
+  bodyMedium: { fontFamily: font.medium, fontSize: 14 },
+  caption: { fontFamily: font.regular, fontSize: 12 },
+  label: { fontFamily: font.semibold, fontSize: 12, letterSpacing: 0.6, textTransform: "uppercase" },
+  mono: { fontFamily: font.semibold, fontSize: 14, fontVariant: ["tabular-nums"] },
+};
+
+export function T({
+  variant = "body",
+  color,
+  style,
+  ...rest
+}: TextProps & { variant?: Variant; color?: keyof ThemeColors | string }) {
+  const { colors } = useTheme();
+  const c = color ? ((colors as any)[color] ?? color) : variant === "caption" || variant === "label" ? colors.muted : colors.onSurface;
+  return <Text {...rest} style={[variantStyle[variant], { color: c }, style]} />;
+}
+
+// ---------------------------------------------------------------- Card
+export function Card({ children, style, testID, onPress }: { children: ReactNode; style?: StyleProp<ViewStyle>; testID?: string; onPress?: () => void }) {
+  const s = useStyles();
+  if (onPress)
+    return (
+      <Pressable testID={testID} onPress={onPress} style={({ pressed }) => [s.card, pressed && { opacity: 0.85, transform: [{ scale: 0.99 }] }, style]}>
+        {children}
+      </Pressable>
+    );
+  return (
+    <View testID={testID} style={[s.card, style]}>
+      {children}
+    </View>
+  );
+}
+
+// ---------------------------------------------------------------- Button
+type BtnVariant = "primary" | "secondary" | "ghost" | "danger" | "success";
+export function Button({
+  title,
+  onPress,
+  variant = "primary",
+  loading,
+  disabled,
+  icon,
+  testID,
+  style,
+  small,
+}: {
+  title: string;
+  onPress?: () => void;
+  variant?: BtnVariant;
+  loading?: boolean;
+  disabled?: boolean;
+  icon?: IconName;
+  testID?: string;
+  style?: StyleProp<ViewStyle>;
+  small?: boolean;
+}) {
+  const { colors } = useTheme();
+  const map: Record<BtnVariant, [string, string, string?]> = {
+    primary: [colors.brandPrimary, colors.onBrandPrimary],
+    secondary: [colors.surfaceSecondary, colors.onSurface, colors.border],
+    ghost: ["transparent", colors.brandSecondary],
+    danger: [colors.errorSoft, colors.error],
+    success: [colors.successSoft, colors.success],
+  };
+  const [bg, fg, bd] = map[variant];
+  return (
+    <Pressable
+      testID={testID}
+      onPress={onPress}
+      disabled={disabled || loading}
+      style={({ pressed }) => [
+        styles.btn,
+        small && styles.btnSmall,
+        { backgroundColor: bg, borderColor: bd ?? "transparent", opacity: disabled ? 0.45 : pressed ? 0.8 : 1, transform: [{ scale: pressed ? 0.98 : 1 }] },
+        style,
+      ]}
+    >
+      {loading ? (
+        <ActivityIndicator color={fg} />
+      ) : (
+        <>
+          {icon && <Ionicons name={icon} size={small ? 16 : 18} color={fg} />}
+          <Text style={[styles.btnText, small && { fontSize: 13 }, { color: fg }]}>{title}</Text>
+        </>
+      )}
+    </Pressable>
+  );
+}
+
+export function IconButton({ icon, onPress, testID, badge, color }: { icon: IconName; onPress: () => void; testID: string; badge?: number; color?: string }) {
+  const { colors } = useTheme();
+  return (
+    <Pressable testID={testID} onPress={onPress} hitSlop={6} style={({ pressed }) => [styles.iconBtn, { backgroundColor: colors.surfaceSecondary, opacity: pressed ? 0.7 : 1 }]}>
+      <Ionicons name={icon} size={20} color={color ?? colors.onSurface} />
+      {!!badge && (
+        <View style={[styles.badgeDot, { backgroundColor: colors.error, borderColor: colors.surface }]}>
+          <Text style={[styles.badgeDotText, { color: colors.onError }]}>{badge > 9 ? "9+" : badge}</Text>
+        </View>
+      )}
+    </Pressable>
+  );
+}
+
+// ---------------------------------------------------------------- Badge
+export function StatusBadge({ status, testID }: { status: string; testID?: string }) {
+  const { colors } = useTheme();
+  const m: Record<string, [string, string]> = {
+    pending: [colors.warningSoft, colors.warning],
+    approved: [colors.successSoft, colors.success],
+    rejected: [colors.errorSoft, colors.error],
+    paid: [colors.infoSoft, colors.info],
+    published: [colors.successSoft, colors.success],
+    draft: [colors.surfaceTertiary, colors.onSurfaceTertiary],
+  };
+  const [bg, fg] = m[status] ?? [colors.surfaceTertiary, colors.onSurfaceTertiary];
+  return (
+    <View testID={testID} style={[styles.badge, { backgroundColor: bg }]}>
+      <View style={[styles.dot, { backgroundColor: fg }]} />
+      <Text style={[styles.badgeText, { color: fg }]}>{status.charAt(0).toUpperCase() + status.slice(1)}</Text>
+    </View>
+  );
+}
+
+// ---------------------------------------------------------------- Skeleton
+export function Skeleton({ h = 16, w = "100%", r = radius.sm, style }: { h?: number; w?: number | `${number}%`; r?: number; style?: StyleProp<ViewStyle> }) {
+  const { colors } = useTheme();
+  const o = useSharedValue(0.5);
+  useEffect(() => {
+    o.value = withRepeat(withTiming(1, { duration: 750 }), -1, true);
+  }, [o]);
+  const a = useAnimatedStyle(() => ({ opacity: o.value }));
+  return <Animated.View style={[{ height: h, width: w, borderRadius: r, backgroundColor: colors.surfaceTertiary }, a, style]} />;
+}
+
+// ---------------------------------------------------------------- Empty / Error
+export function EmptyState({ icon, title, subtitle, testID, action }: { icon: IconName; title: string; subtitle?: string; testID?: string; action?: ReactNode }) {
+  const { colors } = useTheme();
+  return (
+    <View testID={testID} style={styles.empty}>
+      <View style={[styles.emptyIcon, { backgroundColor: colors.brandTertiary }]}>
+        <Ionicons name={icon} size={28} color={colors.onBrandTertiary} />
+      </View>
+      <T variant="h3" style={{ textAlign: "center" }}>
+        {title}
+      </T>
+      {subtitle && (
+        <T variant="body" color="muted" style={{ textAlign: "center" }}>
+          {subtitle}
+        </T>
+      )}
+      {action}
+    </View>
+  );
+}
+
+export function ErrorCard({ message, onRetry, testID }: { message: string; onRetry: () => void; testID?: string }) {
+  return (
+    <Card testID={testID} style={{ alignItems: "center", gap: spacing.sm }}>
+      <T variant="bodyMedium">{message}</T>
+      <Button small variant="secondary" title="Retry" icon="refresh" onPress={onRetry} testID={`${testID}-retry`} />
+    </Card>
+  );
+}
+
+// ---------------------------------------------------------------- Segmented
+export function Segmented<K extends string>({ options, value, onChange, testID }: { options: { key: K; label: string }[]; value: K; onChange: (k: K) => void; testID: string }) {
+  const { colors } = useTheme();
+  return (
+    <View testID={testID} style={[styles.seg, { backgroundColor: colors.surfaceTertiary }]}>
+      {options.map((o) => {
+        const on = o.key === value;
+        return (
+          <Pressable
+            key={o.key}
+            testID={`${testID}-${o.key}`}
+            onPress={() => onChange(o.key)}
+            style={[styles.segItem, on && { backgroundColor: colors.surface, shadowColor: "#000", shadowOpacity: 0.08, shadowRadius: 4, shadowOffset: { width: 0, height: 1 }, elevation: 1 }]}
+          >
+            <Text style={[styles.segText, { color: on ? colors.onSurface : colors.muted }]}>{o.label}</Text>
+          </Pressable>
+        );
+      })}
+    </View>
+  );
+}
+
+// ---------------------------------------------------------------- Chips (horizontal row)
+export function ChipRow<K extends string>({ options, value, onChange, testID }: { options: { key: K; label: string; icon?: IconName }[]; value: K; onChange: (k: K) => void; testID: string }) {
+  const { colors } = useTheme();
+  return (
+    <ScrollView horizontal showsHorizontalScrollIndicator={false} testID={testID} contentContainerStyle={{ gap: spacing.sm }} style={{ flexGrow: 0 }}>
+      {options.map((o) => {
+        const on = o.key === value;
+        return (
+          <Pressable
+            key={o.key}
+            testID={`${testID}-${o.key}`}
+            onPress={() => onChange(o.key)}
+            style={[styles.chip, { backgroundColor: on ? colors.brandTertiary : colors.surfaceSecondary, borderColor: on ? colors.brandSecondary : colors.border }]}
+          >
+            {o.icon && <Ionicons name={o.icon} size={15} color={on ? colors.onBrandTertiary : colors.onSurfaceTertiary} />}
+            <Text style={[styles.chipText, { color: on ? colors.onBrandTertiary : colors.onSurfaceTertiary }]}>{o.label}</Text>
+          </Pressable>
+        );
+      })}
+    </ScrollView>
+  );
+}
+
+// ---------------------------------------------------------------- Field
+export function Field({ label, error, style, ...props }: TextInputProps & { label: string; error?: string }) {
+  const { colors } = useTheme();
+  return (
+    <View style={{ gap: spacing.xs }}>
+      <T variant="label">{label}</T>
+      <TextInput
+        placeholderTextColor={colors.muted}
+        {...props}
+        style={[styles.input, { backgroundColor: colors.surfaceSecondary, color: colors.onSurface, borderColor: error ? colors.error : colors.border }, props.multiline && { minHeight: 84, textAlignVertical: "top", paddingTop: spacing.md }, style]}
+      />
+      {!!error && (
+        <T variant="caption" color="error">
+          {error}
+        </T>
+      )}
+    </View>
+  );
+}
+
+// ---------------------------------------------------------------- Sheet
+export function Sheet({
+  visible,
+  onClose,
+  title,
+  children,
+  footer,
+  testID,
+}: {
+  visible: boolean;
+  onClose: () => void;
+  title: string;
+  children: ReactNode;
+  footer?: ReactNode;
+  testID?: string;
+}) {
+  const { colors } = useTheme();
+  const insets = useSafeAreaInsets();
+  return (
+    <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose} statusBarTranslucent>
+      <KeyboardAvoidingView behavior={Platform.OS === "ios" ? "padding" : "height"} style={{ flex: 1, justifyContent: "flex-end" }}>
+        <Pressable testID={testID ? `${testID}-backdrop` : undefined} style={[StyleSheet.absoluteFill, { backgroundColor: colors.backdrop }]} onPress={onClose} />
+        {visible && (
+          <Animated.View
+            entering={SlideInDown.springify().damping(20).stiffness(180)}
+            testID={testID}
+            style={[styles.sheet, { backgroundColor: colors.surface, paddingBottom: Math.max(insets.bottom, spacing.lg), marginTop: insets.top + spacing.xl }]}
+          >
+            <View style={[styles.handle, { backgroundColor: colors.surfaceTertiary }]} />
+            <View style={styles.sheetHeader}>
+              <T variant="h2" style={{ flex: 1 }}>
+                {title}
+              </T>
+              <IconButton icon="close" onPress={onClose} testID={testID ? `${testID}-close` : "sheet-close"} />
+            </View>
+            <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingHorizontal: spacing.lg, gap: spacing.lg, paddingBottom: spacing.lg }} style={{ flexGrow: 0 }}>
+              {children}
+            </ScrollView>
+            {footer && <View style={{ paddingHorizontal: spacing.lg, paddingTop: spacing.sm }}>{footer}</View>}
+          </Animated.View>
+        )}
+      </KeyboardAvoidingView>
+    </Modal>
+  );
+}
+
+// ---------------------------------------------------------------- Avatar
+const AVATARS: Record<string, string> = {
+  "employee@timemark.in": "https://images.unsplash.com/photo-1527980965255-d3b416303d12?w=200&q=70",
+  "hr@timemark.in": "https://images.unsplash.com/photo-1580489944761-15a19d654956?w=200&q=70",
+};
+export function Avatar({ name, email, size = 40 }: { name?: string; email?: string; size?: number }) {
+  const { colors } = useTheme();
+  const src = email ? AVATARS[email] : undefined;
+  return (
+    <View style={{ width: size, height: size, borderRadius: size / 2, backgroundColor: colors.brandTertiary, alignItems: "center", justifyContent: "center", overflow: "hidden" }}>
+      {src ? (
+        <Image source={{ uri: src }} style={{ width: size, height: size }} contentFit="cover" transition={200} />
+      ) : (
+        <Text style={{ fontFamily: font.semibold, fontSize: size * 0.38, color: colors.onBrandTertiary }}>{initials(name)}</Text>
+      )}
+    </View>
+  );
+}
+
+// ---------------------------------------------------------------- Tab header (sticky, outside scroll)
+export function TabHeader({ title, subtitle, approvals }: { title: string; subtitle?: string; approvals?: number }) {
+  const { user } = useAuth();
+  const { colors } = useTheme();
+  const insets = useSafeAreaInsets();
+  const canApprove = user?.role === "manager" || user?.role === "hr_admin";
+  return (
+    <View style={[styles.header, { paddingTop: insets.top + spacing.sm, backgroundColor: colors.surface, borderBottomColor: colors.divider }]}>
+      <View style={{ flex: 1 }}>
+        {subtitle && <T variant="caption">{subtitle}</T>}
+        <T variant="title" numberOfLines={1} testID="screen-title">
+          {title}
+        </T>
+      </View>
+      {canApprove && <IconButton icon="checkmark-done-outline" badge={approvals} onPress={() => router.push("/approvals")} testID="header-approvals-button" />}
+      <Pressable testID="header-profile-button" onPress={() => router.push("/profile")} hitSlop={6}>
+        <Avatar name={user?.name} email={user?.email} size={40} />
+      </Pressable>
+    </View>
+  );
+}
+
+export function SectionTitle({ title, action, onAction, testID }: { title: string; action?: string; onAction?: () => void; testID?: string }) {
+  return (
+    <View style={styles.sectionTitle}>
+      <T variant="h3">{title}</T>
+      {action && (
+        <Pressable onPress={onAction} testID={testID} hitSlop={8}>
+          <T variant="bodyMedium" color="brandSecondary">
+            {action}
+          </T>
+        </Pressable>
+      )}
+    </View>
+  );
+}
+
+const useStyles = makeStyles((c) => ({
+  card: {
+    backgroundColor: c.surfaceSecondary,
+    borderRadius: radius.md,
+    padding: spacing.lg,
+  },
+}));
+
+const styles = StyleSheet.create({
+  btn: {
+    minHeight: 50,
+    borderRadius: radius.md,
+    paddingHorizontal: spacing.lg,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: spacing.sm,
+    borderWidth: 1,
+  },
+  btnSmall: { minHeight: 40, paddingHorizontal: spacing.md, borderRadius: radius.sm + 4 },
+  btnText: { fontFamily: font.semibold, fontSize: 15 },
+  iconBtn: { width: 40, height: 40, borderRadius: 20, alignItems: "center", justifyContent: "center" },
+  badgeDot: { position: "absolute", top: -2, right: -2, minWidth: 18, height: 18, borderRadius: 9, paddingHorizontal: 4, alignItems: "center", justifyContent: "center", borderWidth: 2 },
+  badgeDotText: { fontFamily: font.bold, fontSize: 9 },
+  badge: { flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 10, height: 26, borderRadius: radius.pill, alignSelf: "flex-start" },
+  dot: { width: 6, height: 6, borderRadius: 3 },
+  badgeText: { fontFamily: font.semibold, fontSize: 12 },
+  empty: { alignItems: "center", gap: spacing.sm, paddingVertical: spacing.xxl, paddingHorizontal: spacing.xl },
+  emptyIcon: { width: 64, height: 64, borderRadius: 32, alignItems: "center", justifyContent: "center", marginBottom: spacing.sm },
+  seg: { flexDirection: "row", padding: 3, borderRadius: radius.md - 2, height: 40 },
+  segItem: { flex: 1, alignItems: "center", justifyContent: "center", borderRadius: radius.sm + 2 },
+  segText: { fontFamily: font.semibold, fontSize: 13 },
+  chip: { height: 36, flexShrink: 0, flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 14, borderRadius: radius.pill, borderWidth: 1 },
+  chipText: { fontFamily: font.medium, fontSize: 13 },
+  input: { minHeight: 50, borderRadius: radius.md, borderWidth: StyleSheet.hairlineWidth, paddingHorizontal: spacing.md, fontFamily: font.regular, fontSize: 15 },
+  sheet: { borderTopLeftRadius: radius.lg, borderTopRightRadius: radius.lg, maxHeight: "92%" },
+  handle: { width: 40, height: 5, borderRadius: 3, alignSelf: "center", marginTop: spacing.sm },
+  sheetHeader: { flexDirection: "row", alignItems: "center", paddingHorizontal: spacing.lg, paddingVertical: spacing.md },
+  header: { flexDirection: "row", alignItems: "center", gap: spacing.md, paddingHorizontal: spacing.lg, paddingBottom: spacing.md, borderBottomWidth: StyleSheet.hairlineWidth },
+  sectionTitle: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginTop: spacing.sm },
+});

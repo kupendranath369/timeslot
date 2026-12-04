@@ -1,108 +1,956 @@
 import asyncio
-from contextlib import suppress
-from fastapi import FastAPI, APIRouter, Query
-from dotenv import load_dotenv
-from starlette.middleware.cors import CORSMiddleware
-from motor.motor_asyncio import AsyncIOMotorClient
-from pymongo import ASCENDING, DESCENDING, IndexModel
-import os
 import logging
-from pathlib import Path
-from pydantic import BaseModel, Field
-from typing import List
+import math
+import os
+import random
 import uuid
-from datetime import datetime, timezone
+from contextlib import suppress
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from typing import List, Literal, Optional
+from zoneinfo import ZoneInfo
 
+import bcrypt
+import jwt
+import requests
+from dotenv import load_dotenv
+from fastapi import APIRouter, Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
+from fastapi.responses import Response
+from motor.motor_asyncio import AsyncIOMotorClient
+from pydantic import BaseModel, EmailStr, Field
+from pymongo import ASCENDING, DESCENDING, IndexModel
+from starlette.concurrency import run_in_threadpool
+from starlette.middleware.cors import CORSMiddleware
 
 ROOT_DIR = Path(__file__).parent
-load_dotenv(ROOT_DIR / '.env')
+load_dotenv(ROOT_DIR / ".env")
 
-# MongoDB connection
-mongo_url = os.environ['MONGO_URL']
+mongo_url = os.environ["MONGO_URL"]
 client = AsyncIOMotorClient(mongo_url)
-db = client[os.environ['DB_NAME']]
+db = client[os.environ["DB_NAME"]]
 
-# One entry per collection: every field a route filters, sorts or dedupes on. Add the index in the same edit as the query.
+JWT_SECRET = os.environ["JWT_SECRET"]
+JWT_ALG = "HS256"
+TOKEN_DAYS = 7
+IST = ZoneInfo("Asia/Kolkata")
+APP_NAME = os.environ.get("APP_NAME", "time-mark-hrms")
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
+logger = logging.getLogger(__name__)
+
 INDEXES: dict[str, list[IndexModel]] = {
-    "status_checks": [
-        IndexModel([("id", ASCENDING)], name="id", unique=True),
-        IndexModel([("timestamp", DESCENDING)], name="timestamp_desc"),
-    ],
+    "users": [IndexModel([("email", ASCENDING)], name="email", unique=True), IndexModel([("id", ASCENDING)], name="id", unique=True)],
+    "attendance": [IndexModel([("user_id", ASCENDING), ("date", ASCENDING)], name="user_date", unique=True)],
+    "leaves": [IndexModel([("user_id", ASCENDING), ("created_at", DESCENDING)], name="user_created"), IndexModel([("approver_id", ASCENDING), ("status", ASCENDING)], name="approver_status")],
+    "regularizations": [IndexModel([("user_id", ASCENDING), ("created_at", DESCENDING)], name="user_created"), IndexModel([("approver_id", ASCENDING), ("status", ASCENDING)], name="approver_status")],
+    "claims": [IndexModel([("user_id", ASCENDING), ("created_at", DESCENDING)], name="user_created"), IndexModel([("approver_id", ASCENDING), ("status", ASCENDING)], name="approver_status")],
+    "payslips": [IndexModel([("user_id", ASCENDING), ("month", DESCENDING)], name="user_month", unique=True)],
+    "announcements": [IndexModel([("created_at", DESCENDING)], name="created_desc")],
+    "files": [IndexModel([("storage_path", ASCENDING)], name="storage_path", unique=True)],
 }
 
 
 async def ensure_indexes() -> None:
     for collection, models in INDEXES.items():
-        for model in models:  # one at a time so a bad spec skips only itself
+        for model in models:
             try:
                 await db[collection].create_indexes([model])
-            except Exception as exc:  # never block boot on an index; the log line names what to fix
-                logging.getLogger(__name__).error("ensure_indexes(%s.%s): %s", collection, model.document["name"], exc)
+            except Exception as exc:
+                logger.error("ensure_indexes(%s.%s): %s", collection, model.document["name"], exc)
 
-# Create the main app without a prefix
+
 app = FastAPI()
 
-# Probe endpoint for the deployer and pod health checks: root-level (not /api), no DB call.
+
 @app.get("/health", include_in_schema=False)
 @app.head("/health", include_in_schema=False)
 async def health():
     return {"status": "ok"}
 
-# Create a router with the /api prefix
-api_router = APIRouter(prefix="/api")
+
+api = APIRouter(prefix="/api")
+
+# ---------------------------------------------------------------- helpers
+
+NO_ID = {"_id": 0}
 
 
-# Define Models
-class StatusCheck(BaseModel):
-    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
-    client_name: str
-    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+def now_utc() -> datetime:
+    return datetime.now(timezone.utc)
 
-class StatusCheckCreate(BaseModel):
-    client_name: str
 
-# Add your routes to the router instead of directly to app
-@api_router.get("/")
-async def root():
-    return {"message": "Hello World"}
+def now_ist() -> datetime:
+    return datetime.now(IST)
 
-@api_router.post("/status", response_model=StatusCheck)
-async def create_status_check(input: StatusCheckCreate):
-    status_dict = input.dict()
-    status_obj = StatusCheck(**status_dict)
-    _ = await db.status_checks.insert_one(status_obj.dict())
-    return status_obj
 
-@api_router.get("/status", response_model=List[StatusCheck])
-async def get_status_checks(limit: int = Query(20, ge=1, le=100)):
-    status_checks = await db.status_checks.find({}, {"_id": 0}).sort("timestamp", -1).limit(limit).to_list(limit)
-    return [StatusCheck(**status_check) for status_check in status_checks]
+def today_ist() -> date:
+    return now_ist().date()
 
-# Include the router in the main app
-app.include_router(api_router)
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_credentials=True,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+def new_id() -> str:
+    return str(uuid.uuid4())
 
-# Configure logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-)
-logger = logging.getLogger(__name__)
+
+def hash_pw(pw: str) -> str:
+    return bcrypt.hashpw(pw.encode(), bcrypt.gensalt()).decode()
+
+
+def verify_pw(pw: str, hashed: str) -> bool:
+    try:
+        return bcrypt.checkpw(pw.encode(), hashed.encode())
+    except ValueError:
+        return False
+
+
+def make_token(user: dict) -> str:
+    n = now_utc()
+    return jwt.encode({"sub": user["id"], "role": user["role"], "iat": n, "exp": n + timedelta(days=TOKEN_DAYS)}, JWT_SECRET, algorithm=JWT_ALG)
+
+
+def public_user(u: dict) -> dict:
+    return {k: v for k, v in u.items() if k not in ("password_hash", "_id")}
+
+
+def haversine_m(lat1, lng1, lat2, lng2) -> float:
+    r = 6371000
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp, dl = math.radians(lat2 - lat1), math.radians(lng2 - lng1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * r * math.asin(math.sqrt(a))
+
+
+HOLIDAYS = {
+    "2026-01-26": "Republic Day", "2026-03-04": "Holi", "2026-05-01": "Labour Day", "2026-08-15": "Independence Day",
+    "2026-10-02": "Gandhi Jayanti", "2026-10-20": "Dussehra", "2026-11-09": "Diwali", "2026-12-25": "Christmas",
+    "2027-01-26": "Republic Day",
+}
+
+
+def is_off_day(d: date) -> bool:
+    return d.weekday() >= 5 or d.isoformat() in HOLIDAYS
+
+
+def business_days(start: date, end: date) -> float:
+    n, d = 0, start
+    while d <= end:
+        if not is_off_day(d):
+            n += 1
+        d += timedelta(days=1)
+    return float(n)
+
+
+def parse_date(s: str) -> date:
+    try:
+        return date.fromisoformat(s)
+    except ValueError:
+        raise HTTPException(400, "Invalid date, use YYYY-MM-DD")
+
+
+def month_label(m: str) -> str:
+    return datetime.strptime(m, "%Y-%m").strftime("%B %Y")
+
+
+def compute_payslip(user: dict, month: str, published: bool = True) -> dict:
+    gross = float(user.get("monthly_gross", 50000))
+    basic = round(gross * 0.40)
+    hra = round(basic * 0.50)
+    special = round(gross - basic - hra)
+    pf = round(min(basic, 15000) * 0.12)
+    pt = 200
+    annual = gross * 12
+    tds = round(max(0, (annual - 75000 - 1200000)) * 0.15 / 12) if annual > 1275000 else 0
+    deductions = pf + pt + tds
+    y, m = map(int, month.split("-"))
+    days_in_month = (date(y + (m // 12), (m % 12) + 1, 1) - timedelta(days=1)).day
+    return {
+        "id": new_id(), "user_id": user["id"], "month": month, "month_label": month_label(month),
+        "employee_name": user["name"], "employee_code": user["employee_code"], "designation": user["designation"],
+        "department": user["department"], "pan": user.get("pan", "ABCDE1234F"), "uan": user.get("uan", "100900200300"),
+        "bank": user.get("bank", "HDFC Bank ••4321"), "paid_days": days_in_month, "total_days": days_in_month,
+        "earnings": [{"label": "Basic", "amount": basic}, {"label": "HRA", "amount": hra}, {"label": "Special Allowance", "amount": special}],
+        "deductions": [{"label": "Provident Fund (PF)", "amount": pf}, {"label": "Professional Tax", "amount": pt}] + ([{"label": "Income Tax (TDS)", "amount": tds}] if tds else []),
+        "gross": basic + hra + special, "total_deductions": deductions, "net_pay": basic + hra + special - deductions,
+        "published": published, "created_at": now_utc().isoformat(),
+    }
+
+
+# ---------------------------------------------------------------- auth deps
+
+
+async def current_user(request: Request) -> dict:
+    auth = request.headers.get("authorization", "")
+    token = auth[7:] if auth.lower().startswith("bearer ") else request.query_params.get("token")
+    if not token:
+        raise HTTPException(401, "Not authenticated")
+    try:
+        claims = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALG])
+    except jwt.InvalidTokenError:
+        raise HTTPException(401, "Invalid or expired token")
+    user = await db.users.find_one({"id": claims.get("sub")}, NO_ID)
+    if not user or not user.get("active", True):
+        raise HTTPException(401, "Invalid or expired token")
+    return user
+
+
+def require_roles(*roles: str):
+    async def dep(user: dict = Depends(current_user)):
+        if user["role"] not in roles:
+            raise HTTPException(403, "You don't have access to this")
+        return user
+    return dep
+
+
+async def approver_for(user: dict) -> str:
+    if user.get("manager_id"):
+        return user["manager_id"]
+    hr = await db.users.find_one({"role": "hr_admin"}, NO_ID)
+    return hr["id"] if hr else user["id"]
+
+
+async def user_names(ids: list[str]) -> dict:
+    docs = await db.users.find({"id": {"$in": list(set(ids))}}, {"_id": 0, "id": 1, "name": 1, "designation": 1}).to_list(500)
+    return {d["id"]: d for d in docs}
+
+
+# ---------------------------------------------------------------- models
+
+
+class LoginIn(BaseModel):
+    email: EmailStr
+    password: str
+
+
+class PunchIn(BaseModel):
+    wfh: bool = False
+    lat: Optional[float] = None
+    lng: Optional[float] = None
+
+
+class RegularizeIn(BaseModel):
+    date: str
+    kind: Literal["missed_punch", "time_correction"] = "missed_punch"
+    punch_in: str = Field(..., pattern=r"^\d{2}:\d{2}$")
+    punch_out: str = Field(..., pattern=r"^\d{2}:\d{2}$")
+    reason: str = Field(..., min_length=3, max_length=500)
+
+
+class LeaveIn(BaseModel):
+    leave_type: Literal["casual", "sick", "earned"]
+    from_date: str
+    to_date: str
+    half_day: bool = False
+    reason: str = Field(..., min_length=3, max_length=500)
+
+
+class ClaimIn(BaseModel):
+    category: Literal["Travel", "Food", "Internet", "Medical"]
+    amount: float = Field(..., gt=0, le=500000)
+    date: str
+    description: str = Field("", max_length=300)
+    receipt_path: Optional[str] = None
+
+
+class DecisionIn(BaseModel):
+    action: Literal["approve", "reject"]
+    comment: str = Field("", max_length=300)
+
+
+class AnnouncementIn(BaseModel):
+    title: str = Field(..., min_length=3, max_length=120)
+    body: str = Field(..., min_length=3, max_length=1000)
+    tag: str = Field("General", max_length=30)
+
+
+class EmployeeIn(BaseModel):
+    name: str = Field(..., min_length=2)
+    email: EmailStr
+    role: Literal["employee", "manager", "hr_admin"] = "employee"
+    designation: str = "Associate"
+    department: str = "Engineering"
+    manager_id: Optional[str] = None
+    office_id: str = "blr"
+    monthly_gross: float = Field(50000, gt=0)
+    password: str = Field("Welcome@123", min_length=6)
+
+
+class EmployeeUpdate(BaseModel):
+    role: Optional[Literal["employee", "manager", "hr_admin"]] = None
+    designation: Optional[str] = None
+    department: Optional[str] = None
+    manager_id: Optional[str] = None
+    office_id: Optional[str] = None
+    monthly_gross: Optional[float] = None
+    active: Optional[bool] = None
+
+
+class OfficeUpdate(BaseModel):
+    name: Optional[str] = None
+    lat: float = Field(..., ge=-90, le=90)
+    lng: float = Field(..., ge=-180, le=180)
+    radius_m: int = Field(..., ge=50, le=10000)
+
+
+class ShiftUpdate(BaseModel):
+    shift_start: str = Field(..., pattern=r"^\d{2}:\d{2}$")
+    shift_end: str = Field(..., pattern=r"^\d{2}:\d{2}$")
+    grace_minutes: int = Field(15, ge=0, le=120)
+
+
+class PayrollIn(BaseModel):
+    month: str = Field(..., pattern=r"^\d{4}-\d{2}$")
+    publish: bool = True
+
+
+# ---------------------------------------------------------------- settings
+
+
+async def get_settings() -> dict:
+    s = await db.settings.find_one({"id": "shift"}, NO_ID)
+    return s or {"id": "shift", "shift_start": "09:30", "shift_end": "18:30", "grace_minutes": 15}
+
+
+def hhmm_to_min(s: str) -> int:
+    h, m = s.split(":")
+    return int(h) * 60 + int(m)
+
+
+def status_for(punch_in_ist: datetime, wfh: bool, settings: dict) -> str:
+    if wfh:
+        return "wfh"
+    mins = punch_in_ist.hour * 60 + punch_in_ist.minute
+    return "late" if mins > hhmm_to_min(settings["shift_start"]) + settings["grace_minutes"] else "present"
+
+
+# ---------------------------------------------------------------- auth routes
+
+
+DEMO = [
+    {"email": "employee@timemark.in", "password": "Employee@123", "role": "employee", "label": "Employee"},
+    {"email": "manager@timemark.in", "password": "Manager@123", "role": "manager", "label": "Manager"},
+    {"email": "hr@timemark.in", "password": "HrAdmin@123", "role": "hr_admin", "label": "HR Admin"},
+]
+
+
+@api.get("/auth/demo-accounts")
+async def demo_accounts():
+    docs = await db.users.find({"email": {"$in": [d["email"] for d in DEMO]}}, {"_id": 0, "email": 1, "name": 1, "designation": 1}).to_list(10)
+    by = {d["email"]: d for d in docs}
+    return [{**d, "name": by.get(d["email"], {}).get("name", d["label"]), "designation": by.get(d["email"], {}).get("designation", "")} for d in DEMO]
+
+
+@api.post("/auth/login")
+async def login(body: LoginIn):
+    user = await db.users.find_one({"email": body.email.lower()}, NO_ID)
+    if not user or not verify_pw(body.password, user["password_hash"]) or not user.get("active", True):
+        raise HTTPException(401, "Incorrect email or password")
+    return {"access_token": make_token(user), "token_type": "bearer", "user": public_user(user)}
+
+
+@api.get("/auth/me")
+async def me(user: dict = Depends(current_user)):
+    return public_user(user)
+
+
+# ---------------------------------------------------------------- dashboard
+
+
+async def today_record(user_id: str) -> Optional[dict]:
+    return await db.attendance.find_one({"user_id": user_id, "date": today_ist().isoformat()}, NO_ID)
+
+
+@api.get("/dashboard/summary")
+async def dashboard_summary(user: dict = Depends(current_user)):
+    uid = user["id"]
+    settings, office, rec, anns = await asyncio.gather(
+        get_settings(),
+        db.offices.find_one({"id": user.get("office_id", "blr")}, NO_ID),
+        today_record(uid),
+        db.announcements.find({}, NO_ID).sort("created_at", -1).limit(3).to_list(3),
+    )
+    my_pending = sum(await asyncio.gather(
+        db.leaves.count_documents({"user_id": uid, "status": "pending"}),
+        db.regularizations.count_documents({"user_id": uid, "status": "pending"}),
+        db.claims.count_documents({"user_id": uid, "status": "pending"}),
+    ))
+    approvals = 0
+    if user["role"] in ("manager", "hr_admin"):
+        q = {"status": "pending"} if user["role"] == "hr_admin" else {"status": "pending", "approver_id": uid}
+        q_self = {**q, "user_id": {"$ne": uid}}
+        approvals = sum(await asyncio.gather(db.leaves.count_documents(q_self), db.regularizations.count_documents(q_self), db.claims.count_documents(q_self)))
+    latest = await db.payslips.find({"user_id": uid, "published": True}, {"_id": 0, "month_label": 1, "net_pay": 1, "id": 1}).sort("month", -1).limit(1).to_list(1)
+    return {
+        "user": public_user(user), "server_time": now_utc().isoformat(), "settings": settings, "office": office,
+        "today": rec, "leave_balance": user.get("leave_balance", {}), "my_pending": my_pending,
+        "approvals_pending": approvals, "announcements": anns, "latest_payslip": latest[0] if latest else None,
+    }
+
+
+# ---------------------------------------------------------------- attendance
+
+
+@api.post("/attendance/punch")
+async def punch(body: PunchIn, user: dict = Depends(current_user)):
+    rec = await today_record(user["id"])
+    if rec and rec.get("punch_out"):
+        raise HTTPException(400, "You've already completed today's shift")
+    distance = None
+    office = await db.offices.find_one({"id": user.get("office_id", "blr")}, NO_ID)
+    if body.lat is not None and body.lng is not None and office:
+        distance = round(haversine_m(body.lat, body.lng, office["lat"], office["lng"]))
+    wfh = body.wfh if not rec else rec.get("mode") == "wfh"
+    if not wfh and not rec:  # geofence applies to punch-in only; punch-out is allowed from anywhere
+        if distance is None:
+            raise HTTPException(400, "Location is needed to punch from office. Turn on WFH if you're working remotely.")
+        if distance > office["radius_m"]:
+            raise HTTPException(400, f"You're {distance/1000:.1f} km from {office['name']}. Move within {office['radius_m']} m or switch to WFH.")
+    n = now_utc()
+    if not rec:
+        settings = await get_settings()
+        rec = {
+            "id": new_id(), "user_id": user["id"], "date": today_ist().isoformat(), "punch_in": n.isoformat(), "punch_out": None,
+            "mode": "wfh" if wfh else "office", "in_lat": body.lat, "in_lng": body.lng, "in_distance_m": distance,
+            "status": status_for(n.astimezone(IST), wfh, settings), "hours": 0, "regularized": False,
+        }
+        await db.attendance.insert_one(dict(rec))
+        rec.pop("_id", None)
+        return {"action": "in", "record": rec}
+    hours = round((n - datetime.fromisoformat(rec["punch_in"])).total_seconds() / 3600, 2)
+    await db.attendance.update_one({"id": rec["id"]}, {"$set": {"punch_out": n.isoformat(), "hours": hours, "out_lat": body.lat, "out_lng": body.lng}})
+    rec.update({"punch_out": n.isoformat(), "hours": hours})
+    return {"action": "out", "record": rec}
+
+
+@api.get("/attendance/month")
+async def attendance_month(month: str = Query(..., pattern=r"^\d{4}-\d{2}$"), user: dict = Depends(current_user)):
+    y, m = map(int, month.split("-"))
+    first = date(y, m, 1)
+    last = date(y + (m // 12), (m % 12) + 1, 1) - timedelta(days=1)
+    recs = await db.attendance.find({"user_id": user["id"], "date": {"$gte": first.isoformat(), "$lte": last.isoformat()}}, NO_ID).to_list(40)
+    by = {r["date"]: r for r in recs}
+    leaves = await db.leaves.find({"user_id": user["id"], "status": "approved", "from_date": {"$lte": last.isoformat()}, "to_date": {"$gte": first.isoformat()}}, NO_ID).to_list(50)
+    leave_days = set()
+    for lv in leaves:
+        d = date.fromisoformat(lv["from_date"])
+        while d <= date.fromisoformat(lv["to_date"]):
+            leave_days.add(d.isoformat())
+            d += timedelta(days=1)
+    today = today_ist()
+    joined = user.get("joining_date") or "2000-01-01"
+    days, counts = [], {"present": 0, "late": 0, "wfh": 0, "absent": 0, "leave": 0, "holiday": 0}
+    d = first
+    while d <= last:
+        k = d.isoformat()
+        if k in by:
+            st = by[k]["status"]
+        elif is_off_day(d):
+            st = "holiday"
+        elif k in leave_days:
+            st = "leave"
+        elif d < today and k >= joined:
+            st = "absent"
+        else:
+            st = "none"
+        if st in counts:
+            counts[st] += 1
+        days.append({"date": k, "status": st, "holiday": HOLIDAYS.get(k)})
+        d += timedelta(days=1)
+    logs = sorted(recs, key=lambda r: r["date"], reverse=True)
+    total_hours = round(sum(r.get("hours") or 0 for r in recs), 1)
+    return {"month": month, "days": days, "logs": logs, "counts": counts, "total_hours": total_hours}
+
+
+@api.post("/attendance/regularize")
+async def regularize(body: RegularizeIn, user: dict = Depends(current_user)):
+    d = parse_date(body.date)
+    if d >= today_ist() + timedelta(days=1):
+        raise HTTPException(400, "You can't regularize a future date")
+    if hhmm_to_min(body.punch_out) <= hhmm_to_min(body.punch_in):
+        raise HTTPException(400, "Punch-out must be after punch-in")
+    if await db.regularizations.find_one({"user_id": user["id"], "date": body.date, "status": "pending"}):
+        raise HTTPException(400, "A request for this date is already pending")
+    doc = {"id": new_id(), "user_id": user["id"], **body.model_dump(), "status": "pending", "approver_id": await approver_for(user),
+           "comment": "", "created_at": now_utc().isoformat()}
+    await db.regularizations.insert_one(dict(doc))
+    return {k: v for k, v in doc.items() if k != "_id"}
+
+
+@api.get("/attendance/regularizations")
+async def my_regularizations(user: dict = Depends(current_user)):
+    return await db.regularizations.find({"user_id": user["id"]}, NO_ID).sort("created_at", -1).to_list(100)
+
+
+# ---------------------------------------------------------------- leaves
+
+
+@api.post("/leaves")
+async def apply_leave(body: LeaveIn, user: dict = Depends(current_user)):
+    f, t = parse_date(body.from_date), parse_date(body.to_date)
+    if t < f:
+        raise HTTPException(400, "End date must be on or after start date")
+    if body.half_day and f != t:
+        raise HTTPException(400, "Half-day leave must be for a single date")
+    days = 0.5 if body.half_day else business_days(f, t)
+    if body.half_day and is_off_day(f):
+        days = 0
+    if days <= 0:
+        raise HTTPException(400, "Selected dates fall on weekends or holidays")
+    overlap = await db.leaves.find_one({"user_id": user["id"], "status": {"$in": ["pending", "approved"]}, "from_date": {"$lte": body.to_date}, "to_date": {"$gte": body.from_date}})
+    if overlap:
+        raise HTTPException(400, "You already have a leave request covering these dates")
+    pend = await db.leaves.find({"user_id": user["id"], "status": "pending", "leave_type": body.leave_type}, {"_id": 0, "days": 1}).to_list(100)
+    available = user.get("leave_balance", {}).get(body.leave_type, 0) - sum(p["days"] for p in pend)
+    if days > available:
+        raise HTTPException(400, f"Insufficient {body.leave_type} leave balance. Available: {available:g} day(s)")
+    doc = {"id": new_id(), "user_id": user["id"], **body.model_dump(), "days": days, "status": "pending", "approver_id": await approver_for(user),
+           "comment": "", "created_at": now_utc().isoformat()}
+    await db.leaves.insert_one(dict(doc))
+    return {k: v for k, v in doc.items() if k != "_id"}
+
+
+@api.get("/leaves")
+async def my_leaves(user: dict = Depends(current_user)):
+    items = await db.leaves.find({"user_id": user["id"]}, NO_ID).sort("created_at", -1).to_list(200)
+    return {"balance": user.get("leave_balance", {}), "items": items}
+
+
+@api.get("/leaves/preview")
+async def leave_preview(from_date: str, to_date: str, half_day: bool = False, user: dict = Depends(current_user)):
+    f, t = parse_date(from_date), parse_date(to_date)
+    if t < f:
+        return {"days": 0}
+    return {"days": (0.5 if not is_off_day(f) else 0) if half_day else business_days(f, t)}
+
+
+# ---------------------------------------------------------------- payslips & documents
+
+
+@api.get("/payslips")
+async def my_payslips(user: dict = Depends(current_user)):
+    return await db.payslips.find({"user_id": user["id"], "published": True}, NO_ID).sort("month", -1).to_list(36)
+
+
+@api.get("/payslips/{pid}")
+async def payslip(pid: str, user: dict = Depends(current_user)):
+    p = await db.payslips.find_one({"id": pid}, NO_ID)
+    if not p or (p["user_id"] != user["id"] and user["role"] != "hr_admin"):
+        raise HTTPException(404, "Payslip not found")
+    return p
+
+
+POLICIES = [
+    {"id": "pol-leave", "title": "Leave Policy 2026", "category": "Policy", "body": "Every employee receives 12 Casual, 10 Sick and 18 Earned leaves per calendar year. Casual leaves cannot be carried forward. Earned leaves up to 30 days may be carried forward. Sick leave beyond 2 consecutive days needs a medical certificate. All leave is approved by your reporting manager in Time Mark."},
+    {"id": "pol-wfh", "title": "Work From Home Policy", "category": "Policy", "body": "Employees may work from home up to 2 days per week with manager consent. Mark WFH on the punch card before punching in. Be reachable during core hours 11:00–16:00 IST. Office punches must be recorded within the office geofence."},
+    {"id": "pol-reimb", "title": "Reimbursement Policy", "category": "Policy", "body": "Submit claims within 30 days of the expense with a clear receipt. Monthly limits: Internet ₹1,500, Food ₹3,000 (client meetings), Travel as per actuals for approved trips, Medical up to ₹15,000 per year. Approved claims are paid with the next payroll run."},
+    {"id": "pol-coc", "title": "Code of Conduct", "category": "Policy", "body": "Time Mark expects every colleague to act with integrity, respect and fairness. Harassment of any kind is not tolerated. Report concerns to HR in confidence at hr@timemark.in. Protect company and customer data at all times."},
+]
+
+
+@api.get("/documents")
+async def documents(user: dict = Depends(current_user)):
+    slips = await db.payslips.find({"user_id": user["id"], "published": True}, {"_id": 0, "gross": 1, "total_deductions": 1, "net_pay": 1, "deductions": 1}).to_list(36)
+    annual_gross = float(user.get("monthly_gross", 50000)) * 12
+    tds = round(sum(sum(d["amount"] for d in s["deductions"] if "TDS" in d["label"]) for s in slips) * 2)
+    form16 = {
+        "id": "form16-fy2526", "title": "Form 16 · FY 2025-26", "category": "Tax",
+        "body": f"Certificate under Section 203 of the Income-tax Act, 1961 for tax deducted at source on salary.\n\nEmployer: Time Mark Technologies Pvt. Ltd. (TAN BLRT01234E)\nEmployee: {user['name']} ({user.get('pan', 'ABCDE1234F')})\nAssessment Year: 2026-27\n\nGross salary: ₹{annual_gross:,.0f}\nStandard deduction: ₹75,000\nTaxable income: ₹{max(0, annual_gross - 75000):,.0f}\nTotal tax deducted (TDS): ₹{tds:,.0f}\n\nThis is a system-generated document.",
+    }
+    return [form16, *POLICIES]
+
+
+# ---------------------------------------------------------------- storage
+
+
+STORAGE_BASE = (os.environ.get("INTEGRATION_PROXY_URL") or "").strip() or "https://integrations.emergentagent.com"
+STORAGE_URL = STORAGE_BASE.rstrip("/") + "/objstore/api/v1/storage"
+EMERGENT_KEY = os.environ.get("EMERGENT_LLM_KEY")
+storage_key: Optional[str] = None
+
+
+def init_storage() -> str:
+    global storage_key
+    if storage_key:
+        return storage_key
+    resp = requests.post(f"{STORAGE_URL}/init", json={"emergent_key": EMERGENT_KEY}, timeout=30)
+    resp.raise_for_status()
+    storage_key = resp.json()["storage_key"]
+    return storage_key
+
+
+def put_object(path: str, data: bytes, content_type: str) -> dict:
+    global storage_key
+    key = init_storage()
+    resp = requests.put(f"{STORAGE_URL}/objects/{path}", headers={"X-Storage-Key": key, "Content-Type": content_type}, data=data, timeout=120)
+    if resp.status_code == 503:
+        storage_key = None
+        key = init_storage()
+        resp = requests.put(f"{STORAGE_URL}/objects/{path}", headers={"X-Storage-Key": key, "Content-Type": content_type}, data=data, timeout=120)
+    if resp.status_code == 402:
+        raise HTTPException(402, "Storage credits exhausted. Please try again later.")
+    resp.raise_for_status()
+    return resp.json()
+
+
+def get_object(path: str) -> tuple[bytes, str]:
+    key = init_storage()
+    resp = requests.get(f"{STORAGE_URL}/objects/{path}", headers={"X-Storage-Key": key}, timeout=60)
+    resp.raise_for_status()
+    return resp.content, resp.headers.get("Content-Type", "application/octet-stream")
+
+
+ALLOWED_TYPES = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "image/heic": "heic", "image/jpg": "jpg"}
+
+
+@api.post("/upload")
+async def upload(file: UploadFile = File(...), user: dict = Depends(current_user)):
+    ctype = (file.content_type or "image/jpeg").lower()
+    if ctype not in ALLOWED_TYPES:
+        raise HTTPException(400, "Only JPG, PNG, WEBP or HEIC images are allowed")
+    data = await file.read()
+    if len(data) > 8 * 1024 * 1024:
+        raise HTTPException(400, "Receipt must be under 8 MB")
+    path = f"{APP_NAME}/uploads/{user['id']}/{uuid.uuid4()}.{ALLOWED_TYPES[ctype]}"
+    result = await run_in_threadpool(put_object, path, data, ctype)
+    await db.files.insert_one({"id": new_id(), "storage_path": result["path"], "owner_id": user["id"], "content_type": ctype,
+                               "original_filename": file.filename, "size": len(data), "is_deleted": False, "created_at": now_utc().isoformat()})
+    return {"path": result["path"]}
+
+
+@api.get("/files/{path:path}")
+async def download(path: str, user: dict = Depends(current_user)):
+    rec = await db.files.find_one({"storage_path": path, "is_deleted": False}, NO_ID)
+    if not rec:
+        raise HTTPException(404, "File not found")
+    if rec["owner_id"] != user["id"] and user["role"] != "hr_admin":
+        allowed = user["role"] == "manager" and await db.claims.find_one({"receipt_path": path, "approver_id": user["id"]})
+        if not allowed:
+            raise HTTPException(403, "You don't have access to this file")
+    data, ctype = await run_in_threadpool(get_object, path)
+    return Response(content=data, media_type=rec.get("content_type", ctype), headers={"Cache-Control": "private, max-age=86400"})
+
+
+# ---------------------------------------------------------------- claims
+
+
+@api.post("/claims")
+async def create_claim(body: ClaimIn, user: dict = Depends(current_user)):
+    d = parse_date(body.date)
+    if d > today_ist():
+        raise HTTPException(400, "Expense date can't be in the future")
+    if body.receipt_path and not await db.files.find_one({"storage_path": body.receipt_path, "owner_id": user["id"]}):
+        raise HTTPException(400, "Receipt not found, please upload again")
+    doc = {"id": new_id(), "user_id": user["id"], **body.model_dump(), "status": "pending", "approver_id": await approver_for(user),
+           "comment": "", "created_at": now_utc().isoformat(), "timeline": [{"status": "pending", "at": now_utc().isoformat()}]}
+    await db.claims.insert_one(dict(doc))
+    return {k: v for k, v in doc.items() if k != "_id"}
+
+
+@api.get("/claims")
+async def my_claims(user: dict = Depends(current_user)):
+    return await db.claims.find({"user_id": user["id"]}, NO_ID).sort("created_at", -1).to_list(200)
+
+
+@api.post("/claims/{cid}/pay")
+async def pay_claim(cid: str, user: dict = Depends(require_roles("hr_admin"))):
+    c = await db.claims.find_one({"id": cid}, NO_ID)
+    if not c or c["status"] != "approved":
+        raise HTTPException(400, "Only approved claims can be marked paid")
+    await db.claims.update_one({"id": cid}, {"$set": {"status": "paid"}, "$push": {"timeline": {"status": "paid", "at": now_utc().isoformat()}}})
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------- approvals
+
+
+COLL = {"leave": "leaves", "regularization": "regularizations", "claim": "claims"}
+
+
+@api.get("/approvals")
+async def approvals(user: dict = Depends(require_roles("manager", "hr_admin"))):
+    q = {"status": "pending", "user_id": {"$ne": user["id"]}}
+    if user["role"] == "manager":
+        q["approver_id"] = user["id"]
+    leaves, regs, claims = await asyncio.gather(
+        db.leaves.find(q, NO_ID).sort("created_at", -1).to_list(200),
+        db.regularizations.find(q, NO_ID).sort("created_at", -1).to_list(200),
+        db.claims.find(q, NO_ID).sort("created_at", -1).to_list(200),
+    )
+    to_pay = await db.claims.find({"status": "approved"}, NO_ID).sort("created_at", -1).to_list(200) if user["role"] == "hr_admin" else []
+    names = await user_names([x["user_id"] for x in leaves + regs + claims + to_pay])
+    tag = lambda items, t: [{**x, "type": t, "employee": names.get(x["user_id"], {})} for x in items]
+    return {"leaves": tag(leaves, "leave"), "regularizations": tag(regs, "regularization"), "claims": tag(claims, "claim"), "to_pay": tag(to_pay, "claim")}
+
+
+@api.post("/approvals/{kind}/{item_id}")
+async def decide(kind: Literal["leave", "regularization", "claim"], item_id: str, body: DecisionIn, user: dict = Depends(require_roles("manager", "hr_admin"))):
+    coll = db[COLL[kind]]
+    item = await coll.find_one({"id": item_id}, NO_ID)
+    if not item or item["status"] != "pending":
+        raise HTTPException(404, "Request not found or already processed")
+    if user["role"] == "manager" and item["approver_id"] != user["id"]:
+        raise HTTPException(403, "This request isn't assigned to you")
+    if item["user_id"] == user["id"]:
+        raise HTTPException(403, "You can't approve your own request")
+    status = "approved" if body.action == "approve" else "rejected"
+    if status == "approved" and kind == "leave":
+        emp = await db.users.find_one({"id": item["user_id"]}, NO_ID)
+        bal = emp.get("leave_balance", {}).get(item["leave_type"], 0)
+        if bal < item["days"]:
+            raise HTTPException(400, "Employee no longer has enough leave balance")
+        await db.users.update_one({"id": item["user_id"]}, {"$inc": {f"leave_balance.{item['leave_type']}": -item["days"]}})
+    if status == "approved" and kind == "regularization":
+        settings = await get_settings()
+        d = date.fromisoformat(item["date"])
+        pin = datetime.combine(d, datetime.strptime(item["punch_in"], "%H:%M").time(), IST)
+        pout = datetime.combine(d, datetime.strptime(item["punch_out"], "%H:%M").time(), IST)
+        await db.attendance.update_one(
+            {"user_id": item["user_id"], "date": item["date"]},
+            {"$set": {"punch_in": pin.astimezone(timezone.utc).isoformat(), "punch_out": pout.astimezone(timezone.utc).isoformat(),
+                      "hours": round((pout - pin).total_seconds() / 3600, 2), "status": status_for(pin, False, settings), "regularized": True},
+             "$setOnInsert": {"id": new_id(), "mode": "office"}},
+            upsert=True,
+        )
+    update = {"$set": {"status": status, "comment": body.comment, "decided_by": user["id"], "decided_at": now_utc().isoformat()}}
+    if kind == "claim":
+        update["$push"] = {"timeline": {"status": status, "at": now_utc().isoformat()}}
+    await coll.update_one({"id": item_id}, update)
+    return {"ok": True, "status": status}
+
+
+# ---------------------------------------------------------------- announcements
+
+
+@api.get("/announcements")
+async def list_announcements(user: dict = Depends(current_user)):
+    return await db.announcements.find({}, NO_ID).sort("created_at", -1).to_list(50)
+
+
+@api.post("/announcements")
+async def post_announcement(body: AnnouncementIn, user: dict = Depends(require_roles("hr_admin"))):
+    doc = {"id": new_id(), **body.model_dump(), "posted_by": user["name"], "created_at": now_utc().isoformat()}
+    await db.announcements.insert_one(dict(doc))
+    return {k: v for k, v in doc.items() if k != "_id"}
+
+
+# ---------------------------------------------------------------- admin
+
+
+@api.get("/admin/employees")
+async def employees(user: dict = Depends(require_roles("hr_admin"))):
+    docs = await db.users.find({}, {"_id": 0, "password_hash": 0}).sort("name", 1).to_list(1000)
+    return docs
+
+
+@api.post("/admin/employees")
+async def create_employee(body: EmployeeIn, user: dict = Depends(require_roles("hr_admin"))):
+    if await db.users.find_one({"email": body.email.lower()}):
+        raise HTTPException(400, "An employee with this email already exists")
+    count = await db.users.count_documents({})
+    data = body.model_dump()
+    pw = data.pop("password")
+    doc = {"id": new_id(), **data, "email": body.email.lower(), "employee_code": f"TM{1001 + count}", "password_hash": hash_pw(pw),
+           "phone": "", "joining_date": today_ist().isoformat(), "leave_balance": {"casual": 12, "sick": 10, "earned": 18}, "active": True,
+           "created_at": now_utc().isoformat()}
+    await db.users.insert_one(dict(doc))
+    return public_user(doc)
+
+
+@api.patch("/admin/employees/{eid}")
+async def update_employee(eid: str, body: EmployeeUpdate, user: dict = Depends(require_roles("hr_admin"))):
+    upd = {k: v for k, v in body.model_dump().items() if v is not None}
+    if not upd:
+        raise HTTPException(400, "Nothing to update")
+    res = await db.users.update_one({"id": eid}, {"$set": upd})
+    if not res.matched_count:
+        raise HTTPException(404, "Employee not found")
+    return public_user(await db.users.find_one({"id": eid}, NO_ID))
+
+
+@api.get("/offices")
+async def offices(user: dict = Depends(current_user)):
+    return await db.offices.find({}, NO_ID).to_list(20)
+
+
+@api.put("/admin/offices/{oid}")
+async def update_office(oid: str, body: OfficeUpdate, user: dict = Depends(require_roles("hr_admin"))):
+    upd = {k: v for k, v in body.model_dump().items() if v is not None}
+    res = await db.offices.update_one({"id": oid}, {"$set": upd})
+    if not res.matched_count:
+        raise HTTPException(404, "Office not found")
+    return await db.offices.find_one({"id": oid}, NO_ID)
+
+
+@api.get("/admin/shift")
+async def get_shift(user: dict = Depends(current_user)):
+    return await get_settings()
+
+
+@api.put("/admin/shift")
+async def put_shift(body: ShiftUpdate, user: dict = Depends(require_roles("hr_admin"))):
+    if hhmm_to_min(body.shift_end) <= hhmm_to_min(body.shift_start):
+        raise HTTPException(400, "Shift end must be after shift start")
+    await db.settings.update_one({"id": "shift"}, {"$set": body.model_dump()}, upsert=True)
+    return await get_settings()
+
+
+@api.get("/admin/payroll")
+async def payroll_months(user: dict = Depends(require_roles("hr_admin"))):
+    pipeline = [{"$group": {"_id": "$month", "count": {"$sum": 1}, "total_net": {"$sum": "$net_pay"}, "published": {"$min": "$published"}}}, {"$sort": {"_id": -1}}, {"$limit": 12}]
+    rows = await db.payslips.aggregate(pipeline).to_list(12)
+    return [{"month": r["_id"], "month_label": month_label(r["_id"]), "count": r["count"], "total_net": r["total_net"], "published": r["published"]} for r in rows]
+
+
+@api.post("/admin/payroll/generate")
+async def generate_payroll(body: PayrollIn, user: dict = Depends(require_roles("hr_admin"))):
+    users = await db.users.find({"active": True}, NO_ID).to_list(1000)
+    for u in users:
+        slip = compute_payslip(u, body.month, body.publish)
+        existing = await db.payslips.find_one({"user_id": u["id"], "month": body.month}, {"_id": 0, "id": 1, "published": 1})
+        if existing:
+            slip["id"] = existing["id"]
+            slip["published"] = existing.get("published", False) or body.publish
+        await db.payslips.replace_one({"user_id": u["id"], "month": body.month}, slip, upsert=True)
+    return {"ok": True, "count": len(users), "month_label": month_label(body.month)}
+
+
+@api.post("/admin/payroll/publish")
+async def publish_payroll(body: PayrollIn, user: dict = Depends(require_roles("hr_admin"))):
+    res = await db.payslips.update_many({"month": body.month}, {"$set": {"published": body.publish}})
+    return {"ok": True, "count": res.modified_count}
+
+
+# ---------------------------------------------------------------- seed
+
+
+async def seed():
+    if await db.meta.find_one({"id": "seed_v1"}):
+        return
+    logger.info("Seeding Time Mark demo data")
+    offices_seed = [
+        {"id": "blr", "name": "Bengaluru HQ · Koramangala", "city": "Bengaluru", "lat": 12.9352, "lng": 77.6245, "radius_m": 300},
+        {"id": "bom", "name": "Mumbai · BKC", "city": "Mumbai", "lat": 19.0607, "lng": 72.8656, "radius_m": 300},
+        {"id": "del", "name": "Delhi NCR · Cyber City", "city": "Gurugram", "lat": 28.4950, "lng": 77.0895, "radius_m": 300},
+    ]
+    for o in offices_seed:
+        await db.offices.update_one({"id": o["id"]}, {"$setOnInsert": o}, upsert=True)
+    await db.settings.update_one({"id": "shift"}, {"$setOnInsert": {"id": "shift", "shift_start": "09:30", "shift_end": "18:30", "grace_minutes": 15}}, upsert=True)
+
+    hr_id, mgr_id, emp_id = new_id(), new_id(), new_id()
+    people = [
+        {"id": hr_id, "email": "hr@timemark.in", "pw": "HrAdmin@123", "name": "Kavya Iyer", "role": "hr_admin", "designation": "HR Business Partner", "department": "People Ops", "manager_id": None, "office_id": "blr", "monthly_gross": 120000, "employee_code": "TM1001"},
+        {"id": mgr_id, "email": "manager@timemark.in", "pw": "Manager@123", "name": "Rohan Mehta", "role": "manager", "designation": "Engineering Manager", "department": "Engineering", "manager_id": hr_id, "office_id": "blr", "monthly_gross": 185000, "employee_code": "TM1002"},
+        {"id": emp_id, "email": "employee@timemark.in", "pw": "Employee@123", "name": "Aarav Sharma", "role": "employee", "designation": "Software Engineer II", "department": "Engineering", "manager_id": mgr_id, "office_id": "blr", "monthly_gross": 95000, "employee_code": "TM1003"},
+        {"id": new_id(), "email": "priya.nair@timemark.in", "pw": "Welcome@123", "name": "Priya Nair", "role": "employee", "designation": "Product Designer", "department": "Design", "manager_id": mgr_id, "office_id": "bom", "monthly_gross": 88000, "employee_code": "TM1004"},
+        {"id": new_id(), "email": "vikram.singh@timemark.in", "pw": "Welcome@123", "name": "Vikram Singh", "role": "employee", "designation": "QA Engineer", "department": "Engineering", "manager_id": mgr_id, "office_id": "del", "monthly_gross": 72000, "employee_code": "TM1005"},
+    ]
+    rnd = random.Random(42)
+    for p in people:
+        pw = p.pop("pw")
+        doc = {**p, "password_hash": hash_pw(pw), "phone": f"+91 98{rnd.randint(10000000, 99999999)}", "joining_date": "2023-04-03",
+               "pan": f"{''.join(rnd.choice('ABCDEFGHJKLMNPQRSTUVWXYZ') for _ in range(5))}{rnd.randint(1000, 9999)}F", "uan": f"1009{rnd.randint(10000000, 99999999)}",
+               "bank": f"HDFC Bank ••{rnd.randint(1000, 9999)}", "leave_balance": {"casual": 8, "sick": 7, "earned": 14.5}, "active": True, "created_at": now_utc().isoformat()}
+        await db.users.update_one({"email": p["email"]}, {"$setOnInsert": doc}, upsert=True)
+    users = await db.users.find({}, NO_ID).to_list(100)
+    by_email = {u["email"]: u for u in users}
+    hr_id, mgr_id, emp_id = by_email["hr@timemark.in"]["id"], by_email["manager@timemark.in"]["id"], by_email["employee@timemark.in"]["id"]
+
+    # attendance for the last ~70 days
+    today = today_ist()
+    for u in users:
+        d = today - timedelta(days=70)
+        while d < today:
+            if not is_off_day(d):
+                r = rnd.random()
+                if r < 0.06:
+                    d += timedelta(days=1)
+                    continue  # absent
+                mode = "wfh" if r < 0.22 else "office"
+                late = 0.22 <= r < 0.32
+                start_min = (9 * 60 + 40 + rnd.randint(5, 50)) if late else (9 * 60 + rnd.randint(0, 40))
+                dur = rnd.randint(500, 570)
+                pin = datetime.combine(d, datetime.min.time(), IST) + timedelta(minutes=start_min)
+                pout = pin + timedelta(minutes=dur)
+                await db.attendance.update_one({"user_id": u["id"], "date": d.isoformat()}, {"$setOnInsert": {
+                    "id": new_id(), "user_id": u["id"], "date": d.isoformat(), "punch_in": pin.astimezone(timezone.utc).isoformat(),
+                    "punch_out": pout.astimezone(timezone.utc).isoformat(), "mode": mode, "status": "wfh" if mode == "wfh" else ("late" if late else "present"),
+                    "hours": round(dur / 60, 2), "regularized": False}}, upsert=True)
+            d += timedelta(days=1)
+
+    # payslips: previous 6 months
+    for u in users:
+        y, m = today.year, today.month
+        for _ in range(6):
+            m -= 1
+            if m == 0:
+                y, m = y - 1, 12
+            slip = compute_payslip(u, f"{y}-{m:02d}", True)
+            await db.payslips.update_one({"user_id": u["id"], "month": slip["month"]}, {"$setOnInsert": slip}, upsert=True)
+
+    def ago(days):
+        return (now_utc() - timedelta(days=days)).isoformat()
+
+    def biz(offset):
+        d = today + timedelta(days=offset)
+        while is_off_day(d):
+            d += timedelta(days=1)
+        return d.isoformat()
+
+    priya = by_email["priya.nair@timemark.in"]["id"]
+    vikram = by_email["vikram.singh@timemark.in"]["id"]
+    leaves = [
+        {"user_id": emp_id, "leave_type": "earned", "from_date": biz(-40), "to_date": biz(-40), "half_day": False, "reason": "Family function in Mysuru", "days": 1, "status": "approved", "approver_id": mgr_id, "comment": "Enjoy!", "created_at": ago(45)},
+        {"user_id": emp_id, "leave_type": "sick", "from_date": biz(-20), "to_date": biz(-20), "half_day": True, "reason": "Doctor appointment", "days": 0.5, "status": "rejected", "approver_id": mgr_id, "comment": "Please use WFH for half-day appointments", "created_at": ago(22)},
+        {"user_id": emp_id, "leave_type": "casual", "from_date": biz(10), "to_date": biz(11), "half_day": False, "reason": "Personal errands", "days": 2, "status": "pending", "approver_id": mgr_id, "comment": "", "created_at": ago(1)},
+        {"user_id": priya, "leave_type": "earned", "from_date": biz(14), "to_date": biz(18), "half_day": False, "reason": "Trip to Goa with family", "days": business_days(date.fromisoformat(biz(14)), date.fromisoformat(biz(18))), "status": "pending", "approver_id": mgr_id, "comment": "", "created_at": ago(2)},
+        {"user_id": vikram, "leave_type": "sick", "from_date": biz(1), "to_date": biz(1), "half_day": False, "reason": "Fever and cold", "days": 1, "status": "pending", "approver_id": mgr_id, "comment": "", "created_at": ago(0)},
+        {"user_id": mgr_id, "leave_type": "casual", "from_date": biz(20), "to_date": biz(20), "half_day": False, "reason": "Bank work", "days": 1, "status": "pending", "approver_id": hr_id, "comment": "", "created_at": ago(1)},
+    ]
+    for lv in leaves:
+        await db.leaves.insert_one({"id": new_id(), **lv})
+    regs = [
+        {"user_id": vikram, "date": biz(-3) if date.fromisoformat(biz(-3)) < today else (today - timedelta(days=3)).isoformat(), "kind": "missed_punch", "punch_in": "09:20", "punch_out": "18:40", "reason": "Forgot to punch out after client call", "status": "pending", "approver_id": mgr_id, "comment": "", "created_at": ago(1)},
+        {"user_id": priya, "date": (today - timedelta(days=6)).isoformat(), "kind": "time_correction", "punch_in": "09:25", "punch_out": "18:30", "reason": "Metro delay, was at the office gate on time", "status": "pending", "approver_id": mgr_id, "comment": "", "created_at": ago(2)},
+    ]
+    for r in regs:
+        await db.regularizations.insert_one({"id": new_id(), **r})
+    claims = [
+        {"user_id": emp_id, "category": "Internet", "amount": 1199, "date": (today - timedelta(days=12)).isoformat(), "description": "Airtel broadband – November", "status": "paid", "timeline": [{"status": "pending", "at": ago(12)}, {"status": "approved", "at": ago(10)}, {"status": "paid", "at": ago(5)}]},
+        {"user_id": emp_id, "category": "Travel", "amount": 2450, "date": (today - timedelta(days=6)).isoformat(), "description": "Uber to client office, Whitefield", "status": "approved", "timeline": [{"status": "pending", "at": ago(6)}, {"status": "approved", "at": ago(4)}]},
+        {"user_id": emp_id, "category": "Food", "amount": 860, "date": (today - timedelta(days=2)).isoformat(), "description": "Team lunch with client", "status": "pending", "timeline": [{"status": "pending", "at": ago(2)}]},
+        {"user_id": priya, "category": "Medical", "amount": 3200, "date": (today - timedelta(days=4)).isoformat(), "description": "Eye check-up and glasses", "status": "pending", "timeline": [{"status": "pending", "at": ago(3)}]},
+    ]
+    for c in claims:
+        await db.claims.insert_one({"id": new_id(), **c, "receipt_path": None, "approver_id": mgr_id, "comment": "", "created_at": c["timeline"][0]["at"]})
+    anns = [
+        {"title": "Diwali bonus credited 🎉", "body": "The festive bonus has been credited with your October salary. Wishing you and your family a bright Diwali!", "tag": "Payroll", "created_at": ago(30)},
+        {"title": "New WFH policy is live", "body": "You can now work from home up to 2 days a week. Remember to toggle WFH on the punch card before punching in.", "tag": "Policy", "created_at": ago(9)},
+        {"title": "Year-end town hall on Dec 19", "body": "Join us at Bengaluru HQ or on the live stream at 4:00 PM IST. Snacks and awards await!", "tag": "Event", "created_at": ago(1)},
+    ]
+    for a in anns:
+        await db.announcements.insert_one({"id": new_id(), **a, "posted_by": "Kavya Iyer"})
+    await db.meta.insert_one({"id": "seed_v1", "at": now_utc().isoformat()})
+
+
+app.include_router(api)
+
+app.add_middleware(CORSMiddleware, allow_credentials=False, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+
 
 @app.on_event("startup")
-async def start_index_build():
-    app.state.index_task = asyncio.create_task(ensure_indexes())  # background: a big index build must not block boot
+async def startup():
+    app.state.index_task = asyncio.create_task(ensure_indexes())
+    try:
+        await seed()
+    except Exception as exc:
+        logger.exception("seed failed: %s", exc)
+    try:
+        await run_in_threadpool(init_storage)
+    except Exception as exc:
+        logger.error("storage init failed: %s", exc)
+
 
 @app.on_event("shutdown")
 async def shutdown_db_client():
-    app.state.index_task.cancel()  # stop a build still running before its client closes
+    app.state.index_task.cancel()
     with suppress(asyncio.CancelledError):
         await app.state.index_task
     client.close()

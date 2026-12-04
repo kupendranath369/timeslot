@@ -1,26 +1,76 @@
 import { QueryClientProvider } from "@tanstack/react-query";
+import { useFonts } from "expo-font";
 import { Stack } from "expo-router";
+import { StatusBar } from "expo-status-bar";
+import { useEffect, useState } from "react";
 import { LogBox, StyleSheet } from "react-native";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { KeyboardProvider } from "react-native-keyboard-controller";
 
+import { AuthProvider } from "@/src/auth";
 import { ErrorBoundary } from "@/src/components/error-boundary";
 import { queryClient } from "@/src/query-client";
+import { ColorScheme, setColorScheme, THEME_KEY, useTheme } from "@/src/theme";
+import { ToastProvider } from "@/src/toast";
+import { storage } from "@/src/utils/storage";
 
 // Disable logbox errors etc so that users can see the app
 // and agent works as expected.
-LogBox.ignoreAllLogs(true)
+LogBox.ignoreAllLogs(true);
+
+function AppStack() {
+  const { colors, scheme } = useTheme();
+  return (
+    <>
+      <StatusBar style={scheme === "dark" ? "light" : "dark"} />
+      <Stack
+        screenOptions={{
+          headerShown: false,
+          contentStyle: { backgroundColor: colors.surface },
+        }}
+      >
+        <Stack.Screen name="index" />
+        <Stack.Screen name="login" />
+        <Stack.Screen name="(tabs)" />
+        <Stack.Screen name="profile" />
+        <Stack.Screen name="approvals" />
+        <Stack.Screen name="admin" />
+      </Stack>
+    </>
+  );
+}
 
 export default function RootLayout() {
-  // One app level ErrorBoundary; a render crash shows a reload screen
-  // instead of a blank app. GestureHandlerRootView must wrap the whole tree
-  // or any gesture/swipe/drawer screen crashes in Expo Go.
+  // Prewarm the icon font together with the app fonts so icons render on first paint (Expo Go Android).
+  const [fontsLoaded, fontError] = useFonts({
+    "Geist-Regular": require("../assets/fonts/Geist-Regular.ttf"),
+    "Geist-Medium": require("../assets/fonts/Geist-Medium.ttf"),
+    "Geist-SemiBold": require("../assets/fonts/Geist-SemiBold.ttf"),
+    "Geist-Bold": require("../assets/fonts/Geist-Bold.ttf"),
+    Ionicons: require("@react-native-vector-icons/ionicons/fonts/Ionicons.ttf"),
+  });
+  const [prefLoaded, setPrefLoaded] = useState(false);
+
+  useEffect(() => {
+    storage.getItem<string>(THEME_KEY, "system").then((p) => {
+      if (p === "light" || p === "dark") setColorScheme(p as ColorScheme);
+      setPrefLoaded(true);
+    });
+  }, []);
+
+  const ready = (fontsLoaded || !!fontError) && prefLoaded;
+  if (!ready) return null;
+
   return (
     <GestureHandlerRootView style={styles.root}>
       <ErrorBoundary>
         <QueryClientProvider client={queryClient}>
           <KeyboardProvider>
-            <Stack screenOptions={{ headerShown: false }} />
+            <AuthProvider>
+              <ToastProvider>
+                <AppStack />
+              </ToastProvider>
+            </AuthProvider>
           </KeyboardProvider>
         </QueryClientProvider>
       </ErrorBoundary>
@@ -29,7 +79,5 @@ export default function RootLayout() {
 }
 
 const styles = StyleSheet.create({
-  root: {
-    flex: 1,
-  },
+  root: { flex: 1 },
 });
