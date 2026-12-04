@@ -47,7 +47,10 @@ def test_users(tokens, manager_id):
         assert r.status_code == 200, r.text
         u = r.json()
         assert u["email"] == email and "password_hash" not in u and u["leave_balance"]["casual"] == 12
-        tok = login(email, "Welcome@123")["access_token"]
+        # iter3: HR-created employees have no password until activated via /auth/activate
+        act = requests.post(f"{API}/auth/activate", json={"employee_code": u["employee_code"], "email": email, "password": "Welcome@123"}, timeout=30)
+        assert act.status_code == 200, act.text
+        tok = act.json()["access_token"]
         users.append({"id": u["id"], "email": email, "token": tok})
     yield users
     for u in users:

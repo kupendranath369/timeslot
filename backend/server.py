@@ -39,13 +39,14 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(level
 logger = logging.getLogger(__name__)
 
 INDEXES: dict[str, list[IndexModel]] = {
-    "users": [IndexModel([("email", ASCENDING)], name="email", unique=True), IndexModel([("id", ASCENDING)], name="id", unique=True)],
+    "users": [IndexModel([("email", ASCENDING)], name="email", unique=True), IndexModel([("id", ASCENDING)], name="id", unique=True), IndexModel([("employee_code", ASCENDING)], name="employee_code_unique", unique=True), IndexModel([("google_email", ASCENDING)], name="google_email")],
     "attendance": [IndexModel([("user_id", ASCENDING), ("date", ASCENDING)], name="user_date", unique=True)],
     "leaves": [IndexModel([("user_id", ASCENDING), ("created_at", DESCENDING)], name="user_created"), IndexModel([("approver_id", ASCENDING), ("status", ASCENDING)], name="approver_status")],
     "regularizations": [IndexModel([("user_id", ASCENDING), ("created_at", DESCENDING)], name="user_created"), IndexModel([("approver_id", ASCENDING), ("status", ASCENDING)], name="approver_status")],
     "claims": [IndexModel([("user_id", ASCENDING), ("created_at", DESCENDING)], name="user_created"), IndexModel([("approver_id", ASCENDING), ("status", ASCENDING)], name="approver_status")],
     "payslips": [IndexModel([("user_id", ASCENDING), ("month", DESCENDING)], name="user_month", unique=True)],
     "announcements": [IndexModel([("created_at", DESCENDING)], name="created_desc")],
+    "auth_attempts": [IndexModel([("key", ASCENDING)], name="key", unique=True)],
     "holidays": [IndexModel([("date", ASCENDING)], name="date"), IndexModel([("id", ASCENDING)], name="id", unique=True)],
     "files": [IndexModel([("storage_path", ASCENDING)], name="storage_path", unique=True)],
 }
@@ -96,7 +97,9 @@ def hash_pw(pw: str) -> str:
     return bcrypt.hashpw(pw.encode(), bcrypt.gensalt()).decode()
 
 
-def verify_pw(pw: str, hashed: str) -> bool:
+def verify_pw(pw: str, hashed: Optional[str]) -> bool:
+    if not hashed:
+        return False
     try:
         return bcrypt.checkpw(pw.encode(), hashed.encode())
     except ValueError:
@@ -108,8 +111,11 @@ def make_token(user: dict) -> str:
     return jwt.encode({"sub": user["id"], "role": user["role"], "iat": n, "exp": n + timedelta(days=TOKEN_DAYS)}, JWT_SECRET, algorithm=JWT_ALG)
 
 
-def public_user(u: dict) -> dict:
-    return {k: v for k, v in u.items() if k not in ("password_hash", "_id")}
+def public_user(u: dict, admin: bool = False) -> dict:
+    hidden = ("password_hash", "_id") if admin else ("password_hash", "_id", "activation_code")
+    out = {k: v for k, v in u.items() if k not in hidden}
+    out["has_password"] = bool(u.get("password_hash"))
+    return out
 
 
 def haversine_m(lat1, lng1, lat2, lng2) -> float:
@@ -222,8 +228,19 @@ async def holiday_map(office_id: Optional[str]) -> dict:
 
 
 class LoginIn(BaseModel):
-    email: EmailStr
+    email: str = Field(..., min_length=3, max_length=120)  # work email OR employee ID
     password: str
+
+
+class ActivateIn(BaseModel):
+    employee_code: str = Field(..., min_length=3, max_length=20)
+    email: EmailStr
+    activation_code: str = Field(..., min_length=6, max_length=6)
+    password: str = Field(..., min_length=8, max_length=72)
+
+
+class GoogleSessionIn(BaseModel):
+    session_id: str = Field(..., min_length=4)
 
 
 class PunchIn(BaseModel):
@@ -276,7 +293,7 @@ class EmployeeIn(BaseModel):
     manager_id: Optional[str] = None
     office_id: str = "blr"
     monthly_gross: float = Field(50000, gt=0)
-    password: str = Field("Welcome@123", min_length=6)
+    google_email: Optional[EmailStr] = None
 
 
 class EmployeeUpdate(BaseModel):
@@ -287,6 +304,7 @@ class EmployeeUpdate(BaseModel):
     office_id: Optional[str] = None
     monthly_gross: Optional[float] = None
     active: Optional[bool] = None
+    google_email: Optional[str] = None  # "" clears it
 
 
 class OfficeUpdate(BaseModel):
@@ -350,12 +368,93 @@ async def demo_accounts():
     return [{**d, "name": by.get(d["email"], {}).get("name", d["label"]), "designation": by.get(d["email"], {}).get("designation", "")} for d in DEMO]
 
 
+MAX_ATTEMPTS = 5
+LOCK_MINUTES = 15
+
+
+async def check_lock(key: str):
+    rec = await db.auth_attempts.find_one({"key": key}, NO_ID)
+    if rec and rec.get("locked_until") and datetime.fromisoformat(rec["locked_until"]) > now_utc():
+        raise HTTPException(429, f"Too many attempts. Try again in {LOCK_MINUTES} minutes.")
+
+
+async def record_failure(key: str):
+    rec = await db.auth_attempts.find_one({"key": key}, NO_ID) or {"count": 0}
+    count = rec.get("count", 0) + 1
+    upd = {"key": key, "count": count, "updated_at": now_utc().isoformat()}
+    if count >= MAX_ATTEMPTS:
+        upd.update({"count": 0, "locked_until": (now_utc() + timedelta(minutes=LOCK_MINUTES)).isoformat()})
+    await db.auth_attempts.update_one({"key": key}, {"$set": upd}, upsert=True)
+
+
+async def clear_failures(key: str):
+    await db.auth_attempts.delete_one({"key": key})
+
+
+def new_activation_code() -> str:
+    import secrets
+    return f"{secrets.randbelow(1000000):06d}"
+
+
+def _auth_response(user: dict) -> dict:
+    token = make_token(user)
+    return {"access_token": token, "session_token": token, "token_type": "bearer", "user": public_user(user)}
+
+
 @api.post("/auth/login")
 async def login(body: LoginIn):
-    user = await db.users.find_one({"email": body.email.lower()}, NO_ID)
-    if not user or not verify_pw(body.password, user["password_hash"]) or not user.get("active", True):
-        raise HTTPException(401, "Incorrect email or password")
-    return {"access_token": make_token(user), "token_type": "bearer", "user": public_user(user)}
+    ident = body.email.strip()
+    key = f"login:{ident.lower()}"
+    await check_lock(key)
+    q = {"email": ident.lower()} if "@" in ident else {"employee_code": ident.upper()}
+    user = await db.users.find_one(q, NO_ID)
+    if user and user.get("active", True) and not user.get("password_hash"):
+        raise HTTPException(401, "Your account isn't set up yet. Tap 'Create account' to activate it with your employee ID, or continue with Google.")
+    if not user or not verify_pw(body.password, user.get("password_hash")) or not user.get("active", True):
+        await record_failure(key)
+        raise HTTPException(401, "Incorrect email/employee ID or password")
+    await clear_failures(key)
+    return _auth_response(user)
+
+
+@api.post("/auth/activate")
+async def activate(body: ActivateIn):
+    code = body.employee_code.strip().upper()
+    key = f"activate:{code}"
+    await check_lock(key)
+    user = await db.users.find_one({"employee_code": code}, NO_ID)
+    if user and user.get("password_hash"):
+        raise HTTPException(400, "This account is already active. Sign in with your password or Google.")
+    if (not user or user["email"] != body.email.lower() or not user.get("active", True)
+            or not user.get("activation_code") or user["activation_code"] != body.activation_code.strip()):
+        await record_failure(key)
+        raise HTTPException(400, "Employee ID, work email or activation code doesn't match. Please check with HR.")
+    await clear_failures(key)
+    await db.users.update_one({"id": user["id"]}, {"$set": {"password_hash": hash_pw(body.password), "activated_at": now_utc().isoformat()}, "$unset": {"activation_code": ""}})
+    user = await db.users.find_one({"id": user["id"]}, NO_ID)
+    return _auth_response(user)
+
+
+@api.post("/auth/session")
+async def google_session(body: GoogleSessionIn):
+    import httpx
+
+    async with httpx.AsyncClient(timeout=20) as hc:
+        r = await hc.get("https://api.emergent.sh/auth/v1/env/oauth/session-data", headers={"X-Session-ID": body.session_id})
+    if r.status_code != 200:
+        raise HTTPException(401, "Google sign-in expired. Please try again.")
+    data = r.json()
+    email = (data.get("email") or "").lower()
+    if not email:
+        raise HTTPException(401, "Google didn't share an email address")
+    user = await db.users.find_one({"$or": [{"email": email}, {"google_email": email}]}, NO_ID)
+    if not user:
+        raise HTTPException(403, f"{email} isn't linked to any Time Mark employee. Ask HR to add this Gmail to your profile.")
+    if not user.get("active", True):
+        raise HTTPException(403, "Your account is inactive. Please contact HR.")
+    await db.users.update_one({"id": user["id"]}, {"$set": {"google_linked": True, "google_email": user.get("google_email") or email, "picture": data.get("picture"), "last_google_login": now_utc().isoformat()}})
+    user = await db.users.find_one({"id": user["id"]}, NO_ID)
+    return _auth_response(user)
 
 
 @api.get("/auth/me")
@@ -870,22 +969,28 @@ async def post_announcement(body: AnnouncementIn, user: dict = Depends(require_r
 
 @api.get("/admin/employees")
 async def employees(user: dict = Depends(require_roles("hr_admin"))):
-    docs = await db.users.find({}, {"_id": 0, "password_hash": 0}).sort("name", 1).to_list(1000)
-    return docs
+    docs = await db.users.find({}, NO_ID).sort("name", 1).to_list(1000)
+    return [public_user(d, admin=True) for d in docs]
 
 
 @api.post("/admin/employees")
 async def create_employee(body: EmployeeIn, user: dict = Depends(require_roles("hr_admin"))):
-    if await db.users.find_one({"email": body.email.lower()}):
-        raise HTTPException(400, "An employee with this email already exists")
-    count = await db.users.count_documents({})
+    if await db.users.find_one({"$or": [{"email": body.email.lower()}, {"google_email": body.email.lower()}]}):
+        raise HTTPException(400, "An employee with this email (or linked Gmail) already exists")
+    gmail = body.google_email.lower() if body.google_email else None
+    if gmail and await db.users.find_one({"$or": [{"email": gmail}, {"google_email": gmail}]}):
+        raise HTTPException(400, "This Gmail is already linked to another employee")
+    codes = await db.users.find({"employee_code": {"$regex": r"^TM\d+$"}}, {"_id": 0, "employee_code": 1}).to_list(10000)
+    code = f"TM{max([int(c['employee_code'][2:]) for c in codes] + [1000]) + 1}"
     data = body.model_dump()
-    pw = data.pop("password")
-    doc = {"id": new_id(), **data, "email": body.email.lower(), "employee_code": f"TM{1001 + count}", "password_hash": hash_pw(pw),
+    doc = {"id": new_id(), **data, "google_email": gmail, "email": body.email.lower(), "employee_code": code, "password_hash": None, "activation_code": new_activation_code(),
            "phone": "", "joining_date": today_ist().isoformat(), "leave_balance": {"casual": 12, "sick": 10, "earned": 18}, "active": True,
            "created_at": now_utc().isoformat()}
-    await db.users.insert_one(dict(doc))
-    return public_user(doc)
+    try:
+        await db.users.insert_one(dict(doc))
+    except Exception:
+        raise HTTPException(409, "Please try again — employee ID was just taken")
+    return public_user(doc, admin=True)
 
 
 @api.patch("/admin/employees/{eid}")
@@ -893,10 +998,31 @@ async def update_employee(eid: str, body: EmployeeUpdate, user: dict = Depends(r
     upd = {k: v for k, v in body.model_dump().items() if v is not None}
     if not upd:
         raise HTTPException(400, "Nothing to update")
+    if "google_email" in upd:
+        gmail = upd["google_email"].strip().lower()
+        if gmail:
+            if "@" not in gmail:
+                raise HTTPException(400, "Enter a valid Gmail address")
+            if await db.users.find_one({"id": {"$ne": eid}, "$or": [{"email": gmail}, {"google_email": gmail}]}):
+                raise HTTPException(400, "This Gmail is already linked to another employee")
+        upd["google_email"] = gmail or None
     res = await db.users.update_one({"id": eid}, {"$set": upd})
     if not res.matched_count:
         raise HTTPException(404, "Employee not found")
-    return public_user(await db.users.find_one({"id": eid}, NO_ID))
+    return public_user(await db.users.find_one({"id": eid}, NO_ID), admin=True)
+
+
+@api.post("/admin/employees/{eid}/activation-code")
+async def reset_activation_code(eid: str, user: dict = Depends(require_roles("hr_admin"))):
+    emp = await db.users.find_one({"id": eid}, NO_ID)
+    if not emp:
+        raise HTTPException(404, "Employee not found")
+    if emp.get("password_hash"):
+        raise HTTPException(400, "This employee has already activated their account")
+    code = new_activation_code()
+    await db.users.update_one({"id": eid}, {"$set": {"activation_code": code}})
+    await clear_failures(f"activate:{emp['employee_code']}")
+    return {"activation_code": code}
 
 
 @api.get("/offices")

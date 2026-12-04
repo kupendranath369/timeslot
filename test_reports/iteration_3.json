@@ -1,0 +1,47 @@
+{
+  "summary": "Iteration 3 tested account creation: login with work email or employee ID, activation by employee ID, the Gmail field HR manages, and the start of the Google sign-in flow. Backend: all 13 new pytest cases pass. On the frontend, every requested flow passed on a 375x667 viewport: login by employee ID, the error messages, the Create account link, both signup tabs, the Google button redirecting to accounts.google.com, the error shown for an invalid session_id, the Gmail field and account status in the HR People sheet, the add-employee toast with the employee code, and demo logins plus logout. The full Google OAuth flow could not be automated. No deprecated Expo packages found. Issues found: activation can be used to take over accounts (anyone who knows an employee ID and work email can set the password), a work email can be the same as another employee's linked Gmail, and old screens pile up in the navigation stack after logout and login.",
+  "backend_issues": {
+    "critical": [
+      {"endpoint": "POST /api/auth/activate", "issue": "Account takeover risk. Only employee_code and work email are needed, and both are easy to guess: codes run in sequence (TM10xx) and emails follow first.last@timemark.in. Anyone can activate a colleague's account before they do and set the password. There is also no rate limit. Possible fixes: send an OTP or invite token to the work email, or have HR issue a one-time activation code.", "priority": "HIGH"}
+    ],
+    "minor": [
+      {"endpoint": "POST /api/admin/employees", "issue": "The new work email is not checked against other employees' google_email. Reproduced: creating an employee with email=neha.g.test@gmail.com (Neha TM1011's linked Gmail) returned 200. After that, /auth/session's find_one({$or:[email, google_email]}) can match either user, so Google sign-in could log into the wrong account or return 403 if the match is inactive. Add a check for $or:[{email},{google_email}] on create."},
+      {"endpoint": "POST /api/admin/employees", "issue": "employee_code is built from count_documents plus a while loop. Two creates at the same time can produce the same code, and there is no unique index on employee_code."},
+      {"endpoint": "POST /api/auth/login", "issue": "No rate limiting or lockout, while employee IDs are easy to enumerate."},
+      {"endpoint": "Data and docs", "issue": "/app/memory/test_credentials.md still says 'New employees created by HR get default password Welcome@123', which is no longer true (password_hash is None until activation). Old regression test test_timemark_api.py::test_users broke because of this; I updated it to use /auth/activate."},
+      {"endpoint": "GET /api/admin/payroll (regression)", "issue": "test_timemark_api.py::test_payroll fails at assert rows[0]['published'] is True. The latest payroll month is a draft, so this depends on the data and is not related to this iteration. I did not publish it, to avoid changing data."}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [
+      {"flow": "Logout -> login (navigation stack)", "issue": "Logout calls router.replace('/login') from the pushed /profile screen. That leaves the old (tabs) screen mounted underneath, and each logout/login cycle adds another hidden tab tree. After one cycle there are 2 header-profile-button elements in the DOM. Signup does the same thing: login stays under (tabs), so after logout there are 2 login screens. On Android, the back button would then return to stale screens. Fix: call router.dismissAll() before replace, or use an auth-guarded Stack (Stack.Protected).", "affected_testIDs": ["logout-button", "header-profile-button", "login-email-input"]}
+    ],
+    "design_issues": [
+      {"screen": "Login (375x667)", "issues": ["The 'Create account' link and the quick-login cards are below the fold, so users must scroll to find the new signup entry point. This is minor."]}
+    ],
+    "react_native_issues": []
+  },
+  "test_report_links": ["/app/backend/tests/test_iter3_account_creation.py", "/app/backend/tests/iter3_ui_fixture.py", "/app/test_reports/pytest/pytest_iter3.xml"],
+  "action_items": [
+    "HIGH: Secure /auth/activate with proof of mailbox ownership (OTP or invite token to the work email) or an HR-issued activation code, and add rate limiting to activate and login.",
+    "In create_employee, reject a work email that matches any existing email or google_email.",
+    "Add a unique index on employee_code and generate codes atomically, for example with a counter document and $inc.",
+    "Fix the navigation stack that builds up on logout and after signup: call router.dismissAll() before router.replace('/login') or use a protected Stack.",
+    "Update /app/memory/test_credentials.md: HR-created employees no longer get Welcome@123 and must activate first.",
+    "Optional: split admin.tsx (752 lines) and add has_password and google_linked to the Employee type instead of using (e as any)."
+  ],
+  "critical_code_review_comments": [
+    "Activation trusts information anyone can guess (employee ID and work email). See the HIGH issue above.",
+    "/auth/session uses find_one with $or across email and google_email. Without uniqueness across both fields, the match is ambiguous.",
+    "admin.tsx is 752 lines, over the 700-line guideline. It also uses (e as any)?.has_password and google_linked casts because the type is missing these fields.",
+    "Login correctly gives the 'isn't set up yet' message only for active users with no password, and public_user removes password_hash and _id. This is good."
+  ],
+  "updated_files": ["/app/backend/tests/test_timemark_api.py (test_users fixture now activates via /auth/activate)", "/app/backend/tests/test_iter3_account_creation.py (new)", "/app/backend/tests/iter3_ui_fixture.py (new)"],
+  "success_rate": {"backend": "100% (13/13 new tests); regression 27/28, where the payroll failure depends on data", "frontend": "100% of the requested flows passed"},
+  "seed_data_creation": "Created TEST_ employees through the API: about 7 from pytest, plus TM1024 (activated through the signup UI), TM1025 (added through the HR UI) and TM1026 (collision test; I changed its email in Mongo to test_collide_tm1026@timemark.in to remove the collision I had created). All are deactivated because there is no delete endpoint, so they still appear in the HR People list as '(inactive)'. Neha TM1011 was not modified.",
+  "retest_needed": true,
+  "should_main_agent_self_test": true,
+  "context_for_next_testing_agent": "Run tests with EXPO_BACKEND_URL set to the EXPO_PUBLIC_BACKEND_URL value in frontend/.env. Run iter3_ui_fixture.py to create a fresh unactivated employee for the signup UI test. After logout and re-login, use :visible selectors because the navigation stack keeps duplicate screens. Neha TM1011 is still not activated. The full Google OAuth flow cannot be automated: the button redirect to accounts.google.com is verified, and an invalid #session_id shows login-google-error.",
+  "rca_of_issue": "Duplicate screens: login, signup and profile use router.replace inside a Stack whose lower entries are never dismissed. Gmail collision: create_employee only checks the email field when checking for duplicates."
+}

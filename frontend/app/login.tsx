@@ -11,6 +11,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { api } from "@/src/api";
 import { useAuth } from "@/src/auth";
+import { GoogleButton } from "@/src/components/GoogleButton";
 import { Avatar, Button, Field, T } from "@/src/components/ui";
 import { radius, spacing, useTheme } from "@/src/theme";
 import { useToast } from "@/src/toast";
@@ -36,7 +37,7 @@ const ROLE_ICON: Record<
 };
 
 export default function Login() {
-  const { user, login } = useAuth();
+  const { user, login, authError } = useAuth();
   const { colors } = useTheme();
   const insets = useSafeAreaInsets();
   const toast = useToast();
@@ -109,14 +110,13 @@ export default function Login() {
         >
           <T variant="title">Sign in</T>
           <Field
-            label="Work email"
+            label="Work email or employee ID"
             testID="login-email-input"
             value={email}
             onChangeText={setEmail}
             autoCapitalize="none"
             keyboardType="email-address"
-            placeholder="you@timemark.in"
-            autoComplete="email"
+            placeholder="you@timemark.in or TM1003"
           />
           <Field
             label="Password"
@@ -139,6 +139,25 @@ export default function Login() {
             disabled={!email || !password}
             onPress={() => signIn(email, password, "form")}
           />
+          <GoogleButton />
+          {!!authError && (
+            <T variant="bodyMedium" color="error" testID="login-google-error">
+              {authError}
+            </T>
+          )}
+          <Pressable
+            testID="go-signup-button"
+            onPress={() => router.push("/signup")}
+            style={styles.signupLink}
+            hitSlop={6}
+          >
+            <T variant="body" color="muted">
+              New to Time Mark?
+            </T>
+            <T variant="bodyMedium" color="brandSecondary">
+              Create account
+            </T>
+          </Pressable>
 
           <View style={styles.divider}>
             <View style={[styles.line, { backgroundColor: colors.divider }]} />
@@ -223,6 +242,13 @@ const styles = StyleSheet.create({
     borderTopRightRadius: radius.lg,
     padding: spacing.xl,
     gap: spacing.lg,
+  },
+  signupLink: {
+    flexDirection: "row",
+    justifyContent: "center",
+    gap: 6,
+    minHeight: 44,
+    alignItems: "center",
   },
   divider: {
     flexDirection: "row",

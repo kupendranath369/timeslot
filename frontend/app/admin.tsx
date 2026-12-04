@@ -146,6 +146,7 @@ function EmployeeSheet({
     manager_id: "",
     monthly_gross: "50000",
     active: true,
+    google_email: "",
   });
   const [error, setError] = useState("");
   const { colors } = useTheme();
@@ -163,6 +164,7 @@ function EmployeeSheet({
         manager_id: e.manager_id ?? "",
         monthly_gross: String(e.monthly_gross ?? ""),
         active: e.active !== false,
+        google_email: (e as any).google_email ?? "",
       });
     else if (isNew)
       setForm({
@@ -175,6 +177,7 @@ function EmployeeSheet({
         manager_id: "",
         monthly_gross: "50000",
         active: true,
+        google_email: "",
       });
   }, [value]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -195,17 +198,22 @@ function EmployeeSheet({
       };
       if (isNew)
         return api("/admin/employees", {
-          body: { ...body, name: form.name, email: form.email },
+          body: {
+            ...body,
+            name: form.name,
+            email: form.email,
+            google_email: form.google_email.trim() || null,
+          },
         });
       return api(`/admin/employees/${e!.id}`, {
         method: "PATCH",
-        body: { ...body, active: form.active },
+        body: { ...body, active: form.active, google_email: form.google_email.trim() },
       });
     },
-    onSuccess: () => {
+    onSuccess: (r: any) => {
       toast(
         isNew
-          ? "Employee added · default password Welcome@123"
+          ? `Added ${r.employee_code} · they can now create their account`
           : "Employee updated",
       );
       qc.invalidateQueries({ queryKey: ["employees"] });
@@ -250,6 +258,33 @@ function EmployeeSheet({
           />
         </>
       )}
+      {!isNew && (
+        <View
+          testID="employee-account-status"
+          style={[styles.switchRow, { backgroundColor: colors.surfaceSecondary, gap: spacing.sm }]}
+        >
+          <Ionicons
+            name={(e as any)?.has_password || (e as any)?.google_linked ? "shield-checkmark" : "hourglass-outline"}
+            size={18}
+            color={(e as any)?.has_password || (e as any)?.google_linked ? colors.success : colors.warning}
+          />
+          <T variant="caption" color="onSurfaceTertiary" style={{ flex: 1 }}>
+            {e?.employee_code} ·{" "}
+            {(e as any)?.has_password || (e as any)?.google_linked
+              ? `Account active${(e as any)?.google_linked ? " · Google linked" : ""}`
+              : "Not activated yet — share the employee ID so they can create their account"}
+          </T>
+        </View>
+      )}
+      <Field
+        label="Gmail for Google sign-in (optional)"
+        testID="employee-gmail-input"
+        value={form.google_email}
+        onChangeText={(v) => set("google_email", v)}
+        autoCapitalize="none"
+        keyboardType="email-address"
+        placeholder="name@gmail.com"
+      />
       <Field
         label="Designation"
         testID="employee-designation-input"
