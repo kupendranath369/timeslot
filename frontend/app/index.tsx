@@ -20,5 +20,5 @@ export default function Index() {
         <ActivityIndicator color={colors.brandSecondary} />
       </View>
     );
-  return <Redirect href={user ? "/(tabs)" : "/login"} />;
+  return <Redirect href={!user ? "/login" : user.role === "super_admin" ? "/super-admin" : "/(tabs)"} />;
 }

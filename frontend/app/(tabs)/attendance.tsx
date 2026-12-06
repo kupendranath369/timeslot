@@ -2,10 +2,10 @@ import { Ionicons } from "@react-native-vector-icons/ionicons";
 import { useQuery } from "@tanstack/react-query";
 import dayjs from "dayjs";
 import { useState } from "react";
-import { RefreshControl, ScrollView, StyleSheet, View } from "react-native";
+import { Linking, RefreshControl, ScrollView, StyleSheet, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
-import { api } from "@/src/api";
+import { API_BASE, api, getApiToken } from "@/src/api";
 import { MonthGrid, MonthNav } from "@/src/components/calendar";
 import { CancelRequestButton } from "@/src/components/CancelRequestButton";
 import { RegularizeSheet } from "@/src/components/RegularizeSheet";
@@ -15,6 +15,7 @@ import {
   EmptyState,
   ErrorCard,
   Segmented,
+  Sheet,
   Skeleton,
   StatusBadge,
   T,
@@ -26,13 +27,29 @@ import { radius, spacing, ThemeColors, useTheme } from "@/src/theme";
 
 import { useDashboard } from "@/src/hooks";
 
-const LEGEND: { key: keyof ThemeColors; label: string }[] = [
+const STATUS_COLORS: Record<string, string> = {
+  present: "#16A34A", // Green
+  absent: "#DC2626", // Red
+  late: "#D97706", // Amber
+  half_day: "#EA580C", // Orange
+  leave: "#2563EB", // Blue
+  holiday: "#7C3AED", // Purple
+  weekly_off: "#6B7280", // Grey
+  on_duty: "#0D9488", // Teal
+  wfh: "#0D9488", // Teal
+  pending_verification: "#94A3B8", // Neutral
+};
+
+const LEGEND: { key: string; label: string }[] = [
   { key: "present", label: "Present" },
-  { key: "late", label: "Late" },
-  { key: "wfh", label: "WFH" },
   { key: "absent", label: "Absent" },
+  { key: "late", label: "Late" },
+  { key: "half_day", label: "Half day" },
   { key: "leave", label: "Leave" },
-  { key: "holiday", label: "Off" },
+  { key: "holiday", label: "Holiday" },
+  { key: "weekly_off", label: "Weekly off" },
+  { key: "on_duty", label: "On duty" },
+  { key: "pending_verification", label: "Pending" },
 ];
 
 export default function Attendance() {
@@ -41,6 +58,7 @@ export default function Attendance() {
   const bottomChrome = usesNativeTabs ? insets.bottom : 0;
   const [month, setMonth] = useState(dayjs().format("YYYY-MM"));
   const [tab, setTab] = useState<"log" | "requests">("log");
+  const [selectedDay, setSelectedDay] = useState<string | null>(null);
   const [regDate, setRegDate] = useState<string | null>(null);
   const dash = useDashboard();
   const q = useQuery({
@@ -53,22 +71,24 @@ export default function Attendance() {
   });
 
   const statusByDate: Record<string, string> = {};
-  q.data?.days.forEach((d: any) => (statusByDate[d.date] = d.status));
+  const holidayByDate: Record<string, string> = {};
+  q.data?.days.forEach((d: any) => {
+    statusByDate[d.date] = d.status;
+    if (d.holiday) holidayByDate[d.date] = d.holiday;
+  });
+  const logByDate: Record<string, any> = {};
+  (q.data?.logs ?? []).forEach((l: any) => {
+    logByDate[l.date] = l;
+  });
   const holidays = (q.data?.days ?? []).filter((d: any) => d.holiday);
+  const selLog = selectedDay ? logByDate[selectedDay] : null;
+  const regLog = regDate ? logByDate[regDate] : null;
 
   const dayStyle = (d: string) => {
     const s = statusByDate[d];
     if (!s || s === "none") return undefined;
-    const c = (colors as any)[s] as string;
-    if (s === "holiday")
-      return { bg: colors.surfaceTertiary, fg: colors.muted };
-    return {
-      bg: c,
-      fg:
-        s === "late" || s === "present" || s === "absent"
-          ? "#FFFFFF"
-          : "#FFFFFF",
-    };
+    const bg = STATUS_COLORS[s] ?? (colors as any)[s] ?? colors.surfaceTertiary;
+    return { bg, fg: "#FFFFFF" };
   };
 
   return (
@@ -122,11 +142,7 @@ export default function Attendance() {
               testID="attendance-calendar"
               dayStyle={dayStyle}
               onSelect={(d) => {
-                if (
-                  d <= dayjs().format("YYYY-MM-DD") &&
-                  statusByDate[d] !== "holiday"
-                )
-                  setRegDate(d);
+                setSelectedDay(d);
               }}
             />
           )}
@@ -136,12 +152,7 @@ export default function Attendance() {
                 <View
                   style={[
                     styles.legendDot,
-                    {
-                      backgroundColor:
-                        l.key === "holiday"
-                          ? colors.surfaceTertiary
-                          : (colors[l.key] as string),
-                    },
+                    { backgroundColor: STATUS_COLORS[l.key] ?? colors.surfaceTertiary },
                   ]}
                 />
                 <T variant="caption" color="onSurfaceTertiary">
@@ -150,6 +161,46 @@ export default function Attendance() {
               </View>
             ))}
           </View>
+          {q.data?.stats && (
+            <View style={{ gap: spacing.sm, marginTop: spacing.xs }}>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: spacing.xs }}>
+                {[
+                  ["Working", `${q.data.stats.total_working_days}d`],
+                  ["Present", `${q.data.stats.present_days}d`],
+                  ["Absent", `${q.data.stats.absent_days}d`],
+                  ["Leaves", `${q.data.stats.leave_days}d`],
+                  ["Late", `${q.data.stats.late_arrivals}`],
+                  ["Early Out", `${q.data.stats.early_departures}`],
+                  ["Overtime", `${q.data.stats.overtime_hours}h`],
+                  ["Total Hrs", `${q.data.stats.total_working_hours}h`],
+                  ["Attendance", `${q.data.stats.attendance_percentage}%`],
+                ].map(([label, val]) => (
+                  <View
+                    key={label}
+                    style={{
+                      backgroundColor: colors.surfaceSecondary,
+                      paddingHorizontal: 10,
+                      paddingVertical: 6,
+                      borderRadius: radius.sm,
+                      minWidth: 92,
+                      flex: 1,
+                    }}
+                  >
+                    <T variant="caption" color="muted">{label}</T>
+                    <T variant="bodyMedium">{val}</T>
+                  </View>
+                ))}
+              </View>
+              <Button
+                title="Download Monthly Report (CSV)"
+                small
+                variant="secondary"
+                icon="download-outline"
+                onPress={() => Linking.openURL(`${API_BASE}/attendance/report?month=${month}&token=${getApiToken() ?? ""}`)}
+                testID="download-attendance-report"
+              />
+            </View>
+          )}
           {holidays.length > 0 && (
             <T variant="caption">
               Holidays:{" "}
@@ -303,9 +354,78 @@ export default function Attendance() {
           />
         )}
       </ScrollView>
+      {/* Interactive Day Summary Sheet */}
+      <Sheet
+        visible={!!selectedDay}
+        onClose={() => setSelectedDay(null)}
+        title={selectedDay ? fmtDay(selectedDay) : "Day summary"}
+        testID="day-summary-sheet"
+        footer={
+          selectedDay && selectedDay <= dayjs().format("YYYY-MM-DD") && statusByDate[selectedDay] !== "holiday" ? (
+            <Button
+              title="Request Correction (Regularise)"
+              icon="create-outline"
+              onPress={() => {
+                const target = selectedDay;
+                setSelectedDay(null);
+                setRegDate(target);
+              }}
+              testID="day-summary-regularize-btn"
+            />
+          ) : undefined
+        }
+      >
+        {selectedDay && (
+          <View style={{ gap: spacing.md }}>
+            <View style={styles.between}>
+              <T variant="bodyMedium">Status</T>
+              <StatusBadge status={statusByDate[selectedDay] ?? "none"} />
+            </View>
+            {holidayByDate[selectedDay] && (
+              <T variant="body" color="brandSecondary">
+                Holiday: {holidayByDate[selectedDay]}
+              </T>
+            )}
+            {selLog ? (
+              <View style={{ gap: spacing.sm }}>
+                <View style={styles.between}>
+                  <T variant="caption" color="muted">Check In</T>
+                  <T variant="mono">{fmtTime(selLog.punch_in)}</T>
+                </View>
+                <View style={styles.between}>
+                  <T variant="caption" color="muted">Check Out</T>
+                  <T variant="mono">{fmtTime(selLog.punch_out)}</T>
+                </View>
+                <View style={styles.between}>
+                  <T variant="caption" color="muted">Working Hours</T>
+                  <T variant="bodyMedium">{fmtHours(selLog.hours)}</T>
+                </View>
+                <View style={styles.between}>
+                  <T variant="caption" color="muted">Break / Overtime</T>
+                  <T variant="caption">{fmtHours(selLog.break_hours)} / {fmtHours(selLog.overtime_hours)}</T>
+                </View>
+                <View style={styles.between}>
+                  <T variant="caption" color="muted">Method / Workplace</T>
+                  <T variant="caption">
+                    {(selLog.method ?? selLog.mode ?? "office").replace("_", " ")}
+                    {selLog.workplace ? ` · ${selLog.workplace}` : ""}
+                  </T>
+                </View>
+              </View>
+            ) : (
+              <T variant="body" color="muted">
+                No check-in punches recorded for this date.
+              </T>
+            )}
+          </View>
+        )}
+      </Sheet>
+
       <RegularizeSheet
         visible={!!regDate}
         initialDate={regDate ?? undefined}
+        initialIn={regLog?.punch_in ? dayjs(regLog.punch_in).format("HH:mm") : undefined}
+        initialOut={regLog?.punch_out ? dayjs(regLog.punch_out).format("HH:mm") : undefined}
         onClose={() => setRegDate(null)}
       />
     </View>

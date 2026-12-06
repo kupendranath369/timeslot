@@ -43,7 +43,7 @@ function payslipHtml(p: Payslip) {
   .r{text-align:right} .cols{display:flex;gap:24px} .cols>div{flex:1}
   .net{margin-top:24px;background:#D8F3DC;padding:16px;border-radius:12px;display:flex;justify-content:space-between;font-size:18px;font-weight:700;color:#081C15}
   </style></head><body>
-  <h1>Time Mark Technologies Pvt. Ltd.</h1><div class="muted">Koramangala, Bengaluru 560034 · Payslip for ${p.month_label}</div>
+  <h1>Clock-iN Technologies Pvt. Ltd.</h1><div class="muted">Koramangala, Bengaluru 560034 · Payslip for ${p.month_label}</div>
   <div class="grid"><div><div class="muted">Employee</div><b>${p.employee_name}</b> (${p.employee_code})</div>
   <div><div class="muted">Designation</div>${p.designation} · ${p.department}</div>
   <div><div class="muted">PAN / UAN</div>${p.pan} / ${p.uan}</div><div><div class="muted">Bank</div>${p.bank}</div>
@@ -56,7 +56,7 @@ function payslipHtml(p: Payslip) {
 
 function docHtml(d: Doc) {
   return `<html><body style="font-family:-apple-system,Helvetica,Arial,sans-serif;padding:32px;color:#1C1C1E"><h1 style="color:#1B4332;font-size:22px">${d.title}</h1>
-  <div style="color:#8E8E93;font-size:12px">Time Mark Technologies Pvt. Ltd. · ${d.category}</div><p style="white-space:pre-wrap;line-height:1.6;font-size:14px">${d.body}</p></body></html>`;
+  <div style="color:#8E8E93;font-size:12px">Clock-iN Technologies Pvt. Ltd. · ${d.category}</div><p style="white-space:pre-wrap;line-height:1.6;font-size:14px">${d.body}</p></body></html>`;
 }
 
 type PdfAction = "print" | "share" | "email";
@@ -86,7 +86,7 @@ async function runPdf(action: PdfAction, html: string, fileName: string, title: 
   const uri = await namedPdf(html, fileName);
   if (action === "email" && (await MailComposer.isAvailableAsync())) {
     await MailComposer.composeAsync({
-      subject: `${title} – Time Mark`,
+      subject: `${title} – Clock-iN`,
       body: `Hi,\n\nPlease find attached my ${title}.\n\nRegards`,
       attachments: [uri],
     });

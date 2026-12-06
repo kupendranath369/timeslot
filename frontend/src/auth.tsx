@@ -9,25 +9,40 @@ import { storage } from "@/src/utils/storage";
 
 WebBrowser.maybeCompleteAuthSession();
 
-export type Role = "employee" | "manager" | "hr_admin";
+export type Role = "employee" | "hod" | "manager" | "hr_admin" | "org_admin" | "principal" | "super_admin";
 export type User = {
   id: string;
+  org_id?: string | null;
   email: string;
   name: string;
   role: Role;
+  roles?: Role[];
+  authorized_departments?: string[];
   designation: string;
   department: string;
   employee_code: string;
   manager_id?: string | null;
   office_id: string;
+  branch_id?: string;
   phone?: string;
   joining_date?: string;
   monthly_gross?: number;
-  leave_balance: { casual: number; sick: number; earned: number };
+  leave_balance?: { casual: number; sick: number; earned: number };
   active?: boolean;
   google_email?: string | null;
   google_linked?: boolean;
   has_password?: boolean;
+  date_of_birth?: string;
+  gender?: string;
+  residential_address?: string;
+  emergency_contact?: { name?: string; relation?: string; phone?: string };
+  employee_category?: string;
+  employment_type?: string;
+  employment_status?: string;
+  educational_qualifications?: string;
+  professional_experience?: string;
+  shift_id?: string;
+  profile_photo_url?: string | null;
 };
 
 type AuthResponse = { access_token: string; user: User };
@@ -39,7 +54,9 @@ type AuthState = {
   googleBusy: boolean;
   clearAuthError: () => void;
   login: (identifier: string, password: string) => Promise<User>;
-  activate: (employeeCode: string, email: string, password: string) => Promise<User>;
+  activate: (employeeCode: string, email: string, activationCode: string, password: string) => Promise<User>;
+  switchRole: (role: Role) => Promise<User>;
+  refreshUser: () => Promise<void>;
   googleSignIn: () => Promise<void>;
   logout: () => Promise<void>;
 };
@@ -148,10 +165,26 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   );
 
   const activate = useCallback(
-    async (employeeCode: string, email: string, password: string) =>
-      saveSession(await api<AuthResponse>("/auth/activate", { body: { employee_code: employeeCode, email, password } })),
+    async (employeeCode: string, email: string, activationCode: string, password: string) =>
+      saveSession(
+        await api<AuthResponse>("/auth/activate", {
+          body: { employee_code: employeeCode, email, activation_code: activationCode, password },
+        }),
+      ),
     [saveSession],
   );
+
+  const switchRole = useCallback(
+    async (role: Role) =>
+      saveSession(await api<AuthResponse>("/auth/switch-role", { body: { role } })),
+    [saveSession],
+  );
+
+  const refreshUser = useCallback(async () => {
+    try {
+      setUser(await api<User>("/auth/me"));
+    } catch {}
+  }, []);
 
   const googleSignIn = useCallback(async () => {
     setAuthError("");
@@ -182,8 +215,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const clearAuthError = useCallback(() => setAuthError(""), []);
 
   const value = useMemo(
-    () => ({ ready, user, authError, googleBusy, clearAuthError, login, activate, googleSignIn, logout }),
-    [ready, user, authError, googleBusy, clearAuthError, login, activate, googleSignIn, logout],
+    () => ({ ready, user, authError, googleBusy, clearAuthError, login, activate, switchRole, refreshUser, googleSignIn, logout }),
+    [ready, user, authError, googleBusy, clearAuthError, login, activate, switchRole, refreshUser, googleSignIn, logout],
   );
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }

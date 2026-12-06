@@ -28,6 +28,7 @@ import Animated, {
 } from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
+import { API_BASE } from "@/src/api";
 import { useAuth } from "@/src/auth";
 import { initials } from "@/src/format";
 import { font, makeStyles, radius, spacing, ThemeColors, useTheme } from "@/src/theme";
@@ -323,13 +324,26 @@ const AVATARS: Record<string, string> = {
   "employee@timemark.in": "https://images.unsplash.com/photo-1527980965255-d3b416303d12?w=200&q=70",
   "hr@timemark.in": "https://images.unsplash.com/photo-1580489944761-15a19d654956?w=200&q=70",
 };
-export function Avatar({ name, email, size = 40 }: { name?: string; email?: string; size?: number }) {
+export function Avatar({ name, email, photoUrl, size = 40 }: { name?: string; email?: string; photoUrl?: string | null; size?: number }) {
   const { colors } = useTheme();
-  const src = email ? AVATARS[email] : undefined;
+  const resolved = photoUrl
+    ? photoUrl.startsWith("http") || photoUrl.startsWith("blob:") || photoUrl.startsWith("data:") || photoUrl.startsWith("file:")
+      ? photoUrl
+      : `${API_BASE}${photoUrl}`
+    : email
+      ? AVATARS[email]
+      : undefined;
   return (
     <View style={{ width: size, height: size, borderRadius: size / 2, backgroundColor: colors.brandTertiary, alignItems: "center", justifyContent: "center", overflow: "hidden" }}>
-      {src ? (
-        <Image source={{ uri: src }} style={{ width: size, height: size }} contentFit="cover" transition={200} />
+      {resolved ? (
+        <Image
+          key={resolved}
+          source={{ uri: resolved }}
+          cachePolicy="none"
+          style={{ width: size, height: size, borderRadius: size / 2 }}
+          contentFit="cover"
+          transition={150}
+        />
       ) : (
         <Text style={{ fontFamily: font.semibold, fontSize: size * 0.38, color: colors.onBrandTertiary }}>{initials(name)}</Text>
       )}
@@ -338,11 +352,10 @@ export function Avatar({ name, email, size = 40 }: { name?: string; email?: stri
 }
 
 // ---------------------------------------------------------------- Tab header (sticky, outside scroll)
-export function TabHeader({ title, subtitle, approvals }: { title: string; subtitle?: string; approvals?: number }) {
+export function TabHeader({ title, subtitle }: { title: string; subtitle?: string; approvals?: number }) {
   const { user } = useAuth();
   const { colors } = useTheme();
   const insets = useSafeAreaInsets();
-  const canApprove = user?.role === "manager" || user?.role === "hr_admin";
   return (
     <View style={[styles.header, { paddingTop: insets.top + spacing.sm, backgroundColor: colors.surface, borderBottomColor: colors.divider }]}>
       <View style={{ flex: 1 }}>
@@ -351,9 +364,8 @@ export function TabHeader({ title, subtitle, approvals }: { title: string; subti
           {title}
         </T>
       </View>
-      {canApprove && <IconButton icon="checkmark-done-outline" badge={approvals} onPress={() => router.push("/approvals")} testID="header-approvals-button" />}
       <Pressable testID="header-profile-button" onPress={() => router.push("/profile")} hitSlop={6}>
-        <Avatar name={user?.name} email={user?.email} size={40} />
+        <Avatar name={user?.name} email={user?.email} photoUrl={user?.profile_photo_url} size={40} />
       </Pressable>
     </View>
   );

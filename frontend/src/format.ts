@@ -31,7 +31,15 @@ export function fmtDuration(ms: number) {
 }
 
 export const leaveTypeLabel: Record<string, string> = { casual: "Casual", sick: "Sick", earned: "Earned" };
-export const roleLabel: Record<string, string> = { employee: "Employee", manager: "Manager", hr_admin: "HR Admin" };
+export const roleLabel: Record<string, string> = {
+  employee: "Employee / Faculty",
+  hod: "HOD / Dept Manager",
+  manager: "Department Manager",
+  hr_admin: "HR / Org Admin",
+  org_admin: "Org Admin",
+  principal: "Principal / Director",
+  super_admin: "Super Admin",
+};
 
 export function greeting() {
   const h = new Date().getHours();

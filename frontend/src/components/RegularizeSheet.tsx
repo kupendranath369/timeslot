@@ -9,23 +9,47 @@ import { Button, ChipRow, Field, Sheet, T } from "@/src/components/ui";
 import { useToast } from "@/src/toast";
 import { spacing } from "@/src/theme";
 
-export function RegularizeSheet({ visible, onClose, initialDate }: { visible: boolean; onClose: () => void; initialDate?: string }) {
+type RegKind =
+  | "missed_check_in"
+  | "missed_check_out"
+  | "incorrect_attendance"
+  | "incorrect_working_hours"
+  | "gps_failure"
+  | "network_failure"
+  | "face_verification_failure"
+  | "official_external_duty";
+
+export function RegularizeSheet({
+  visible,
+  onClose,
+  initialDate,
+  initialIn,
+  initialOut,
+}: {
+  visible: boolean;
+  onClose: () => void;
+  initialDate?: string;
+  initialIn?: string;
+  initialOut?: string;
+}) {
   const toast = useToast();
   const qc = useQueryClient();
   const [date, setDate] = useState(initialDate ?? dayjs().subtract(1, "day").format("YYYY-MM-DD"));
-  const [kind, setKind] = useState<"missed_punch" | "time_correction">("missed_punch");
-  const [pin, setPin] = useState("09:30");
-  const [pout, setPout] = useState("18:30");
+  const [kind, setKind] = useState<RegKind>("missed_check_in");
+  const [pin, setPin] = useState(initialIn || "09:30");
+  const [pout, setPout] = useState(initialOut || "18:30");
   const [reason, setReason] = useState("");
   const [error, setError] = useState("");
 
   useEffect(() => {
     if (visible) {
       setDate(initialDate ?? dayjs().subtract(1, "day").format("YYYY-MM-DD"));
+      setPin(initialIn || "09:30");
+      setPout(initialOut || "18:30");
       setError("");
       setReason("");
     }
-  }, [visible, initialDate]);
+  }, [visible, initialDate, initialIn, initialOut]);
 
   const m = useMutation({
     mutationFn: () => api("/attendance/regularize", { body: { date, kind, punch_in: pin, punch_out: pout, reason } }),
@@ -53,8 +77,14 @@ export function RegularizeSheet({ visible, onClose, initialDate }: { visible: bo
         value={kind}
         onChange={setKind}
         options={[
-          { key: "missed_punch", label: "Missed punch", icon: "finger-print-outline" },
-          { key: "time_correction", label: "Time correction", icon: "time-outline" },
+          { key: "missed_check_in", label: "Missed check-in", icon: "log-in-outline" },
+          { key: "missed_check_out", label: "Missed check-out", icon: "log-out-outline" },
+          { key: "incorrect_attendance", label: "Incorrect attendance", icon: "alert-circle-outline" },
+          { key: "incorrect_working_hours", label: "Incorrect hours", icon: "time-outline" },
+          { key: "gps_failure", label: "GPS failure", icon: "location-outline" },
+          { key: "network_failure", label: "Network failure", icon: "cloud-offline-outline" },
+          { key: "face_verification_failure", label: "Face verify failed", icon: "scan-outline" },
+          { key: "official_external_duty", label: "External duty", icon: "briefcase-outline" },
         ]}
       />
       <DateField label="Date" value={date} onChange={setDate} testID="regularize-date" isDisabled={(d) => d > dayjs().format("YYYY-MM-DD")} />

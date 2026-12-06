@@ -1,0 +1,717 @@
+import csv
+import io
+from datetime import date, timedelta
+from typing import List, Literal, Optional
+
+import openpyxl
+from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import Response
+from pydantic import BaseModel, Field
+
+from core import (
+    DEFAULT_LEAVE_WORKFLOW,
+    NO_ID,
+    create_notification,
+    current_user,
+    db,
+    make_token,
+    new_id,
+    now_utc,
+    org_filter,
+    org_id_of,
+    public_user,
+    record_audit,
+    require_org_admin,
+    require_roles,
+    today_ist,
+    user_roles,
+)
+
+router = APIRouter()
+
+# ================================================================ Multi-Role Switching
+
+
+class SwitchRoleIn(BaseModel):
+    role: Literal["employee", "hod", "manager", "hr_admin", "org_admin", "principal", "super_admin"]
+
+
+@router.post("/auth/switch-role")
+async def switch_role(body: SwitchRoleIn, user: dict = Depends(current_user)):
+    authorized = user_roles(user)
+    if body.role not in authorized:
+        raise HTTPException(403, f"You are not authorized for role '{body.role}'")
+    u_copy = dict(user)
+    u_copy["role"] = body.role
+    token = make_token(u_copy, active_role=body.role)
+    return {"access_token": token, "token_type": "bearer", "user": public_user(u_copy)}
+
+
+# ================================================================ Notifications
+
+
+@router.get("/notifications")
+async def list_notifications(limit: int = 40, user: dict = Depends(current_user)):
+    items = await db.notifications.find({"user_id": user["id"]}, NO_ID).sort("created_at", -1).to_list(min(limit, 100))
+    unread = sum(1 for x in items if not x.get("read"))
+    return {"unread_count": unread, "items": items}
+
+
+@router.post("/notifications/{nid}/read")
+async def mark_notification_read(nid: str, user: dict = Depends(current_user)):
+    await db.notifications.update_one({"id": nid, "user_id": user["id"]}, {"$set": {"read": True}})
+    return {"ok": True}
+
+
+@router.post("/notifications/read-all")
+async def mark_all_notifications_read(user: dict = Depends(current_user)):
+    await db.notifications.update_many({"user_id": user["id"], "read": False}, {"$set": {"read": True}})
+    return {"ok": True}
+
+
+# ================================================================ Multi-Level Leave Workflow
+
+STAGE_STATUS_MAP = {
+    "hod": "pending_hod",
+    "hr_admin": "pending_hr",
+    "principal": "pending_principal",
+}
+
+STAGE_LABEL_MAP = {
+    "pending_hod": "Pending HOD Approval",
+    "pending_hr": "Pending HR Approval",
+    "pending_principal": "Pending Principal Approval",
+    "approved": "Approved",
+    "rejected": "Rejected",
+    "cancelled": "Cancelled",
+    "pending": "Pending Approval",
+}
+
+
+async def _org_leave_workflow(oid: str) -> List[str]:
+    org = await db.organisations.find_one({"id": oid}, {"_id": 0, "leave_workflow": 1})
+    wf = (org or {}).get("leave_workflow")
+    if isinstance(wf, list) and len(wf) > 0:
+        return wf
+    return list(DEFAULT_LEAVE_WORKFLOW)
+
+
+async def _notify_stage_approvers(oid: str, stage: str, department: str, title: str, body: str, ref_id: str):
+    if stage == "hod":
+        q = {
+            "org_id": oid,
+            "active": True,
+            "$and": [
+                {"$or": [{"role": {"$in": ["hod", "manager"]}}, {"roles": {"$in": ["hod", "manager"]}}]},
+                {"$or": [{"department": department}, {"authorized_departments": department}]},
+            ],
+        }
+    elif stage == "hr_admin":
+        q = {"org_id": oid, "active": True, "$or": [{"role": {"$in": ["hr_admin", "org_admin"]}}, {"roles": {"$in": ["hr_admin", "org_admin"]}}]}
+    elif stage == "principal":
+        q = {"org_id": oid, "active": True, "$or": [{"role": "principal"}, {"roles": "principal"}]}
+    else:
+        return
+    approvers = await db.users.find(q, {"_id": 0, "id": 1}).to_list(20)
+    for a in approvers:
+        await create_notification(oid, a["id"], title, body, kind="leave_approval", ref_id=ref_id)
+
+
+class LeaveWorkflowConfigIn(BaseModel):
+    stages: List[Literal["hod", "hr_admin", "principal"]] = Field(..., min_length=1, max_length=3)
+
+
+class WorkflowLeaveIn(BaseModel):
+    leave_type: Literal["casual", "sick", "earned"]
+    from_date: str
+    to_date: str
+    half_day: bool = False
+    reason: str = Field(..., min_length=3, max_length=500)
+    attachment_url: Optional[str] = None
+
+
+class WorkflowDecisionIn(BaseModel):
+    action: Literal["approve", "recommend", "reject"]
+    remarks: str = Field(default="", max_length=400)
+
+
+@router.put("/org-admin/leave-workflow")
+async def update_leave_workflow(body: LeaveWorkflowConfigIn, user: dict = Depends(require_org_admin())):
+    oid = org_id_of(user)
+    dedup = []
+    for s in body.stages:
+        if s not in dedup:
+            dedup.append(s)
+    await db.organisations.update_one({"id": oid}, {"$set": {"leave_workflow": dedup}})
+    await record_audit(oid, user["id"], "leave_workflow_updated", "organisation", oid, after={"leave_workflow": dedup})
+    return {"leave_workflow": dedup}
+
+
+@router.post("/workflow/leaves")
+async def submit_workflow_leave(body: WorkflowLeaveIn, user: dict = Depends(current_user)):
+    oid = org_id_of(user)
+    try:
+        fd = date.fromisoformat(body.from_date)
+        td = date.fromisoformat(body.to_date)
+    except ValueError:
+        raise HTTPException(400, "Invalid date format (YYYY-MM-DD)")
+    if td < fd:
+        raise HTTPException(400, "End date must be on or after start date")
+    if body.half_day and fd != td:
+        raise HTTPException(400, "Half-day leave must be a single date")
+
+    # Calculate business days (exclude Sun & Sat)
+    days = 0.5 if body.half_day else 0.0
+    if not body.half_day:
+        cur = fd
+        while cur <= td:
+            if cur.weekday() < 5:
+                days += 1.0
+            cur += timedelta(days=1)
+    if days <= 0:
+        raise HTTPException(400, "Selected dates contain no working days")
+
+    bal = (user.get("leave_balance") or {}).get(body.leave_type, 0)
+    if days > bal:
+        raise HTTPException(400, f"Only {bal} {body.leave_type} day(s) available")
+
+    wf = await _org_leave_workflow(oid)
+    first_stage = wf[0]
+    init_status = STAGE_STATUS_MAP.get(first_stage, "pending_hod")
+    now_iso = now_utc().isoformat()
+
+    doc = {
+        "id": new_id(),
+        "org_id": oid,
+        "user_id": user["id"],
+        "department": user.get("department", "General"),
+        "leave_type": body.leave_type,
+        "from_date": body.from_date,
+        "to_date": body.to_date,
+        "half_day": body.half_day,
+        "days": days,
+        "reason": body.reason.strip(),
+        "attachment_url": body.attachment_url,
+        "workflow": wf,
+        "current_stage": first_stage,
+        "status": init_status,
+        "status_label": STAGE_LABEL_MAP.get(init_status, init_status),
+        "balance_deducted": False,
+        "approval_history": [
+            {
+                "stage": "submitted",
+                "action": "submitted",
+                "actor_id": user["id"],
+                "actor_name": user["name"],
+                "actor_role": user["role"],
+                "remarks": body.reason.strip(),
+                "at": now_iso,
+            }
+        ],
+        "comment": "",
+        "created_at": now_iso,
+    }
+    await db.leaves.insert_one(dict(doc))
+    await _notify_stage_approvers(
+        oid,
+        first_stage,
+        user.get("department", "General"),
+        f"New Leave Request · {user['name']}",
+        f"{user['name']} requested {days}d {body.leave_type} leave ({body.from_date} to {body.to_date}).",
+        doc["id"],
+    )
+    doc.pop("_id", None)
+    return doc
+
+
+@router.get("/workflow/leaves/pending")
+async def list_pending_workflow_leaves(
+    user: dict = Depends(require_roles("hod", "manager", "hr_admin", "org_admin", "principal")),
+):
+    oid = org_id_of(user)
+    role = user["role"]
+    q: dict = {"org_id": oid, "user_id": {"$ne": user["id"]}}
+    if role in ("hod", "manager"):
+        depts = user.get("authorized_departments") or [user.get("department", "General")]
+        q["department"] = {"$in": depts}
+        q["status"] = {"$in": ["pending_hod", "pending"]}
+    elif role in ("hr_admin", "org_admin"):
+        q["status"] = {"$in": ["pending_hr", "pending_hod", "pending"]}
+    elif role == "principal":
+        q["status"] = {"$in": ["pending_principal", "pending_hr", "pending_hod", "pending"]}
+
+    items = await db.leaves.find(q, NO_ID).sort("created_at", -1).to_list(200)
+    uids = list({x["user_id"] for x in items})
+    users = {
+        u["id"]: u
+        for u in await db.users.find(
+            {"id": {"$in": uids}},
+            {"_id": 0, "id": 1, "name": 1, "designation": 1, "department": 1, "employee_code": 1, "leave_balance": 1},
+        ).to_list(200)
+    }
+    return [{**x, "employee": users.get(x["user_id"], {})} for x in items]
+
+
+@router.post("/workflow/leaves/{leave_id}/decide")
+async def decide_workflow_leave(
+    leave_id: str,
+    body: WorkflowDecisionIn,
+    user: dict = Depends(require_roles("hod", "manager", "hr_admin", "org_admin", "principal")),
+):
+    oid = org_id_of(user)
+    item = await db.leaves.find_one({"id": leave_id, "org_id": oid}, NO_ID)
+    if not item:
+        raise HTTPException(404, "Leave request not found")
+    if item["status"] in ("approved", "rejected", "cancelled"):
+        raise HTTPException(400, f"Leave request is already {item['status']}")
+    if item["user_id"] == user["id"]:
+        raise HTTPException(403, "You cannot approve your own leave request")
+
+    role = user["role"]
+    wf = item.get("workflow") or await _org_leave_workflow(oid)
+    cur_stage = item.get("current_stage") or wf[0]
+
+    # Strict stage & department authorization
+    if cur_stage == "hod":
+        if role not in ("hod", "manager", "hr_admin", "org_admin", "principal"):
+            raise HTTPException(403, "Not authorized for HOD stage")
+        if role in ("hod", "manager"):
+            depts = user.get("authorized_departments") or [user.get("department")]
+            if item.get("department") not in depts:
+                raise HTTPException(403, "You can only review leave requests for your authorized department")
+    elif cur_stage == "hr_admin":
+        if role not in ("hr_admin", "org_admin", "principal"):
+            raise HTTPException(403, "Only HR / Organization Admin can verify this stage")
+    elif cur_stage == "principal":
+        if role != "principal":
+            raise HTTPException(403, "Only Principal / Director can provide final approval for this stage")
+
+    now_iso = now_utc().isoformat()
+    hist_entry = {
+        "stage": cur_stage,
+        "action": body.action,
+        "actor_id": user["id"],
+        "actor_name": user["name"],
+        "actor_role": role,
+        "remarks": body.remarks.strip(),
+        "at": now_iso,
+    }
+
+    if body.action == "reject":
+        await db.leaves.update_one(
+            {"id": leave_id, "org_id": oid},
+            {
+                "$set": {
+                    "status": "rejected",
+                    "status_label": "Rejected",
+                    "comment": body.remarks.strip(),
+                    "decided_by": user["id"],
+                    "decided_at": now_iso,
+                },
+                "$push": {"approval_history": hist_entry},
+            },
+        )
+        await create_notification(
+            oid,
+            item["user_id"],
+            "Leave Request Rejected",
+            f"Your {item['leave_type']} leave ({item['from_date']} to {item['to_date']}) was rejected by {user['name']}. {body.remarks}",
+            kind="leave_rejected",
+            ref_id=leave_id,
+        )
+        await record_audit(oid, user["id"], "leave_rejected", "leave", leave_id, after=hist_entry)
+        return {"ok": True, "status": "rejected", "status_label": "Rejected"}
+
+    # Advance to next stage or finalize approval
+    idx = wf.index(cur_stage) if cur_stage in wf else len(wf) - 1
+    if idx + 1 < len(wf):
+        next_stage = wf[idx + 1]
+        next_status = STAGE_STATUS_MAP[next_stage]
+        next_label = STAGE_LABEL_MAP[next_status]
+        await db.leaves.update_one(
+            {"id": leave_id, "org_id": oid},
+            {
+                "$set": {
+                    "current_stage": next_stage,
+                    "status": next_status,
+                    "status_label": next_label,
+                    "comment": body.remarks.strip(),
+                },
+                "$push": {"approval_history": hist_entry},
+            },
+        )
+        await _notify_stage_approvers(
+            oid,
+            next_stage,
+            item.get("department", "General"),
+            f"Leave Awaiting {next_label}",
+            f"Recommended/verified by {user['name']} for {item['from_date']} to {item['to_date']}.",
+            leave_id,
+        )
+        await create_notification(
+            oid,
+            item["user_id"],
+            f"Leave Progressed: {next_label}",
+            f"{user['name']} ({role}) reviewed your leave. Now {next_label}.",
+            kind="leave_update",
+            ref_id=leave_id,
+        )
+        await record_audit(oid, user["id"], "leave_stage_approved", "leave", leave_id, after={"next_stage": next_stage, **hist_entry})
+        return {"ok": True, "status": next_status, "status_label": next_label, "next_stage": next_stage}
+
+    # Final Approval — atomic duplicate-deduction guard
+    res = await db.leaves.update_one(
+        {"id": leave_id, "org_id": oid, "balance_deducted": {"$ne": True}},
+        {
+            "$set": {
+                "status": "approved",
+                "status_label": "Approved",
+                "balance_deducted": True,
+                "comment": body.remarks.strip(),
+                "decided_by": user["id"],
+                "decided_at": now_iso,
+            },
+            "$push": {"approval_history": hist_entry},
+        },
+    )
+    if res.matched_count == 0:
+        raise HTTPException(409, "Leave request already finalized")
+
+    emp = await db.users.find_one({"id": item["user_id"]}, NO_ID)
+    if emp:
+        bal = (emp.get("leave_balance") or {}).get(item["leave_type"], 0)
+        new_bal = max(0, round(bal - item["days"], 2))
+        await db.users.update_one({"id": item["user_id"]}, {"$set": {f"leave_balance.{item['leave_type']}": new_bal}})
+
+    # Sync approved leave dates into attendance collection
+    cur_d = date.fromisoformat(item["from_date"])
+    end_d = date.fromisoformat(item["to_date"])
+    while cur_d <= end_d:
+        if cur_d.weekday() < 5:
+            await db.attendance.update_one(
+                {"user_id": item["user_id"], "date": cur_d.isoformat()},
+                {
+                    "$set": {"org_id": oid, "status": "leave", "mode": "leave", "leave_id": leave_id},
+                    "$setOnInsert": {"id": new_id(), "hours": 0, "regularized": False},
+                },
+                upsert=True,
+            )
+        cur_d += timedelta(days=1)
+
+    await create_notification(
+        oid,
+        item["user_id"],
+        "Leave Request Approved!",
+        f"Your {item['leave_type']} leave ({item['from_date']} to {item['to_date']}) received final approval from {user['name']}.",
+        kind="leave_approved",
+        ref_id=leave_id,
+    )
+    await record_audit(oid, user["id"], "leave_final_approved", "leave", leave_id, after=hist_entry)
+    return {"ok": True, "status": "approved", "status_label": "Approved"}
+
+
+# ================================================================ HOD Dashboard
+
+
+@router.get("/hod/dashboard")
+async def hod_dashboard(
+    search: str = Query(default=""),
+    status_filter: str = Query(default="all"),
+    user: dict = Depends(require_roles("hod", "manager", "hr_admin", "org_admin", "principal")),
+):
+    oid = org_id_of(user)
+    depts = user.get("authorized_departments") or [user.get("department", "General")]
+    today = today_ist().isoformat()
+
+    q_emp: dict = {"org_id": oid, "active": True, "role": {"$ne": "super_admin"}, "department": {"$in": depts}}
+    members = await db.users.find(q_emp, {"_id": 0, "password_hash": 0}).sort("name", 1).to_list(500)
+    ids = [m["id"] for m in members]
+    recs = {r["user_id"]: r for r in await db.attendance.find({"org_id": oid, "user_id": {"$in": ids}, "date": today}, NO_ID).to_list(500)}
+    leaves = {
+        lv["user_id"]: lv
+        for lv in await db.leaves.find(
+            {"org_id": oid, "user_id": {"$in": ids}, "status": "approved", "from_date": {"$lte": today}, "to_date": {"$gte": today}},
+            NO_ID,
+        ).to_list(500)
+    }
+
+    present = absent = on_leave = late = early_dep = 0
+    rows = []
+    for m in members:
+        r = recs.get(m["id"])
+        lv = leaves.get(m["id"])
+        if r and r.get("status") != "leave":
+            st = r.get("status", "present")
+            present += 1
+            if st == "late":
+                late += 1
+            if r.get("early_departure"):
+                early_dep += 1
+        elif lv or (r and r.get("status") == "leave"):
+            st = "on_leave"
+            on_leave += 1
+        else:
+            st = "absent"
+            absent += 1
+        rows.append({
+            "id": m["id"],
+            "name": m["name"],
+            "email": m["email"],
+            "employee_code": m.get("employee_code", ""),
+            "designation": m.get("designation", ""),
+            "department": m.get("department", ""),
+            "status": st,
+            "punch_in": r.get("punch_in") if r else None,
+            "punch_out": r.get("punch_out") if r else None,
+            "hours": r.get("hours", 0) if r else 0,
+            "mode": r.get("mode") if r else None,
+        })
+
+    if search.strip():
+        s = search.strip().lower()
+        rows = [x for x in rows if s in x["name"].lower() or s in x["employee_code"].lower() or s in x["email"].lower()]
+    if status_filter != "all":
+        rows = [x for x in rows if x["status"] == status_filter]
+
+    total = len(members)
+    pct = round((present / total) * 100, 1) if total else 0.0
+    pending_leaves = await db.leaves.count_documents({"org_id": oid, "department": {"$in": depts}, "status": {"$in": ["pending_hod", "pending"]}, "user_id": {"$ne": user["id"]}})
+    pending_regs = await db.regularizations.count_documents({"org_id": oid, "user_id": {"$in": ids, "$ne": user["id"]}, "status": "pending"})
+    anns = await db.announcements.find({"org_id": oid, "$or": [{"department": None}, {"department": {"$exists": False}}, {"department": {"$in": depts}}]}, NO_ID).sort("created_at", -1).limit(5).to_list(5)
+
+    return {
+        "department": ", ".join(depts),
+        "authorized_departments": depts,
+        "date": today,
+        "total_employees": total,
+        "present": present,
+        "absent": absent,
+        "on_leave": on_leave,
+        "late_arrivals": late,
+        "early_departures": early_dep,
+        "attendance_percentage": pct,
+        "pending_leaves": pending_leaves,
+        "pending_regularizations": pending_regs,
+        "employees": rows,
+        "announcements": anns,
+    }
+
+
+class DeptAnnouncementIn(BaseModel):
+    title: str = Field(..., min_length=2, max_length=140)
+    body: str = Field(..., min_length=3, max_length=1000)
+
+
+@router.post("/hod/announcements")
+async def post_dept_announcement(body: DeptAnnouncementIn, user: dict = Depends(require_roles("hod", "manager", "hr_admin", "org_admin", "principal"))):
+    oid = org_id_of(user)
+    dept = user.get("department", "General")
+    doc = {
+        "id": new_id(),
+        "org_id": oid,
+        "department": dept,
+        "title": body.title.strip(),
+        "body": body.body.strip(),
+        "tag": dept,
+        "posted_by": user["name"],
+        "created_at": now_utc().isoformat(),
+    }
+    await db.announcements.insert_one(dict(doc))
+    emps = await db.users.find({"org_id": oid, "department": dept, "active": True, "id": {"$ne": user["id"]}}, {"_id": 0, "id": 1}).to_list(200)
+    for e in emps:
+        await create_notification(oid, e["id"], f"{dept} Notice: {doc['title']}", doc["body"], kind="announcement", ref_id=doc["id"])
+    doc.pop("_id", None)
+    return doc
+
+
+# ================================================================ HR / Org Admin Dashboard & Reports
+
+
+async def _org_dept_stats(oid: str, today: str):
+    members = await db.users.find({"org_id": oid, "active": True, "role": {"$ne": "super_admin"}}, {"_id": 0, "password_hash": 0}).to_list(2000)
+    ids = [m["id"] for m in members]
+    recs = {r["user_id"]: r for r in await db.attendance.find({"org_id": oid, "user_id": {"$in": ids}, "date": today}, NO_ID).to_list(2000)}
+    leaves = {
+        lv["user_id"]: lv
+        for lv in await db.leaves.find(
+            {"org_id": oid, "user_id": {"$in": ids}, "status": "approved", "from_date": {"$lte": today}, "to_date": {"$gte": today}},
+            NO_ID,
+        ).to_list(2000)
+    }
+    by_dept: dict[str, dict] = {}
+    present = absent = on_leave = late = 0
+    for m in members:
+        dept = m.get("department") or "General"
+        d_stat = by_dept.setdefault(dept, {"department": dept, "total": 0, "present": 0, "absent": 0, "late": 0, "on_leave": 0})
+        d_stat["total"] += 1
+        r = recs.get(m["id"])
+        lv = leaves.get(m["id"])
+        if r and r.get("status") != "leave":
+            present += 1
+            d_stat["present"] += 1
+            if r.get("status") == "late":
+                late += 1
+                d_stat["late"] += 1
+        elif lv or (r and r.get("status") == "leave"):
+            on_leave += 1
+            d_stat["on_leave"] += 1
+        else:
+            absent += 1
+            d_stat["absent"] += 1
+    dept_list = []
+    for ds in sorted(by_dept.values(), key=lambda x: x["department"]):
+        ds["attendance_percentage"] = round((ds["present"] / ds["total"]) * 100, 1) if ds["total"] else 0.0
+        dept_list.append(ds)
+    total = len(members)
+    pct = round((present / total) * 100, 1) if total else 0.0
+    return total, present, absent, late, on_leave, pct, dept_list
+
+
+@router.get("/hr/dashboard")
+async def hr_dashboard(user: dict = Depends(require_roles("hr_admin", "org_admin", "principal"))):
+    oid = org_id_of(user)
+    today = today_ist().isoformat()
+    org = await db.organisations.find_one({"id": oid}, {"_id": 0, "biometric_api_key": 0})
+    total, present, absent, late, on_leave, pct, dept_list = await _org_dept_stats(oid, today)
+    dept_count = await db.departments.count_documents({"org_id": oid}) or len(dept_list)
+    pending_leaves = await db.leaves.count_documents({"org_id": oid, "status": {"$in": ["pending_hr", "pending_hod", "pending"]}})
+    pending_regs = await db.regularizations.count_documents({"org_id": oid, "status": "pending"})
+    wf = await _org_leave_workflow(oid)
+    return {
+        "organisation": org,
+        "date": today,
+        "total_employees": total,
+        "total_departments": dept_count,
+        "today": {"present": present, "absent": absent, "late": late, "on_leave": on_leave, "attendance_percentage": pct},
+        "department_comparison": dept_list,
+        "pending_leaves": pending_leaves,
+        "pending_regularizations": pending_regs,
+        "leave_workflow": wf,
+    }
+
+
+@router.get("/hr/reports/export")
+async def export_org_report(
+    period: Literal["daily", "weekly", "monthly"] = "monthly",
+    fmt: Literal["csv", "xlsx", "html"] = "csv",
+    user: dict = Depends(require_roles("hr_admin", "org_admin", "principal", "hod")),
+):
+    oid = org_id_of(user)
+    today = today_ist()
+    if period == "daily":
+        start = today
+    elif period == "weekly":
+        start = today - timedelta(days=6)
+    else:
+        start = today.replace(day=1)
+
+    q_u: dict = {"org_id": oid, "role": {"$ne": "super_admin"}}
+    if user["role"] == "hod":
+        q_u["department"] = {"$in": user.get("authorized_departments") or [user.get("department")]}
+    users = {u["id"]: u for u in await db.users.find(q_u, {"_id": 0, "id": 1, "name": 1, "employee_code": 1, "department": 1, "designation": 1}).to_list(2000)}
+    recs = await db.attendance.find(
+        {"org_id": oid, "user_id": {"$in": list(users.keys())}, "date": {"$gte": start.isoformat(), "$lte": today.isoformat()}},
+        NO_ID,
+    ).sort("date", -1).to_list(5000)
+
+    headers = ["Date", "Employee ID", "Name", "Department", "Status", "Mode", "Check In", "Check Out", "Hours", "Overtime"]
+    data_rows = []
+    for r in recs:
+        u = users.get(r["user_id"], {})
+        data_rows.append([
+            r.get("date", ""),
+            u.get("employee_code", ""),
+            u.get("name", ""),
+            u.get("department", ""),
+            r.get("status", ""),
+            r.get("mode", ""),
+            r.get("punch_in", ""),
+            r.get("punch_out", ""),
+            r.get("hours", 0),
+            r.get("overtime_hours", 0),
+        ])
+
+    if fmt == "xlsx":
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = f"{period.title()} Attendance"
+        ws.append(headers)
+        for row in data_rows:
+            ws.append(row)
+        bio = io.BytesIO()
+        wb.save(bio)
+        return Response(
+            content=bio.getvalue(),
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition": f'attachment; filename="clockin_{period}_report.xlsx"'},
+        )
+    if fmt == "html":
+        rows_html = "".join("<tr>" + "".join(f"<td>{c}</td>" for c in row) + "</tr>" for row in data_rows)
+        html = f"<html><head><title>Clock-In {period.title()} Report</title><style>body{{font-family:sans-serif;padding:24px}}table{{border-collapse:collapse;width:100%}}th,td{{border:1px solid #ddd;padding:8px;font-size:12px}}th{{background:#1D8A56;color:#fff}}</style></head><body><h2>Clock-In {period.title()} Attendance Report ({start} to {today})</h2><table><thead><tr>{''.join(f'<th>{h}</th>' for h in headers)}</tr></thead><tbody>{rows_html}</tbody></table></body></html>"
+        return Response(content=html, media_type="text/html")
+
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(headers)
+    w.writerows(data_rows)
+    return Response(
+        content=buf.getvalue(),
+        media_type="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="clockin_{period}_report.csv"'},
+    )
+
+
+# ================================================================ Principal / Director Dashboard
+
+
+@router.get("/principal/dashboard")
+async def principal_dashboard(user: dict = Depends(require_roles("principal", "org_admin", "hr_admin"))):
+    oid = org_id_of(user)
+    today = today_ist()
+    today_iso = today.isoformat()
+    org = await db.organisations.find_one({"id": oid}, {"_id": 0, "biometric_api_key": 0})
+    total, present, absent, late, on_leave, pct, dept_list = await _org_dept_stats(oid, today_iso)
+    dept_count = await db.departments.count_documents({"org_id": oid}) or len(dept_list)
+
+    # Monthly attendance trends (last 4 months from real DB records)
+    trends = []
+    y, m = today.year, today.month
+    for _ in range(4):
+        ym = f"{y}-{m:02d}"
+        m_recs = await db.attendance.find({"org_id": oid, "date": {"$regex": f"^{ym}"}}, {"_id": 0, "status": 1}).to_list(10000)
+        p_cnt = sum(1 for r in m_recs if r.get("status") in ("present", "late", "wfh", "on_duty", "half_day"))
+        l_cnt = sum(1 for r in m_recs if r.get("status") == "late")
+        lv_cnt = sum(1 for r in m_recs if r.get("status") == "leave")
+        trends.append({"month": ym, "present_records": p_cnt, "late_records": l_cnt, "leave_records": lv_cnt})
+        m -= 1
+        if m == 0:
+            y, m = y - 1, 12
+    trends.reverse()
+
+    # Absenteeism / Late arrivals this month
+    ym_now = today.strftime("%Y-%m")
+    late_raw = await db.attendance.aggregate([
+        {"$match": {"org_id": oid, "date": {"$regex": f"^{ym_now}"}, "status": "late"}},
+        {"$group": {"_id": "$user_id", "late_count": {"$sum": 1}}},
+        {"$sort": {"late_count": -1}},
+        {"$limit": 10},
+    ]).to_list(10)
+    u_map = {u["id"]: u for u in await db.users.find({"id": {"$in": [x["_id"] for x in late_raw]}}, {"_id": 0, "id": 1, "name": 1, "department": 1, "designation": 1}).to_list(20)}
+    late_leaders = [{"user_id": x["_id"], "late_count": x["late_count"], **u_map.get(x["_id"], {})} for x in late_raw]
+
+    pending_principal = await db.leaves.count_documents({"org_id": oid, "status": "pending_principal"})
+    anns = await db.announcements.find({"org_id": oid}, NO_ID).sort("created_at", -1).limit(5).to_list(5)
+
+    return {
+        "organisation": org,
+        "date": today_iso,
+        "total_employees": total,
+        "total_departments": dept_count,
+        "overall_attendance_percentage": pct,
+        "today": {"present": present, "absent": absent, "late": late, "on_leave": on_leave},
+        "department_stats": dept_list,
+        "monthly_trends": trends,
+        "late_arrival_leaders": late_leaders,
+        "pending_final_approvals": pending_principal,
+        "announcements": anns,
+    }

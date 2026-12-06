@@ -1,271 +1,271 @@
 import { Ionicons } from "@react-native-vector-icons/ionicons";
+import { useQuery } from "@tanstack/react-query";
 import dayjs from "dayjs";
 import { router } from "expo-router";
 import { useEffect, useState } from "react";
-import { RefreshControl, ScrollView, StyleSheet, View } from "react-native";
+import { Pressable, RefreshControl, ScrollView, StyleSheet, View } from "react-native";
 import Animated, { FadeInDown } from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
-import { useDashboard } from "@/src/hooks";
+import { api } from "@/src/api";
+import { Role, useAuth } from "@/src/auth";
+import { NotificationBell } from "@/src/components/NotificationsSheet";
 import { PunchCard } from "@/src/components/PunchCard";
-import {
-  Card,
-  ErrorCard,
-  SectionTitle,
-  Skeleton,
-  T,
-  TabHeader,
-} from "@/src/components/ui";
-import { fmtShort, greeting, inr, roleLabel } from "@/src/format";
+import { RegularizeSheet } from "@/src/components/RegularizeSheet";
+import { Avatar, Card, ErrorCard, SectionTitle, Skeleton, T } from "@/src/components/ui";
+import { fmtShort, greeting, roleLabel } from "@/src/format";
+import { useDashboard } from "@/src/hooks";
 import { usesNativeTabs } from "@/src/navigation";
-import { radius, spacing, useTheme } from "@/src/theme";
+import { font, radius, spacing, useTheme } from "@/src/theme";
+import { useToast } from "@/src/toast";
 
 export default function Home() {
+  const { user, switchRole } = useAuth();
   const { colors } = useTheme();
   const insets = useSafeAreaInsets();
+  const toast = useToast();
   const bottomChrome = usesNativeTabs ? insets.bottom : 0;
   const q = useDashboard();
+  const monthKey = dayjs().format("YYYY-MM");
+  const monthQ = useQuery({
+    queryKey: ["attendance", monthKey],
+    queryFn: () => api<any>(`/attendance/month?month=${monthKey}`),
+  });
+  const holidaysQ = useQuery({
+    queryKey: ["holidays", dayjs().year()],
+    queryFn: () => api<any[]>(`/holidays?year=${dayjs().year()}`),
+  });
+  const [regOpen, setRegOpen] = useState(false);
+  const [regDate, setRegDate] = useState<string | undefined>(undefined);
   const [clock, setClock] = useState(dayjs());
+
   useEffect(() => {
     const t = setInterval(() => setClock(dayjs()), 30000);
     return () => clearInterval(t);
   }, []);
 
   const d = q.data;
-  const first = d?.user?.name?.split(" ")[0];
-  const bal = d?.leave_balance ?? {};
+  const todayIso = dayjs().format("YYYY-MM-DD");
+  const missedCheckout = (monthQ.data?.logs ?? []).find(
+    (l: any) => l.date < todayIso && l.punch_in && !l.punch_out,
+  );
+  const nextHoliday = (holidaysQ.data ?? []).find((h: any) => h.date >= todayIso);
+
+  const TILES: { label: string; icon: string; color: string; onPress: () => void }[] = [
+    { label: "Attendance", icon: "calendar-outline", color: "#1D8A56", onPress: () => router.push("/(tabs)/attendance") },
+    { label: "Leave", icon: "leaf-outline", color: "#1D8A56", onPress: () => router.push("/(tabs)/leaves") },
+    { label: "On Duty", icon: "briefcase-outline", color: "#E88C43", onPress: () => { setRegDate(undefined); setRegOpen(true); } },
+    { label: "Performance", icon: "trending-up-outline", color: "#1D8A56", onPress: () => router.push("/(tabs)/performance") },
+    { label: "Regularise", icon: "clipboard-outline", color: "#E88C43", onPress: () => { setRegDate(undefined); setRegOpen(true); } },
+    { label: "Reports", icon: "bar-chart-outline", color: "#1D8A56", onPress: () => router.push("/(tabs)/attendance") },
+    { label: "Payslip", icon: "wallet-outline", color: "#E88C43", onPress: () => router.push("/(tabs)/pay") },
+    { label: "Documents", icon: "folder-outline", color: "#1D8A56", onPress: () => router.push("/(tabs)/pay") },
+    { label: "More", icon: "grid-outline", color: "#1D8A56", onPress: () => router.push("/profile") },
+  ];
 
   return (
-    <View
-      style={{ flex: 1, backgroundColor: colors.surface }}
-      testID="home-screen"
-    >
-      <TabHeader
-        title={first ? `${greeting()}, ${first}` : greeting()}
-        subtitle={`${clock.format("dddd, D MMM · h:mm A")}${d ? ` · ${roleLabel[d.user.role]}` : ""}`}
-        approvals={d?.approvals_pending}
-      />
+    <View style={{ flex: 1, backgroundColor: colors.surface }} testID="home-screen">
+      {/* Header Card Matching Attached Design */}
+      <View
+        style={[
+          styles.headerWrap,
+          { paddingTop: insets.top + spacing.sm },
+        ]}
+      >
+        <View style={[styles.headerCard, { backgroundColor: colors.surfaceSecondary, borderColor: colors.border }]}>
+          <View style={styles.headerTopRow}>
+            <View style={styles.brandRow}>
+              <Ionicons name="time-outline" size={26} color="#2563EB" />
+              <T variant="h2" style={{ color: colors.onSurface, letterSpacing: -0.3 }}>
+                Clock-In
+              </T>
+            </View>
+            <View style={styles.headerActions}>
+              <NotificationBell />
+              <Pressable
+                onPress={() => router.push("/profile")}
+                testID="header-profile-button"
+                style={styles.profileCircleBtn}
+              >
+                {user?.profile_photo_url || d?.user?.profile_photo_url ? (
+                  <Avatar
+                    name={d?.user?.name ?? user?.name}
+                    email={d?.user?.email ?? user?.email}
+                    photoUrl={user?.profile_photo_url ?? d?.user?.profile_photo_url}
+                    size={40}
+                  />
+                ) : (
+                  <Ionicons name="person-outline" size={20} color="#2563EB" />
+                )}
+              </Pressable>
+            </View>
+          </View>
+
+          <View style={{ gap: 2, marginTop: spacing.xs }}>
+            <T variant="caption" color="muted">
+              {d?.organisation?.name ?? "Sunrise Institute of Technology"}
+            </T>
+            <T variant="h2" numberOfLines={1} testID="screen-title" style={{ color: colors.onSurface }}>
+              {greeting()}, {d?.user?.name ? d.user.name.split(" ").slice(0, 2).join(" ") : "Welcome"}
+            </T>
+            <T variant="caption" color="muted" numberOfLines={1}>
+              {d?.user?.designation ?? "Faculty"}
+              {d?.user?.department ? ` · ${d.user.department}` : ""}
+            </T>
+          </View>
+        </View>
+      </View>
+
+      {/* Multi-Role Switcher Bar (only shown if user has multiple backend-authorized roles) */}
+      {(user?.roles?.length ?? 0) > 1 && (
+        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, paddingHorizontal: spacing.lg, paddingBottom: spacing.xs }}>
+          {(user?.roles ?? []).map((r: Role) => {
+            const active = user?.role === r;
+            return (
+              <Pressable
+                key={r}
+                onPress={async () => {
+                  if (active) return;
+                  try {
+                    await switchRole(r);
+                    toast(`Switched to ${roleLabel[r] ?? r}`);
+                  } catch (e: any) {
+                    toast(e.message ?? "Cannot switch role", "error");
+                  }
+                }}
+                style={{
+                  paddingHorizontal: 10,
+                  paddingVertical: 5,
+                  borderRadius: radius.pill,
+                  backgroundColor: active ? colors.brandPrimary : colors.surfaceTertiary,
+                }}
+              >
+                <T variant="caption" color={active ? "#FFFFFF" : "onSurface"}>
+                  {roleLabel[r] ?? r}
+                </T>
+              </Pressable>
+            );
+          })}
+        </View>
+      )}
+
       <ScrollView
         contentContainerStyle={{
-          padding: spacing.lg,
-          gap: spacing.lg,
+          paddingHorizontal: spacing.lg,
+          paddingTop: spacing.sm,
+          gap: spacing.md,
           paddingBottom: bottomChrome + spacing.xl,
+          maxWidth: 560,
+          width: "100%",
+          alignSelf: "center",
         }}
         refreshControl={
           <RefreshControl
             refreshing={q.isRefetching}
             onRefresh={() => {
               q.refetch();
+              monthQ.refetch();
             }}
-            tintColor={colors.brandSecondary}
+            tintColor={colors.brandPrimary}
           />
         }
       >
+        {/* Date Pill Bar */}
+        <View style={[styles.datePill, { backgroundColor: colors.surfaceTertiary }]}>
+          <Ionicons name="calendar-outline" size={16} color={colors.onSurface} />
+          <T variant="bodyMedium">{clock.format("ddd, D MMM YYYY")}</T>
+          <T variant="caption" color="muted" style={{ marginLeft: "auto" }}>
+            {clock.format("h:mm A")}
+          </T>
+        </View>
+
         {q.isLoading ? (
-          <View style={{ gap: spacing.lg }} testID="home-skeleton">
-            <Skeleton h={380} r={radius.md} />
-            <View style={{ flexDirection: "row", gap: spacing.sm }}>
-              <Skeleton h={88} r={radius.md} w="31%" />
-              <Skeleton h={88} r={radius.md} w="31%" />
-              <Skeleton h={88} r={radius.md} w="31%" />
-            </View>
-            <Skeleton h={120} r={radius.md} />
+          <View style={{ gap: spacing.md }} testID="home-skeleton">
+            <Skeleton h={82} r={radius.lg} />
+            <Skeleton h={80} r={radius.lg} />
+            <Skeleton h={220} r={radius.lg} />
           </View>
         ) : q.isError ? (
-          <ErrorCard
-            message="Unable to load dashboard"
-            onRetry={q.refetch}
-            testID="home-error"
-          />
+          <ErrorCard message="Unable to load dashboard" onRetry={q.refetch} testID="home-error" />
         ) : (
           <>
-            <Animated.View entering={FadeInDown.duration(350)}>
+            {missedCheckout && (
+              <Card
+                style={{ flexDirection: "row", alignItems: "center", gap: spacing.sm, backgroundColor: colors.warningSoft }}
+                onPress={() => {
+                  setRegDate(missedCheckout.date);
+                  setRegOpen(true);
+                }}
+                testID="home-missed-checkout-nudge"
+              >
+                <Ionicons name="alert-circle" size={20} color={colors.warning} />
+                <View style={{ flex: 1 }}>
+                  <T variant="bodyMedium">Missed check-out on {fmtShort(missedCheckout.date)}</T>
+                  <T variant="caption" color="muted">Tap to submit a quick correction</T>
+                </View>
+                <Ionicons name="chevron-forward" size={16} color={colors.muted} />
+              </Card>
+            )}
+
+            {/* Status Banner + Big Check In / Check Out Buttons */}
+            <Animated.View entering={FadeInDown.duration(300)}>
               <PunchCard
                 key={d.today?.id ?? "none"}
                 today={d.today}
                 office={d.office}
                 settings={d.settings}
+                organisation={d.organisation}
+                employeeName={d.user?.name}
+                userId={d.user?.id}
               />
             </Animated.View>
 
-            <Animated.View
-              entering={FadeInDown.delay(80).duration(350)}
-              style={{ gap: spacing.sm }}
-            >
-              <SectionTitle
-                title="Leave balance"
-                action="Apply"
-                onAction={() => router.push("/(tabs)/leaves")}
-                testID="home-apply-leave-link"
-              />
-              <View style={styles.row}>
-                {(
-                  [
-                    ["casual", "Casual", "sunny-outline"],
-                    ["sick", "Sick", "medkit-outline"],
-                    ["earned", "Earned", "trophy-outline"],
-                  ] as const
-                ).map(([k, label, icon]) => (
-                  <Card
-                    key={k}
-                    style={styles.balance}
-                    testID={`home-balance-${k}`}
-                    onPress={() => router.push("/(tabs)/leaves")}
-                  >
-                    <Ionicons
-                      name={icon}
-                      size={18}
-                      color={colors.brandSecondary}
-                    />
-                    <T variant="title" style={{ marginTop: spacing.sm }}>
-                      {bal[k] ?? 0}
-                    </T>
-                    <T variant="caption">{label}</T>
-                  </Card>
-                ))}
-              </View>
-            </Animated.View>
-
-            <Animated.View
-              entering={FadeInDown.delay(140).duration(350)}
-              style={styles.row}
-            >
-              <Card
-                style={{ flex: 1, gap: 4 }}
-                testID="home-pending-card"
-                onPress={() => router.push("/(tabs)/leaves")}
-              >
-                <View
-                  style={[styles.icon, { backgroundColor: colors.warningSoft }]}
-                >
-                  <Ionicons
-                    name="hourglass-outline"
-                    size={18}
-                    color={colors.warning}
-                  />
-                </View>
-                <T variant="title" testID="home-pending-count">
-                  {d.my_pending}
-                </T>
-                <T variant="caption">My pending requests</T>
-              </Card>
-              <Card
-                style={{ flex: 1, gap: 4 }}
-                testID="home-payslip-card"
-                onPress={() => router.push("/(tabs)/pay")}
-              >
-                <View
-                  style={[
-                    styles.icon,
-                    { backgroundColor: colors.brandTertiary },
+            {/* Mockup Screen 2: 3x3 Clean White Tile Grid */}
+            <Animated.View entering={FadeInDown.delay(60).duration(300)} style={styles.grid}>
+              {TILES.map((t) => (
+                <Pressable
+                  key={t.label}
+                  onPress={t.onPress}
+                  style={({ pressed }) => [
+                    styles.tile,
+                    {
+                      backgroundColor: colors.surfaceSecondary,
+                      borderColor: colors.border,
+                      opacity: pressed ? 0.82 : 1,
+                    },
                   ]}
                 >
-                  <Ionicons
-                    name="wallet-outline"
-                    size={18}
-                    color={colors.onBrandTertiary}
-                  />
-                </View>
-                <T variant="h2" numberOfLines={1}>
-                  {d.latest_payslip ? inr(d.latest_payslip.net_pay) : "—"}
-                </T>
-                <T variant="caption" numberOfLines={1}>
-                  {d.latest_payslip
-                    ? `Net pay · ${d.latest_payslip.month_label}`
-                    : "No payslips yet"}
-                </T>
-              </Card>
-            </Animated.View>
-
-            {d.approvals_pending > 0 && (
-              <Card
-                testID="home-approvals-card"
-                onPress={() => router.push("/approvals")}
-                style={[
-                  styles.approvals,
-                  { backgroundColor: colors.brandPrimary },
-                ]}
-              >
-                <Ionicons
-                  name="checkmark-done-circle"
-                  size={28}
-                  color={colors.onBrandPrimary}
-                />
-                <View style={{ flex: 1 }}>
-                  <T variant="h3" color="onBrandPrimary">
-                    {d.approvals_pending} team request
-                    {d.approvals_pending === 1 ? "" : "s"} waiting
+                  <Ionicons name={t.icon as any} size={24} color={t.color} />
+                  <T variant="caption" color="onSurface" style={{ fontFamily: font.semibold }}>
+                    {t.label}
                   </T>
-                  <T
-                    variant="caption"
-                    color="onBrandPrimary"
-                    style={{ opacity: 0.8 }}
-                  >
-                    Leaves, regularizations & claims
-                  </T>
-                </View>
-                <Ionicons
-                  name="chevron-forward"
-                  size={20}
-                  color={colors.onBrandPrimary}
-                />
-              </Card>
-            )}
-
-            {d.user.role !== "employee" && (
-              <Card
-                testID="home-team-card"
-                onPress={() => router.push("/team")}
-                style={styles.approvals}
-              >
-                <View
-                  style={[styles.icon, { backgroundColor: colors.infoSoft, marginBottom: 0 }]}
-                >
-                  <Ionicons name="people" size={18} color={colors.info} />
-                </View>
-                <View style={{ flex: 1 }}>
-                  <T variant="h3">Team today</T>
-                  <T variant="caption">
-                    Who&apos;s in office, WFH, late or on leave
-                  </T>
-                </View>
-                <Ionicons name="chevron-forward" size={20} color={colors.muted} />
-              </Card>
-            )}
-
-            <Animated.View
-              entering={FadeInDown.delay(200).duration(350)}
-              style={{ gap: spacing.sm }}
-            >
-              <SectionTitle title="Announcements" />
-              {d.announcements.length === 0 && (
-                <T variant="body" color="muted">
-                  No announcements yet.
-                </T>
-              )}
-              {d.announcements.map((a: any) => (
-                <Card
-                  key={a.id}
-                  style={{ gap: 6 }}
-                  testID={`announcement-${a.id}`}
-                >
-                  <View style={styles.annHead}>
-                    <View
-                      style={[styles.tag, { backgroundColor: colors.infoSoft }]}
-                    >
-                      <T variant="caption" color="info">
-                        {a.tag}
-                      </T>
-                    </View>
-                    <T variant="caption">{fmtShort(a.created_at)}</T>
-                  </View>
-                  <T variant="h3">{a.title}</T>
-                  <T variant="body" color="onSurfaceTertiary">
-                    {a.body}
-                  </T>
-                </Card>
+                </Pressable>
               ))}
             </Animated.View>
+
+            {/* Announcements */}
+            {(d.announcements ?? []).length > 0 && (
+              <Animated.View entering={FadeInDown.delay(120).duration(300)} style={{ gap: spacing.sm }}>
+                <SectionTitle title="Updates & Notices" />
+                {d.announcements.slice(0, 2).map((a: any) => (
+                  <Card key={a.id} style={{ gap: 4, borderWidth: 1, borderColor: colors.border }}>
+                    <T variant="bodyMedium">{a.title}</T>
+                    <T variant="caption" color="muted" numberOfLines={2}>
+                      {a.body}
+                    </T>
+                  </Card>
+                ))}
+              </Animated.View>
+            )}
+
+            <RegularizeSheet
+              visible={regOpen}
+              initialDate={regDate}
+              onClose={() => {
+                setRegOpen(false);
+                setRegDate(undefined);
+              }}
+            />
           </>
         )}
       </ScrollView>
@@ -274,26 +274,73 @@ export default function Home() {
 }
 
 const styles = StyleSheet.create({
-  row: { flexDirection: "row", gap: spacing.sm },
-  balance: { flex: 1, padding: spacing.md },
-  icon: {
-    width: 32,
-    height: 32,
-    borderRadius: 16,
-    alignItems: "center",
-    justifyContent: "center",
-    marginBottom: spacing.xs,
+  headerWrap: {
+    paddingHorizontal: spacing.lg,
+    paddingBottom: spacing.xs,
+    maxWidth: 560,
+    width: "100%",
+    alignSelf: "center",
   },
-  approvals: { flexDirection: "row", alignItems: "center", gap: spacing.md },
-  annHead: {
+  headerCard: {
+    borderRadius: radius.lg,
+    borderWidth: 1,
+    padding: spacing.md,
+    gap: 4,
+    shadowColor: "#0F2942",
+    shadowOpacity: 0.05,
+    shadowRadius: 8,
+    shadowOffset: { width: 0, height: 2 },
+    elevation: 2,
+  },
+  headerTopRow: {
     flexDirection: "row",
-    justifyContent: "space-between",
     alignItems: "center",
+    justifyContent: "space-between",
   },
-  tag: {
-    paddingHorizontal: spacing.sm,
-    height: 22,
-    borderRadius: radius.pill,
+  brandRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+  },
+  headerActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+  },
+  profileCircleBtn: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    backgroundColor: "#EBF2FF",
+    alignItems: "center",
     justifyContent: "center",
+  },
+  datePill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.sm,
+    paddingHorizontal: spacing.md,
+    paddingVertical: 10,
+    borderRadius: radius.md,
+  },
+  grid: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: spacing.sm,
+  },
+  tile: {
+    width: "31%",
+    flexGrow: 1,
+    minHeight: 82,
+    borderRadius: radius.lg,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 6,
+    shadowColor: "#0F2942",
+    shadowOpacity: 0.04,
+    shadowRadius: 6,
+    shadowOffset: { width: 0, height: 2 },
+    elevation: 1,
   },
 });

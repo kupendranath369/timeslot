@@ -76,14 +76,14 @@ export function MonthNav({ month, onChange, testID }: { month: string; onChange:
   const { colors } = useTheme();
   const m = dayjs(`${month}-01`);
   return (
-    <View style={styles.nav}>
-      <Pressable testID={`${testID}-prev`} hitSlop={10} onPress={() => onChange(m.subtract(1, "month").format("YYYY-MM"))} style={[styles.navBtn, { backgroundColor: colors.surfaceTertiary }]}>
+    <View style={[styles.nav, { backgroundColor: colors.saffronSoft, borderRadius: radius.md, paddingHorizontal: spacing.sm, paddingVertical: 6 }]}>
+      <Pressable testID={`${testID}-prev`} hitSlop={10} onPress={() => onChange(m.subtract(1, "month").format("YYYY-MM"))} style={styles.navBtn}>
         <Ionicons name="chevron-back" size={18} color={colors.onSurface} />
       </Pressable>
       <T variant="h3" testID={`${testID}-label`}>
         {m.format("MMMM YYYY")}
       </T>
-      <Pressable testID={`${testID}-next`} hitSlop={10} onPress={() => onChange(m.add(1, "month").format("YYYY-MM"))} style={[styles.navBtn, { backgroundColor: colors.surfaceTertiary }]}>
+      <Pressable testID={`${testID}-next`} hitSlop={10} onPress={() => onChange(m.add(1, "month").format("YYYY-MM"))} style={styles.navBtn}>
         <Ionicons name="chevron-forward" size={18} color={colors.onSurface} />
       </Pressable>
     </View>

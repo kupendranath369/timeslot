@@ -45,7 +45,16 @@ export async function api<T = any>(path: string, opts: { method?: string; body?:
   if (!res.ok) {
     if (res.status === 401 && token && onUnauthorized) onUnauthorized();
     const d = data?.detail;
-    const msg = typeof d === "string" ? d : Array.isArray(d) ? d[0]?.msg ?? "Please check the form" : "Something went wrong";
+    const msg =
+      typeof d === "string"
+        ? d
+        : Array.isArray(d)
+          ? (() => {
+              const first = d[0];
+              const field = Array.isArray(first?.loc) ? first.loc[first.loc.length - 1] : null;
+              return first?.msg ? (field ? `${field}: ${first.msg}` : first.msg) : "Please check the form";
+            })()
+          : "Something went wrong";
     throw new ApiError(msg, res.status);
   }
   return data as T;

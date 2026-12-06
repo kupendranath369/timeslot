@@ -1,4 +1,4 @@
-// Design tokens for Time Mark. Keys match the "color" block of /app/design_guidelines.json,
+// Design tokens for Clock-iN. Keys match the "color" block of /app/design_guidelines.json,
 // plus attendance-status tokens. Light + dark, with an in-app override (Profile → Appearance).
 import { useMemo, useSyncExternalStore } from "react";
 import { Appearance, StyleSheet, useColorScheme } from "react-native";
@@ -6,51 +6,55 @@ import { Appearance, StyleSheet, useColorScheme } from "react-native";
 export type ColorScheme = "light" | "dark";
 
 const light = {
-  surface: "#FFFFFF",
-  onSurface: "#1C1C1E",
-  surfaceSecondary: "#F2F2F7",
-  onSurfaceSecondary: "#1C1C1E",
-  surfaceTertiary: "#E5E5EA",
-  onSurfaceTertiary: "#3A3A3C",
-  surfaceInverse: "#1C1C1E",
+  surface: "#FAFBF9",
+  onSurface: "#0F2942",
+  surfaceSecondary: "#FFFFFF",
+  onSurfaceSecondary: "#0F2942",
+  surfaceTertiary: "#F1F4F2",
+  onSurfaceTertiary: "#3A4E63",
+  surfaceInverse: "#0F2942",
   onSurfaceInverse: "#FFFFFF",
-  muted: "#8E8E93",
+  muted: "#6B7C8F",
 
-  brand: "#1B4332",
+  brand: "#1D8A56",
   onBrand: "#FFFFFF",
-  brandPrimary: "#1B4332",
+  brandPrimary: "#1D8A56",
   onBrandPrimary: "#FFFFFF",
-  brandSecondary: "#40916C",
+  brandSecondary: "#16804E",
   onBrandSecondary: "#FFFFFF",
-  brandTertiary: "#D8F3DC",
-  onBrandTertiary: "#081C15",
+  brandTertiary: "#E7F6EE",
+  onBrandTertiary: "#0F4C2E",
 
-  success: "#34C759",
+  saffron: "#E88C43",
+  saffronSoft: "#FDF1E6",
+  onSaffronSoft: "#8F4A14",
+
+  success: "#1D8A56",
   onSuccess: "#FFFFFF",
-  warning: "#FF9500",
+  warning: "#E88C43",
   onWarning: "#FFFFFF",
-  error: "#FF3B30",
+  error: "#DC3545",
   onError: "#FFFFFF",
-  info: "#007AFF",
+  info: "#2563EB",
   onInfo: "#FFFFFF",
 
-  border: "#C6C6C8",
-  borderStrong: "#8E8E93",
-  divider: "#E5E5EA",
+  border: "#E2E8E4",
+  borderStrong: "#CBD5E1",
+  divider: "#EAEFEA",
 
   // attendance calendar
-  present: "#34C759",
-  late: "#FF9500",
-  wfh: "#007AFF",
-  absent: "#FF3B30",
-  holiday: "#C7C7CC",
-  leave: "#40916C",
+  present: "#1D8A56",
+  late: "#E88C43",
+  wfh: "#0D9488",
+  absent: "#DC3545",
+  holiday: "#9333EA",
+  leave: "#2563EB",
   // soft fills for badges
-  successSoft: "#E3F7E8",
-  warningSoft: "#FFF1DC",
-  errorSoft: "#FFE5E3",
-  infoSoft: "#E0EEFF",
-  backdrop: "rgba(0,0,0,0.4)",
+  successSoft: "#E7F6EE",
+  warningSoft: "#FDF1E6",
+  errorSoft: "#FDECEC",
+  infoSoft: "#E8F1FF",
+  backdrop: "rgba(15,41,66,0.42)",
 };
 
 export type ThemeColors = typeof light;
@@ -72,8 +76,12 @@ const dark: ThemeColors = {
   onBrandPrimary: "#FFFFFF",
   brandSecondary: "#52B788",
   onBrandSecondary: "#000000",
-  brandTertiary: "#1B4332",
+  brandTertiary: "#123C27",
   onBrandTertiary: "#D8F3DC",
+
+  saffron: "#F39C52",
+  saffronSoft: "#362211",
+  onSaffronSoft: "#F8C291",
 
   success: "#32D74B",
   onSuccess: "#000000",

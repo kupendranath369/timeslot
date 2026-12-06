@@ -55,11 +55,12 @@ export function ApplyLeaveSheet({ visible, onClose, balance }: { visible: boolea
   const over = days > available;
 
   const m = useMutation({
-    mutationFn: () => api("/leaves", { body: { leave_type: type, from_date: from, to_date: to, half_day: half, reason } }),
+    mutationFn: () => api("/workflow/leaves", { body: { leave_type: type, from_date: from, to_date: to, half_day: half, reason } }),
     onSuccess: () => {
-      toast("Leave request sent for approval");
+      toast("Leave request submitted into approval workflow");
       qc.invalidateQueries({ queryKey: ["leaves"] });
       qc.invalidateQueries({ queryKey: ["dashboard"] });
+      qc.invalidateQueries({ queryKey: ["notifications"] });
       onClose();
     },
     onError: (e: Error) => setError(e.message),
@@ -106,7 +107,9 @@ export function ApplyLeaveSheet({ visible, onClose, balance }: { visible: boolea
           {days} day{days === 1 ? "" : "s"}
         </T>
         <T variant="caption" color={over ? "error" : "onBrandTertiary"}>
-          {over ? `Only ${available} ${type} day(s) available` : `Weekends & holidays excluded · ${available} available`}
+          {over
+            ? `Exceeds balance · only ${available} ${type} day(s) available`
+            : `Available: ${available}d → Remaining after request: ${Math.max(0, available - days)}d (weekends & holidays excluded)`}
         </T>
       </View>
       <Field label="Reason" testID="leave-reason-input" value={reason} onChangeText={setReason} placeholder="Briefly tell your manager why" multiline />

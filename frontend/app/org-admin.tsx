@@ -1,0 +1,592 @@
+import { Ionicons } from "@react-native-vector-icons/ionicons";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Redirect, router } from "expo-router";
+import { useState } from "react";
+import { Linking, Platform, Pressable, ScrollView, StyleSheet, Switch, View } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
+
+import { API_BASE, api, authHeaders } from "@/src/api";
+import { useAuth } from "@/src/auth";
+import { StackHeader } from "@/src/components/StackHeader";
+import { Button, Card, Field, StatusBadge, T } from "@/src/components/ui";
+import { fmtDate } from "@/src/format";
+import { radius, spacing, useTheme } from "@/src/theme";
+import { useToast } from "@/src/toast";
+
+type Section = "policies" | "employees" | "structure" | "geofences" | "reviews";
+
+const METHOD_LABELS: { key: string; label: string; desc: string }[] = [
+  { key: "gps", label: "GPS Attendance", desc: "Capture location coordinates on check-in" },
+  { key: "geofence", label: "Geo-fencing Attendance", desc: "Validate circular or polygon workplace zones" },
+  { key: "selfie", label: "Selfie Attendance", desc: "Require photo capture during check-in" },
+  { key: "face_verification", label: "Face Verification (Liveness)", desc: "Encrypted biometric identity match + liveness" },
+  { key: "dynamic_qr", label: "Dynamic QR-Code Attendance", desc: "60-second rotating workplace QR check-in" },
+  { key: "manual_approval", label: "Manual Attendance (Approval)", desc: "Employee submits punch for manager/HR approval" },
+  { key: "biometric_api", label: "Biometric Device API", desc: "Push punches from hardware terminals via API key" },
+  { key: "on_duty", label: "On-Duty Attendance", desc: "External client / field / official duty punches" },
+  { key: "wfh", label: "Work From Home (WFH)", desc: "Remote check-in without office geo-fence" },
+];
+
+export default function OrgAdminPortal() {
+  const { user } = useAuth();
+  const { colors } = useTheme();
+  const insets = useSafeAreaInsets();
+  const qc = useQueryClient();
+  const toast = useToast();
+
+  const [section, setSection] = useState<Section>("policies");
+
+  // Invite form
+  const [inviteTarget, setInviteTarget] = useState("");
+  const [inviteChannel, setInviteChannel] = useState<"email" | "mobile" | "qr" | "joining_code">("email");
+
+  // Bulk import state
+  const [bulkReport, setBulkReport] = useState<any>(null);
+  const [bulkBusy, setBulkBusy] = useState(false);
+
+  // Branch / Dept / Shift forms
+  const [brName, setBrName] = useState("");
+  const [brCity, setBrCity] = useState("");
+  const [brLat, setBrLat] = useState("12.9352");
+  const [brLng, setBrLng] = useState("77.6245");
+  const [deptName, setDeptName] = useState("");
+  const [shiftName, setShiftName] = useState("");
+  const [shiftStart, setShiftStart] = useState("09:00");
+  const [shiftEnd, setShiftEnd] = useState("18:00");
+
+  // Geofence form
+  const [gfName, setGfName] = useState("");
+  const [gfBuilding, setGfBuilding] = useState("Main Block");
+  const [gfType, setGfType] = useState<"circle" | "polygon">("circle");
+  const [gfScope, setGfScope] = useState<"branch" | "department" | "employee" | "temporary" | "on_duty">("branch");
+  const [gfLat, setGfLat] = useState("12.9352");
+  const [gfLng, setGfLng] = useState("77.6245");
+  const [gfRadius, setGfRadius] = useState("250");
+  const [gfPolyText, setGfPolyText] = useState("12.936,77.623; 12.936,77.626; 12.934,77.626; 12.934,77.623");
+
+  const allowed = user?.role === "hr_admin" || user?.role === "org_admin";
+
+  const orgQ = useQuery({ queryKey: ["org-admin-org"], queryFn: () => api<any>("/org-admin/organisation"), enabled: allowed });
+  const empsQ = useQuery({ queryKey: ["org-admin-emps"], queryFn: () => api<any[]>("/admin/employees"), enabled: allowed && section === "employees" });
+  const branchesQ = useQuery({ queryKey: ["org-admin-branches"], queryFn: () => api<any[]>("/org-admin/branches"), enabled: allowed && (section === "structure" || section === "geofences") });
+  const deptsQ = useQuery({ queryKey: ["org-admin-depts"], queryFn: () => api<any[]>("/org-admin/departments"), enabled: allowed && section === "structure" });
+  const shiftsQ = useQuery({ queryKey: ["org-admin-shifts"], queryFn: () => api<any[]>("/org-admin/shifts"), enabled: allowed && section === "structure" });
+  const gfQ = useQuery({ queryKey: ["org-admin-geofences"], queryFn: () => api<any[]>("/org-admin/geofences"), enabled: allowed && section === "geofences" });
+  const qrQ = useQuery({ queryKey: ["org-admin-qr"], queryFn: () => api<any>("/org-admin/qr-token"), enabled: allowed && section === "geofences", refetchInterval: 45000 });
+  const offlineQ = useQuery({ queryKey: ["org-admin-offline"], queryFn: () => api<any[]>("/org-admin/offline-reviews"), enabled: allowed && section === "reviews" });
+  const faceQ = useQuery({ queryKey: ["org-admin-face"], queryFn: () => api<any[]>("/org-admin/face-reviews"), enabled: allowed && section === "reviews" });
+
+  const updateOrg = useMutation({
+    mutationFn: (body: any) => api("/org-admin/organisation", { method: "PUT", body }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["org-admin-org"] });
+      qc.invalidateQueries({ queryKey: ["dashboard"] });
+      toast("Organisation settings saved");
+    },
+    onError: (e: any) => toast(e.message ?? "Failed to update", "error"),
+  });
+
+  const sendInvite = useMutation({
+    mutationFn: () => api<any>("/org-admin/invites", { method: "POST", body: { channel: inviteChannel, target: inviteTarget } }),
+    onSuccess: (res) => {
+      setInviteTarget("");
+      toast(`Invite created (${res.joining_code})`);
+    },
+    onError: (e: any) => toast(e.message ?? "Invite failed", "error"),
+  });
+
+  const toggleEmp = useMutation({
+    mutationFn: ({ id, active }: { id: string; active: boolean }) =>
+      api(`/org-admin/employees/${id}/status`, { method: "POST", body: { active, employment_status: active ? "Active" : "Inactive" } }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["org-admin-emps"] });
+      toast("Employee status updated");
+    },
+  });
+
+  const addBranch = useMutation({
+    mutationFn: () =>
+      api("/org-admin/branches", {
+        method: "POST",
+        body: { name: brName, city: brCity, lat: parseFloat(brLat) || 12.9352, lng: parseFloat(brLng) || 77.6245, radius_m: 300 },
+      }),
+    onSuccess: () => {
+      setBrName("");
+      setBrCity("");
+      qc.invalidateQueries({ queryKey: ["org-admin-branches"] });
+      toast("Branch added");
+    },
+  });
+
+  const addDept = useMutation({
+    mutationFn: () => api("/org-admin/departments", { method: "POST", body: { name: deptName, code: deptName.slice(0, 4).toUpperCase() } }),
+    onSuccess: () => {
+      setDeptName("");
+      qc.invalidateQueries({ queryKey: ["org-admin-depts"] });
+      toast("Department added");
+    },
+  });
+
+  const addShift = useMutation({
+    mutationFn: () => api("/org-admin/shifts", { method: "POST", body: { name: shiftName, shift_start: shiftStart, shift_end: shiftEnd } }),
+    onSuccess: () => {
+      setShiftName("");
+      qc.invalidateQueries({ queryKey: ["org-admin-shifts"] });
+      toast("Shift added");
+    },
+  });
+
+  const addGeofence = useMutation({
+    mutationFn: () => {
+      const polygon =
+        gfType === "polygon"
+          ? gfPolyText
+              .split(";")
+              .map((pair) => pair.split(",").map((n) => parseFloat(n.trim())))
+              .filter((p) => p.length === 2 && !Number.isNaN(p[0]) && !Number.isNaN(p[1]))
+          : [];
+      return api("/org-admin/geofences", {
+        method: "POST",
+        body: {
+          name: gfName,
+          building: gfBuilding,
+          fence_type: gfType,
+          scope: gfScope,
+          lat: parseFloat(gfLat) || 12.9352,
+          lng: parseFloat(gfLng) || 77.6245,
+          radius_m: parseInt(gfRadius, 10) || 250,
+          polygon,
+          on_duty: gfScope === "on_duty",
+          temporary: gfScope === "temporary",
+        },
+      });
+    },
+    onSuccess: () => {
+      setGfName("");
+      qc.invalidateQueries({ queryKey: ["org-admin-geofences"] });
+      toast("Geo-fence saved");
+    },
+    onError: (e: any) => toast(e.message ?? "Could not save geo-fence", "error"),
+  });
+
+  const deleteGeofence = useMutation({
+    mutationFn: (id: string) => api(`/org-admin/geofences/${id}`, { method: "DELETE" }),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["org-admin-geofences"] }),
+  });
+
+  const reviewOffline = useMutation({
+    mutationFn: ({ id, action }: { id: string; action: "approve" | "reject" }) =>
+      api(`/org-admin/offline-reviews/${id}`, { method: "POST", body: { action } }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["org-admin-offline"] });
+      toast("Offline record reviewed");
+    },
+  });
+
+  const reviewFace = useMutation({
+    mutationFn: ({ id, action }: { id: string; action: "approve" | "reject" }) =>
+      api(`/org-admin/face-reviews/${id}`, { method: "POST", body: { action } }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["org-admin-face"] });
+      toast("Face verification reviewed");
+    },
+  });
+
+  async function pickAndUploadBulkWeb() {
+    if (Platform.OS !== "web" || typeof document === "undefined") {
+      toast("Open the Org Admin Portal on web to upload CSV / Excel files");
+      return;
+    }
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = ".csv,.xlsx";
+    input.onchange = async () => {
+      const f = input.files?.[0];
+      if (!f) return;
+      setBulkBusy(true);
+      try {
+        const fd = new FormData();
+        fd.append("file", f);
+        const res = await fetch(`${API_BASE}/org-admin/employees/bulk-import`, {
+          method: "POST",
+          headers: authHeaders(),
+          body: fd,
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data?.detail || "Import failed");
+        setBulkReport(data);
+        qc.invalidateQueries({ queryKey: ["org-admin-emps"] });
+        toast(`Imported ${data.created_count} employee(s)`);
+      } catch (e: any) {
+        toast(e.message ?? "Import failed", "error");
+      } finally {
+        setBulkBusy(false);
+      }
+    };
+    input.click();
+  }
+
+  if (!user) return <Redirect href="/login" />;
+  if (!allowed) return <Redirect href="/(tabs)" />;
+
+  const org = orgQ.data;
+  const methods = org?.attendance_methods ?? {};
+
+  const NAV: { key: Section; label: string; icon: string }[] = [
+    { key: "policies", label: "Org & Methods", icon: "settings-outline" },
+    { key: "employees", label: "Employees & Bulk", icon: "people-outline" },
+    { key: "structure", label: "Branches & Shifts", icon: "git-network-outline" },
+    { key: "geofences", label: "Geo-fences & QR", icon: "map-outline" },
+    { key: "reviews", label: "Offline & Face Reviews", icon: "shield-checkmark-outline" },
+  ];
+
+  return (
+    <View style={{ flex: 1, backgroundColor: colors.surface }} testID="org-admin-portal">
+      <StackHeader title="Organisation Admin Portal" />
+      <ScrollView
+        contentContainerStyle={{
+          padding: spacing.lg,
+          gap: spacing.lg,
+          paddingBottom: insets.bottom + spacing.xl,
+          maxWidth: 1100,
+          width: "100%",
+          alignSelf: "center",
+        }}
+      >
+        {/* Top Banner */}
+        <Card style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: spacing.sm }}>
+          <View>
+            <T variant="h3">{org?.name ?? "Loading organisation..."}</T>
+            <T variant="caption" color="muted">
+              {org?.category} · Joining Code: <T variant="bodyMedium" color="brandSecondary">{org?.joining_code}</T> · Timezone: {org?.timezone}
+            </T>
+          </View>
+          <View style={{ flexDirection: "row", gap: spacing.xs }}>
+            <Button title="Legacy HR Tools" small variant="secondary" onPress={() => router.push("/admin")} />
+            <Button title="Approvals" small variant="secondary" onPress={() => router.push("/approvals")} />
+          </View>
+        </Card>
+
+        {/* Section Nav Pills */}
+        <View style={styles.navRow}>
+          {NAV.map((n) => {
+            const active = section === n.key;
+            return (
+              <Pressable
+                key={n.key}
+                onPress={() => setSection(n.key)}
+                style={[
+                  styles.navPill,
+                  { backgroundColor: active ? colors.brandPrimary : colors.surfaceSecondary },
+                ]}
+              >
+                <Ionicons name={n.icon as any} size={16} color={active ? "#FFFFFF" : colors.onSurface} />
+                <T variant="caption" color={active ? "#FFFFFF" : "onSurface"}>
+                  {n.label}
+                </T>
+              </Pressable>
+            );
+          })}
+        </View>
+
+        {/* SECTION 1: ORG & ATTENDANCE METHODS */}
+        {section === "policies" && (
+          <View style={{ gap: spacing.lg }}>
+            <Card style={{ gap: spacing.md }}>
+              <T variant="h3">Configurable Attendance Methods</T>
+              <T variant="caption" color="muted">
+                Enable or disable each attendance method independently for your organisation.
+              </T>
+              {METHOD_LABELS.map((m) => (
+                <View key={m.key} style={[styles.toggleRow, { borderBottomColor: colors.divider }]}>
+                  <View style={{ flex: 1 }}>
+                    <T variant="bodyMedium">{m.label}</T>
+                    <T variant="caption" color="muted">{m.desc}</T>
+                  </View>
+                  <Switch
+                    value={!!methods[m.key]}
+                    onValueChange={(val) =>
+                      updateOrg.mutate({ attendance_methods: { ...methods, [m.key]: val } })
+                    }
+                  />
+                </View>
+              ))}
+            </Card>
+
+            <Card style={{ gap: spacing.md }}>
+              <T variant="h3">Invite Employees</T>
+              <View style={styles.navRow}>
+                {(["email", "mobile", "qr", "joining_code"] as const).map((ch) => (
+                  <Pressable
+                    key={ch}
+                    onPress={() => setInviteChannel(ch)}
+                    style={[
+                      styles.navPill,
+                      { backgroundColor: inviteChannel === ch ? colors.brandTertiary : colors.surfaceSecondary },
+                    ]}
+                  >
+                    <T variant="caption" color={inviteChannel === ch ? "brandPrimary" : "muted"}>
+                      {ch.replace("_", " ").toUpperCase()}
+                    </T>
+                  </Pressable>
+                ))}
+              </View>
+              <Field
+                label="Recipient email / mobile (optional for QR/Code)"
+                value={inviteTarget}
+                onChangeText={setInviteTarget}
+                placeholder="employee@company.com or +91 98..."
+              />
+              <Button title="Generate Invite" icon="paper-plane-outline" onPress={() => sendInvite.mutate()} loading={sendInvite.isPending} />
+              {!!org?.biometric_api_key && (
+                <View style={[styles.infoBox, { backgroundColor: colors.surfaceSecondary }]}>
+                  <T variant="label">Biometric Device Webhook API Key (Header: X-Biometric-Key)</T>
+                  <T variant="caption" style={{ fontFamily: Platform.OS === "web" ? "monospace" : undefined }}>
+                    {org.biometric_api_key}
+                  </T>
+                </View>
+              )}
+            </Card>
+          </View>
+        )}
+
+        {/* SECTION 2: EMPLOYEES & BULK IMPORT */}
+        {section === "employees" && (
+          <View style={{ gap: spacing.lg }}>
+            <Card style={{ gap: spacing.md }}>
+              <T variant="h3">Bulk Employee Registration (Excel / CSV)</T>
+              <T variant="caption" color="muted">
+                Upload a `.csv` or `.xlsx` file with columns: name, email, employee_code, phone, role, department, designation, employee_category, employment_type, joining_date, monthly_gross.
+              </T>
+              <View style={styles.navRow}>
+                <Button
+                  title="Download CSV Template"
+                  variant="secondary"
+                  small
+                  icon="download-outline"
+                  onPress={() => Linking.openURL(`${API_BASE}/org-admin/employees/bulk-template?token=${authHeaders().Authorization?.replace("Bearer ", "") ?? ""}`)}
+                />
+                <Button
+                  title="Upload CSV / Excel"
+                  small
+                  icon="cloud-upload-outline"
+                  loading={bulkBusy}
+                  onPress={pickAndUploadBulkWeb}
+                />
+              </View>
+              {bulkReport && (
+                <View style={[styles.infoBox, { backgroundColor: colors.surfaceSecondary }]}>
+                  <T variant="bodyMedium">
+                    Processed {bulkReport.total_rows} rows · Created: {bulkReport.created_count} · Duplicates: {bulkReport.duplicate_count} · Errors: {bulkReport.error_count}
+                  </T>
+                  {(bulkReport.duplicates ?? []).slice(0, 5).map((d: any, i: number) => (
+                    <T key={i} variant="caption" color="warning">Row {d.row}: {d.email} ({d.reason})</T>
+                  ))}
+                  {(bulkReport.errors ?? []).slice(0, 5).map((e: any, i: number) => (
+                    <T key={i} variant="caption" color="error">Row {e.row}: {e.error}</T>
+                  ))}
+                </View>
+              )}
+            </Card>
+
+            <Card style={{ gap: spacing.sm }}>
+              <T variant="h3">Organisation Directory ({(empsQ.data ?? []).length})</T>
+              {(empsQ.data ?? []).map((e) => (
+                <View key={e.id} style={[styles.toggleRow, { borderBottomColor: colors.divider }]}>
+                  <View style={{ flex: 1 }}>
+                    <T variant="bodyMedium">{e.name} ({e.employee_code})</T>
+                    <T variant="caption" color="muted">
+                      {e.email} · {e.department} · {e.designation}
+                    </T>
+                  </View>
+                  <StatusBadge status={e.active ? "approved" : "rejected"} />
+                  {e.id !== user.id && (
+                    <Button
+                      small
+                      variant="ghost"
+                      title={e.active ? "Deactivate" : "Activate"}
+                      onPress={() => toggleEmp.mutate({ id: e.id, active: !e.active })}
+                    />
+                  )}
+                </View>
+              ))}
+            </Card>
+          </View>
+        )}
+
+        {/* SECTION 3: BRANCHES, DEPARTMENTS & SHIFTS */}
+        {section === "structure" && (
+          <View style={{ gap: spacing.lg }}>
+            <Card style={{ gap: spacing.sm }}>
+              <T variant="h3">Branches & Campuses ({(branchesQ.data ?? []).length})</T>
+              {(branchesQ.data ?? []).map((b) => (
+                <T key={b.id} variant="body">• {b.name} ({b.city || "HQ"}) — {b.lat}, {b.lng} ({b.radius_m}m)</T>
+              ))}
+              <View style={styles.navRow}>
+                <View style={{ flex: 1, minWidth: 160 }}><Field label="Branch name" value={brName} onChangeText={setBrName} placeholder="North Campus" /></View>
+                <View style={{ flex: 1, minWidth: 120 }}><Field label="City" value={brCity} onChangeText={setBrCity} placeholder="Bengaluru" /></View>
+              </View>
+              <View style={styles.navRow}>
+                <View style={{ flex: 1 }}><Field label="Latitude" value={brLat} onChangeText={setBrLat} /></View>
+                <View style={{ flex: 1 }}><Field label="Longitude" value={brLng} onChangeText={setBrLng} /></View>
+              </View>
+              <Button title="Add Branch" small disabled={!brName.trim()} onPress={() => addBranch.mutate()} />
+            </Card>
+
+            <Card style={{ gap: spacing.sm }}>
+              <T variant="h3">Departments ({(deptsQ.data ?? []).length})</T>
+              <View style={styles.navRow}>
+                {(deptsQ.data ?? []).map((d) => <StatusBadge key={d.id} status={`${d.name} (${d.code})`} />)}
+              </View>
+              <Field label="New department" value={deptName} onChangeText={setDeptName} placeholder="Computer Science / Cardiology / Sales" />
+              <Button title="Add Department" small disabled={!deptName.trim()} onPress={() => addDept.mutate()} />
+            </Card>
+
+            <Card style={{ gap: spacing.sm }}>
+              <T variant="h3">Shifts ({(shiftsQ.data ?? []).length})</T>
+              {(shiftsQ.data ?? []).map((s) => (
+                <T key={s.id} variant="body">• {s.name}: {s.shift_start} – {s.shift_end} (Grace {s.grace_minutes}m)</T>
+              ))}
+              <View style={styles.navRow}>
+                <View style={{ flex: 2, minWidth: 140 }}><Field label="Shift name" value={shiftName} onChangeText={setShiftName} placeholder="Morning Shift" /></View>
+                <View style={{ flex: 1, minWidth: 90 }}><Field label="Start" value={shiftStart} onChangeText={setShiftStart} placeholder="09:00" /></View>
+                <View style={{ flex: 1, minWidth: 90 }}><Field label="End" value={shiftEnd} onChangeText={setShiftEnd} placeholder="18:00" /></View>
+              </View>
+              <Button title="Add Shift" small disabled={!shiftName.trim()} onPress={() => addShift.mutate()} />
+            </Card>
+          </View>
+        )}
+
+        {/* SECTION 4: GEO-FENCES & DYNAMIC QR */}
+        {section === "geofences" && (
+          <View style={{ gap: spacing.lg }}>
+            <Card style={{ gap: spacing.sm }}>
+              <T variant="h3">Live Dynamic Workplace QR Token (Refreshes every 60s)</T>
+              <T variant="caption" color="muted">
+                Employees can scan or enter this rotating token for Dynamic QR attendance.
+              </T>
+              <View style={[styles.infoBox, { backgroundColor: colors.surfaceSecondary }]}>
+                <T variant="bodyMedium" style={{ fontFamily: Platform.OS === "web" ? "monospace" : undefined }}>
+                  {qrQ.data?.qr_token ?? "Generating..."}
+                </T>
+              </View>
+              <Button title="Refresh QR Token" small variant="secondary" onPress={() => qrQ.refetch()} />
+            </Card>
+
+            <Card style={{ gap: spacing.md }}>
+              <T variant="h3">Configure Circular or Polygon Geo-fence</T>
+              <Field label="Zone / Building name" value={gfName} onChangeText={setGfName} placeholder="Science Block / Main Gate / Client Site" />
+              <View style={styles.navRow}>
+                {(["circle", "polygon"] as const).map((t) => (
+                  <Pressable
+                    key={t}
+                    onPress={() => setGfType(t)}
+                    style={[styles.navPill, { backgroundColor: gfType === t ? colors.brandPrimary : colors.surfaceSecondary }]}
+                  >
+                    <T variant="caption" color={gfType === t ? "#FFFFFF" : "onSurface"}>{t.toUpperCase()}</T>
+                  </Pressable>
+                ))}
+                {(["branch", "department", "employee", "temporary", "on_duty"] as const).map((sc) => (
+                  <Pressable
+                    key={sc}
+                    onPress={() => setGfScope(sc)}
+                    style={[styles.navPill, { backgroundColor: gfScope === sc ? colors.brandTertiary : colors.surfaceSecondary }]}
+                  >
+                    <T variant="caption" color={gfScope === sc ? "brandPrimary" : "muted"}>{sc.replace("_", " ")}</T>
+                  </Pressable>
+                ))}
+              </View>
+              {gfType === "circle" ? (
+                <View style={styles.navRow}>
+                  <View style={{ flex: 1 }}><Field label="Lat" value={gfLat} onChangeText={setGfLat} /></View>
+                  <View style={{ flex: 1 }}><Field label="Lng" value={gfLng} onChangeText={setGfLng} /></View>
+                  <View style={{ flex: 1 }}><Field label="Radius (m)" value={gfRadius} onChangeText={setGfRadius} /></View>
+                </View>
+              ) : (
+                <Field
+                  label="Polygon vertices (lat,lng; lat,lng; ...)"
+                  value={gfPolyText}
+                  onChangeText={setGfPolyText}
+                  multiline
+                />
+              )}
+              <Button title="Save Geo-fence" icon="location-outline" disabled={!gfName.trim()} onPress={() => addGeofence.mutate()} loading={addGeofence.isPending} />
+
+              <View style={{ gap: spacing.xs, marginTop: spacing.sm }}>
+                <T variant="label">Active Geo-fences ({(gfQ.data ?? []).length})</T>
+                {(gfQ.data ?? []).map((g) => (
+                  <View key={g.id} style={[styles.toggleRow, { borderBottomColor: colors.divider }]}>
+                    <View style={{ flex: 1 }}>
+                      <T variant="bodyMedium">{g.name}</T>
+                      <T variant="caption" color="muted">
+                        {g.fence_type} · scope: {g.scope} · {g.fence_type === "circle" ? `${g.lat}, ${g.lng} (${g.radius_m}m)` : `${(g.polygon ?? []).length} vertices`}
+                      </T>
+                    </View>
+                    <Button small variant="ghost" title="Delete" onPress={() => deleteGeofence.mutate(g.id)} />
+                  </View>
+                ))}
+              </View>
+            </Card>
+          </View>
+        )}
+
+        {/* SECTION 5: OFFLINE & FACE REVIEWS */}
+        {section === "reviews" && (
+          <View style={{ gap: spacing.lg }}>
+            <Card style={{ gap: spacing.sm }}>
+              <T variant="h3">Pending Offline Attendance Verification ({(offlineQ.data ?? []).length})</T>
+              {(offlineQ.data ?? []).length === 0 ? (
+                <T variant="caption" color="muted">No pending offline records.</T>
+              ) : (
+                (offlineQ.data ?? []).map((item) => (
+                  <View key={item.id} style={[styles.toggleRow, { borderBottomColor: colors.divider }]}>
+                    <View style={{ flex: 1 }}>
+                      <T variant="bodyMedium">{item.employee?.name ?? item.user_id} · {item.action.toUpperCase()} ({item.date})</T>
+                      <T variant="caption" color="muted">Device time: {fmtDate(item.device_timestamp)} · Method: {item.method}</T>
+                      {(item.flags ?? []).length > 0 && (
+                        <T variant="caption" color="error">Flags: {(item.flags ?? []).join(", ")}</T>
+                      )}
+                    </View>
+                    <View style={{ flexDirection: "row", gap: 6 }}>
+                      <Button small title="Approve" onPress={() => reviewOffline.mutate({ id: item.id, action: "approve" })} />
+                      <Button small variant="secondary" title="Reject" onPress={() => reviewOffline.mutate({ id: item.id, action: "reject" })} />
+                    </View>
+                  </View>
+                ))
+              )}
+            </Card>
+
+            <Card style={{ gap: spacing.sm }}>
+              <T variant="h3">Pending Face Verification Reviews ({(faceQ.data ?? []).length})</T>
+              {(faceQ.data ?? []).length === 0 ? (
+                <T variant="caption" color="muted">No failed or flagged face verifications pending review.</T>
+              ) : (
+                (faceQ.data ?? []).map((item) => (
+                  <View key={item.id} style={[styles.toggleRow, { borderBottomColor: colors.divider }]}>
+                    <View style={{ flex: 1 }}>
+                      <T variant="bodyMedium">{item.employee?.name ?? item.user_id}</T>
+                      <T variant="caption" color="muted">
+                        Similarity: {Math.round((item.similarity_score ?? 0) * 100)}% (threshold {Math.round((item.threshold ?? 0.78) * 100)}%) · Flags: {(item.flags ?? []).join(", ") || "low_score"}
+                      </T>
+                    </View>
+                    <View style={{ flexDirection: "row", gap: 6 }}>
+                      <Button small title="Approve" onPress={() => reviewFace.mutate({ id: item.id, action: "approve" })} />
+                      <Button small variant="secondary" title="Reject" onPress={() => reviewFace.mutate({ id: item.id, action: "reject" })} />
+                    </View>
+                  </View>
+                ))
+              )}
+            </Card>
+          </View>
+        )}
+      </ScrollView>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  navRow: { flexDirection: "row", flexWrap: "wrap", gap: spacing.xs, alignItems: "center" },
+  navPill: { flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 12, paddingVertical: 8, borderRadius: radius.pill },
+  toggleRow: { flexDirection: "row", alignItems: "center", gap: spacing.sm, paddingVertical: spacing.sm, borderBottomWidth: StyleSheet.hairlineWidth },
+  infoBox: { padding: spacing.md, borderRadius: radius.md, gap: 4 },
+});
