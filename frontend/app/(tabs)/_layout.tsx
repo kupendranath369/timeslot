@@ -86,13 +86,13 @@ export default function TabsLayout() {
           }}
         />
 
-        {/* Hidden stack-accessible tab routes (reached from Home tiles / header avatar) */}
-        <Tabs.Screen name="performance" options={{ href: null }} />
-        <Tabs.Screen name="leaves" options={{ href: null }} />
-        <Tabs.Screen name="attendance" options={{ href: null }} />
-        <Tabs.Screen name="pay" options={{ href: null }} />
-        <Tabs.Screen name="department" options={{ href: null }} />
-        <Tabs.Screen name="workflow-approvals" options={{ href: null }} />
+        {/* Hidden tab routes: omitted from bottom bar via tabBarButton: () => null, but 100% navigable */}
+        <Tabs.Screen name="performance" options={{ tabBarButton: () => null, tabBarItemStyle: { display: "none" } }} />
+        <Tabs.Screen name="leaves" options={{ tabBarButton: () => null, tabBarItemStyle: { display: "none" } }} />
+        <Tabs.Screen name="attendance" options={{ tabBarButton: () => null, tabBarItemStyle: { display: "none" } }} />
+        <Tabs.Screen name="pay" options={{ tabBarButton: () => null, tabBarItemStyle: { display: "none" } }} />
+        <Tabs.Screen name="department" options={{ tabBarButton: () => null, tabBarItemStyle: { display: "none" } }} />
+        <Tabs.Screen name="workflow-approvals" options={{ tabBarButton: () => null, tabBarItemStyle: { display: "none" } }} />
       </Tabs>
     </View>
   );
