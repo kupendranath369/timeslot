@@ -247,6 +247,21 @@ export default function OrgAdminPortal() {
     },
     onError: (e: any) => toast(e.message ?? "Could not update attendance config", "error"),
   });
+  const attPolicyQ = useQuery({
+    queryKey: ["org-att-policy"],
+    queryFn: () => api<any>("/org-admin/attendance-policy"),
+    enabled: allowed,
+  });
+  const updateAttPolicy = useMutation({
+    mutationFn: (body: Record<string, any>) =>
+      api("/org-admin/attendance-policy", { method: "PUT", body }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["org-att-policy"] });
+      qc.invalidateQueries({ queryKey: ["org-admin-org"] });
+      toast("Working days & attendance policy saved");
+    },
+    onError: (e: any) => toast(e.message ?? "Could not update policy", "error"),
+  });
   const toggleEduMode = useMutation({
     mutationFn: (education_mode: boolean) =>
       api("/org-admin/education-config", { method: "PUT", body: { education_mode } }),
@@ -264,6 +279,23 @@ export default function OrgAdminPortal() {
   const methods = org?.attendance_methods ?? {};
   const attCfg = attConfigQ.data?.attendance_config ?? {};
   const eduMode = !!attConfigQ.data?.education_mode;
+  const workingDays: string[] = attPolicyQ.data?.working_days ?? ["mon", "tue", "wed", "thu", "fri"];
+  const ALL_DAYS = [
+    { key: "mon", label: "Mon" },
+    { key: "tue", label: "Tue" },
+    { key: "wed", label: "Wed" },
+    { key: "thu", label: "Thu" },
+    { key: "fri", label: "Fri" },
+    { key: "sat", label: "Sat" },
+    { key: "sun", label: "Sun" },
+  ];
+  function toggleWorkingDay(dayKey: string) {
+    const nextWorking = workingDays.includes(dayKey)
+      ? workingDays.filter((d) => d !== dayKey)
+      : [...workingDays, dayKey];
+    const nextHolidays = ALL_DAYS.map((d) => d.key).filter((k) => !nextWorking.includes(k));
+    updateAttPolicy.mutate({ working_days: nextWorking, weekly_holidays: nextHolidays });
+  }
 
   const NAV: { key: Section; label: string; icon: string }[] = [
     { key: "policies", label: "Org & Methods", icon: "settings-outline" },
@@ -356,6 +388,32 @@ export default function OrgAdminPortal() {
                   <T variant="caption" color="muted">Enable faculty timetables, exam/university on-duty categories &amp; department academic reports</T>
                 </View>
                 <Switch value={eduMode} onValueChange={(val) => toggleEduMode.mutate(val)} />
+              </View>
+            </Card>
+
+            <Card style={{ gap: spacing.sm }}>
+              <T variant="h3">Working Days &amp; Weekly Holidays</T>
+              <T variant="caption" color="muted">
+                Tap a day to toggle between Working Day (highlighted) and Weekly Holiday. Timezone: {attPolicyQ.data?.timezone ?? org?.timezone ?? "Asia/Kolkata"}.
+              </T>
+              <View style={styles.navRow}>
+                {ALL_DAYS.map((day) => {
+                  const isWorking = workingDays.includes(day.key);
+                  return (
+                    <Pressable
+                      key={day.key}
+                      onPress={() => toggleWorkingDay(day.key)}
+                      style={[
+                        styles.navPill,
+                        { backgroundColor: isWorking ? colors.brandPrimary : colors.surfaceSecondary },
+                      ]}
+                    >
+                      <T variant="caption" color={isWorking ? "#FFFFFF" : "muted"}>
+                        {day.label}
+                      </T>
+                    </Pressable>
+                  );
+                })}
               </View>
             </Card>
 

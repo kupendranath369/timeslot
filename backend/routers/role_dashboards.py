@@ -448,13 +448,16 @@ async def hod_dashboard(
         ).to_list(500)
     }
 
-    present = absent = on_leave = late = early_dep = 0
+    present = absent = on_leave = on_duty = late = early_dep = 0
     rows = []
     for m in members:
         r = recs.get(m["id"])
         lv = leaves.get(m["id"])
         if r and r.get("status") != "leave":
             st = r.get("status", "present")
+            if st == "on_duty" or r.get("mode") == "on_duty":
+                st = "on_duty"
+                on_duty += 1
             present += 1
             if st == "late":
                 late += 1
@@ -500,6 +503,7 @@ async def hod_dashboard(
         "present": present,
         "absent": absent,
         "on_leave": on_leave,
+        "on_duty": on_duty,
         "late_arrivals": late,
         "early_departures": early_dep,
         "attendance_percentage": pct,
@@ -552,10 +556,10 @@ async def _org_dept_stats(oid: str, today: str):
         ).to_list(2000)
     }
     by_dept: dict[str, dict] = {}
-    present = absent = on_leave = late = 0
+    present = absent = on_leave = on_duty = late = 0
     for m in members:
         dept = m.get("department") or "General"
-        d_stat = by_dept.setdefault(dept, {"department": dept, "total": 0, "present": 0, "absent": 0, "late": 0, "on_leave": 0})
+        d_stat = by_dept.setdefault(dept, {"department": dept, "total": 0, "present": 0, "absent": 0, "late": 0, "on_leave": 0, "on_duty": 0})
         d_stat["total"] += 1
         r = recs.get(m["id"])
         lv = leaves.get(m["id"])
@@ -565,6 +569,9 @@ async def _org_dept_stats(oid: str, today: str):
             if r.get("status") == "late":
                 late += 1
                 d_stat["late"] += 1
+            if r.get("status") == "on_duty" or r.get("mode") == "on_duty":
+                on_duty += 1
+                d_stat["on_duty"] += 1
         elif lv or (r and r.get("status") == "leave"):
             on_leave += 1
             d_stat["on_leave"] += 1
@@ -577,7 +584,7 @@ async def _org_dept_stats(oid: str, today: str):
         dept_list.append(ds)
     total = len(members)
     pct = round((present / total) * 100, 1) if total else 0.0
-    return total, present, absent, late, on_leave, pct, dept_list
+    return total, present, absent, late, on_leave, on_duty, pct, dept_list
 
 
 @router.get("/hr/dashboard")
@@ -585,7 +592,7 @@ async def hr_dashboard(user: dict = Depends(require_roles("hr_admin", "org_admin
     oid = org_id_of(user)
     today = today_ist().isoformat()
     org = await db.organisations.find_one({"id": oid}, {"_id": 0, "biometric_api_key": 0})
-    total, present, absent, late, on_leave, pct, dept_list = await _org_dept_stats(oid, today)
+    total, present, absent, late, on_leave, on_duty, pct, dept_list = await _org_dept_stats(oid, today)
     dept_count = await db.departments.count_documents({"org_id": oid}) or len(dept_list)
     pending_leaves = await db.leaves.count_documents({"org_id": oid, "status": {"$in": ["pending_hr", "pending_hod", "pending"]}})
     pending_regs = await db.regularizations.count_documents({"org_id": oid, "status": "pending"})
@@ -595,7 +602,7 @@ async def hr_dashboard(user: dict = Depends(require_roles("hr_admin", "org_admin
         "date": today,
         "total_employees": total,
         "total_departments": dept_count,
-        "today": {"present": present, "absent": absent, "late": late, "on_leave": on_leave, "attendance_percentage": pct},
+        "today": {"present": present, "absent": absent, "late": late, "on_leave": on_leave, "on_duty": on_duty, "attendance_percentage": pct},
         "department_comparison": dept_list,
         "pending_leaves": pending_leaves,
         "pending_regularizations": pending_regs,
@@ -686,7 +693,7 @@ async def principal_dashboard(user: dict = Depends(require_roles("principal", "o
     today = today_ist()
     today_iso = today.isoformat()
     org = await db.organisations.find_one({"id": oid}, {"_id": 0, "biometric_api_key": 0})
-    total, present, absent, late, on_leave, pct, dept_list = await _org_dept_stats(oid, today_iso)
+    total, present, absent, late, on_leave, on_duty, pct, dept_list = await _org_dept_stats(oid, today_iso)
     dept_count = await db.departments.count_documents({"org_id": oid}) or len(dept_list)
 
     # Monthly attendance trends (last 4 months from real DB records)
@@ -724,7 +731,7 @@ async def principal_dashboard(user: dict = Depends(require_roles("principal", "o
         "total_employees": total,
         "total_departments": dept_count,
         "overall_attendance_percentage": pct,
-        "today": {"present": present, "absent": absent, "late": late, "on_leave": on_leave},
+        "today": {"present": present, "absent": absent, "late": late, "on_leave": on_leave, "on_duty": on_duty},
         "department_stats": dept_list,
         "monthly_trends": trends,
         "late_arrival_leaders": late_leaders,

@@ -124,6 +124,7 @@ export default function RoleDepartmentScreen() {
                   ["Present", hodQ.data.present, colors.brandPrimary],
                   ["Absent", hodQ.data.absent, colors.error],
                   ["Leave", hodQ.data.on_leave, colors.info],
+                  ["On Duty", hodQ.data.on_duty ?? 0, colors.brandSecondary],
                   ["Late", hodQ.data.late_arrivals, colors.warning],
                   ["Attendance", `${hodQ.data.attendance_percentage}%`, colors.brandPrimary],
                 ].map(([lbl, val, tint]) => (
@@ -152,7 +153,7 @@ export default function RoleDepartmentScreen() {
                 />
               </View>
               <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-                {["all", "present", "absent", "late", "on_leave"].map((st) => (
+                {["all", "present", "absent", "late", "on_leave", "on_duty"].map((st) => (
                   <Pressable
                     key={st}
                     onPress={() => setStatusFilter(st)}
@@ -216,6 +217,7 @@ export default function RoleDepartmentScreen() {
                   ["Absent", hrQ.data.today?.absent ?? 0, colors.error],
                   ["Late", hrQ.data.today?.late ?? 0, colors.warning],
                   ["On Leave", hrQ.data.today?.on_leave ?? 0, colors.info],
+                  ["On Duty", hrQ.data.today?.on_duty ?? 0, colors.brandSecondary],
                   ["Attendance", `${hrQ.data.today?.attendance_percentage ?? 0}%`, colors.brandPrimary],
                 ].map(([lbl, val, tint]) => (
                   <View key={lbl as string} style={[styles.kpiBox, { backgroundColor: colors.surfaceTertiary }]}>
@@ -285,7 +287,11 @@ export default function RoleDepartmentScreen() {
               <View style={styles.kpiRow}>
                 {[
                   ["Employees", principalQ.data.total_employees, colors.onSurface],
-                  ["Departments", principalQ.data.total_departments, colors.onSurface],
+                  ["Present", principalQ.data.today?.present ?? 0, colors.brandPrimary],
+                  ["Absent", principalQ.data.today?.absent ?? 0, colors.error],
+                  ["Late", principalQ.data.today?.late ?? 0, colors.warning],
+                  ["On Leave", principalQ.data.today?.on_leave ?? 0, colors.info],
+                  ["On Duty", principalQ.data.today?.on_duty ?? 0, colors.brandSecondary],
                   ["Overall %", `${principalQ.data.overall_attendance_percentage}%`, colors.brandPrimary],
                   ["Final Approvals", principalQ.data.pending_final_approvals, colors.warning],
                 ].map(([lbl, val, tint]) => (

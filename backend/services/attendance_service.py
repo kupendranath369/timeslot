@@ -368,15 +368,31 @@ async def record_unified_punch(
             risk_flags.append(f"low_gps_accuracy_{int(accuracy_m)}m")
             verification_status = "flagged"
 
-    # Geofence validation when method == geofence (or org enforces geofence on mobile_gps)
+    # Geofence validation across all approved campus locations (db.geofences + db.offices)
     distance_m = None
     workplace = None
-    if source in ("mobile", "offline_sync") and method == "geofence" and lat is not None and lng is not None:
+    if source in ("mobile", "web", "offline_sync") and method == "geofence" and lat is not None and lng is not None:
         fences = await db.geofences.find({"org_id": oid, "active": True}, NO_ID).to_list(200)
-        if fences:
+        offices = await db.offices.find({"org_id": oid}, NO_ID).to_list(200)
+        campuses: list[dict] = list(fences)
+        seen_coords = {(round(f.get("lat", 0), 5), round(f.get("lng", 0), 5)) for f in fences if f.get("lat") is not None}
+        for o in offices:
+            if o.get("lat") is not None and o.get("lng") is not None:
+                key_c = (round(o["lat"], 5), round(o["lng"], 5))
+                if key_c not in seen_coords:
+                    campuses.append({
+                        "name": o.get("name", "Campus"),
+                        "fence_type": "circle",
+                        "lat": o["lat"],
+                        "lng": o["lng"],
+                        "radius_m": o.get("radius_m", 300),
+                    })
+        if campuses:
             inside = False
             best_d = None
-            for f in fences:
+            nearest_name = "Approved Campus"
+            nearest_radius = 300
+            for f in campuses:
                 if f.get("fence_type") == "polygon" and len(f.get("polygon") or []) >= 3:
                     if point_in_polygon(lat, lng, f["polygon"]):
                         inside = True
@@ -385,17 +401,22 @@ async def record_unified_punch(
                         break
                 elif f.get("lat") is not None and f.get("lng") is not None:
                     d = round(haversine_m(lat, lng, f["lat"], f["lng"]))
+                    rad = int(f.get("radius_m", 300))
                     if best_d is None or d < best_d:
                         best_d = d
-                        workplace = f.get("name")
-                    if d <= f.get("radius_m", 300):
+                        nearest_name = f.get("name") or "Approved Campus"
+                        nearest_radius = rad
+                    if d <= rad:
                         inside = True
                         distance_m = d
-                        workplace = f.get("name")
+                        workplace = f.get("name") or "Approved Campus"
                         break
             if not inside:
                 distance_m = best_d
-                raise HTTPException(403, f"Outside authorised campus geofence ({best_d}m away)")
+                raise HTTPException(
+                    403,
+                    f"Outside approved campus location: {best_d}m from {nearest_name} (allowed radius: {nearest_radius}m)",
+                )
 
     # Offline reconciliation: never silently accept unverified offline punches as final
     if source == "offline_sync":
@@ -545,6 +566,8 @@ async def record_unified_punch(
         "action": resolved_action,
         "record": rec,
         "shift": rec.get("shift_snapshot") or shift_snapshot,
+        "distance_m": distance_m,
+        "workplace": workplace or rec.get("workplace"),
         "verification_status": rec.get("verification_status"),
         "risk_flags": rec.get("risk_flags") or [],
     }
