@@ -1487,7 +1487,7 @@ async def seed_sunrise_demo():
             "subscription": {"plan": "campus", "max_employees": 300, "status": "active"},
             "attendance_methods": dict(DEFAULT_ATTENDANCE_METHODS),
             "attendance_policy": dict(DEFAULT_ATTENDANCE_POLICY),
-            "leave_workflow": ["hod", "hr_admin", "principal"],
+            "leave_workflow": ["hod", "principal"],
             "biometric_api_key": f"ci_bio_{_sec.token_hex(16)}",
             "admin_contact": {"name": "Meera Nair", "email": "hr@sunrise.edu", "phone": "+91 9845000003"},
             "created_at": now_utc().isoformat(),

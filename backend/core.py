@@ -120,7 +120,7 @@ def verify_pw(pw: str, hashed: Optional[str]) -> bool:
     return bool(hashed) and bcrypt.checkpw(pw.encode(), hashed.encode())
 
 
-DEFAULT_LEAVE_WORKFLOW = ["hod", "hr_admin", "principal"]
+DEFAULT_LEAVE_WORKFLOW = ["hod", "principal"]
 
 ALL_ROLES = ("employee", "hod", "manager", "hr_admin", "org_admin", "principal", "super_admin")
 

@@ -14,6 +14,7 @@ import { radius, spacing, useTheme } from "@/src/theme";
 import { useToast } from "@/src/toast";
 
 const WORKFLOW_PRESETS: { label: string; stages: ("hod" | "hr_admin" | "principal")[] }[] = [
+  { label: "HOD → Principal", stages: ["hod", "principal"] },
   { label: "HOD → HR → Principal", stages: ["hod", "hr_admin", "principal"] },
   { label: "HOD → HR Only", stages: ["hod", "hr_admin"] },
   { label: "HOD Only", stages: ["hod"] },
