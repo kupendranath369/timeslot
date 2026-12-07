@@ -52,7 +52,8 @@ from core import (
     today_ist,
     verify_pw,
 )
-from routers import employees_ext, organisations, role_dashboards, smart_attendance, super_admin
+from routers import employees_ext, organisations, role_dashboards, smart_attendance, stage3_institutional, super_admin
+from services.attendance_service import DEFAULT_ATTENDANCE_CONFIG, enforce_attendance_channel, get_org_attendance_bundle
 from storage import build_org_key, get_storage, validate_safe_key
 
 ROOT_DIR = Path(__file__).parent
@@ -86,6 +87,13 @@ INDEXES: dict[str, list[IndexModel]] = {
     "shifts": [IndexModel([("org_id", ASCENDING), ("name", ASCENDING)], name="org_name")],
     "settings": [IndexModel([("org_id", ASCENDING), ("id", ASCENDING)], name="org_setting_id")],
     "files": [IndexModel([("storage_path", ASCENDING)], name="storage_path", unique=True), IndexModel([("org_id", ASCENDING), ("owner_id", ASCENDING)], name="org_owner")],
+    "rosters": [IndexModel([("org_id", ASCENDING), ("scope", ASCENDING), ("effective_from", DESCENDING)], name="org_scope_eff")],
+    "biometric_devices": [IndexModel([("org_id", ASCENDING), ("id", ASCENDING)], name="org_dev_id", unique=True)],
+    "biometric_mappings": [IndexModel([("org_id", ASCENDING), ("device_id", ASCENDING), ("device_employee_code", ASCENDING)], name="org_dev_emp", unique=True)],
+    "biometric_sync_logs": [IndexModel([("org_id", ASCENDING), ("created_at", DESCENDING)], name="org_bio_sync_desc")],
+    "biometric_alerts": [IndexModel([("org_id", ASCENDING), ("resolved", ASCENDING), ("created_at", DESCENDING)], name="org_bio_alerts")],
+    "academic_timetables": [IndexModel([("org_id", ASCENDING), ("department", ASCENDING), ("day_of_week", ASCENDING)], name="org_dept_day")],
+    "extended_requests": [IndexModel([("org_id", ASCENDING), ("user_id", ASCENDING), ("created_at", DESCENDING)], name="org_ext_req")],
 }
 
 
@@ -496,7 +504,7 @@ async def dashboard_summary(user: dict = Depends(current_user)):
         db.offices.find_one({"org_id": oid, "id": user.get("office_id", "blr")}, NO_ID),
         today_record(uid),
         db.announcements.find({"org_id": oid}, NO_ID).sort("created_at", -1).limit(3).to_list(3),
-        db.organisations.find_one({"id": oid}, {"_id": 0, "id": 1, "name": 1, "category": 1, "timezone": 1, "joining_code": 1, "attendance_methods": 1, "attendance_policy": 1}),
+        db.organisations.find_one({"id": oid}, {"_id": 0, "id": 1, "name": 1, "category": 1, "timezone": 1, "joining_code": 1, "attendance_config": 1, "attendance_methods": 1, "attendance_policy": 1, "education_mode": 1}),
     )
     my_pending = sum(await asyncio.gather(
         db.leaves.count_documents({"org_id": oid, "user_id": uid, "status": "pending"}),
@@ -509,8 +517,9 @@ async def dashboard_summary(user: dict = Depends(current_user)):
         q_self = {**q, "user_id": {"$ne": uid}}
         approvals = sum(await asyncio.gather(db.leaves.count_documents(q_self), db.regularizations.count_documents(q_self), db.claims.count_documents(q_self)))
     latest = await db.payslips.find({"user_id": uid, "published": True}, {"_id": 0, "month_label": 1, "net_pay": 1, "id": 1}).sort("month", -1).limit(1).to_list(1)
+    att_cfg = {**DEFAULT_ATTENDANCE_CONFIG, **((org or {}).get("attendance_config") or {})}
     return {
-        "user": public_user(user), "organisation": org, "server_time": now_utc().isoformat(), "settings": settings, "office": office,
+        "user": public_user(user), "organisation": org, "attendance_config": att_cfg, "server_time": now_utc().isoformat(), "settings": settings, "office": office,
         "today": rec, "leave_balance": user.get("leave_balance", {}), "my_pending": my_pending,
         "approvals_pending": approvals, "announcements": anns, "latest_payslip": latest[0] if latest else None,
     }
@@ -522,6 +531,8 @@ async def dashboard_summary(user: dict = Depends(current_user)):
 @api.post("/attendance/punch")
 async def punch(body: PunchIn, user: dict = Depends(current_user)):
     oid = org_id_of(user)
+    _, cfg, methods, _ = await get_org_attendance_bundle(oid, user.get("office_id"))
+    enforce_attendance_channel(cfg, methods, "mobile", "wfh" if body.wfh else "gps")
     rec = await today_record(user["id"])
     if rec and rec.get("punch_out"):
         raise HTTPException(400, "You've already completed today's shift")
@@ -1512,6 +1523,7 @@ api.include_router(super_admin.router)
 api.include_router(employees_ext.router)
 api.include_router(smart_attendance.router)
 api.include_router(role_dashboards.router)
+api.include_router(stage3_institutional.router)
 app.include_router(api)
 
 _cors_raw = os.environ.get("CORS_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000")

@@ -226,11 +226,44 @@ export default function OrgAdminPortal() {
     input.click();
   }
 
+  const attConfigQ = useQuery({
+    queryKey: ["org-att-config"],
+    queryFn: () => api<any>("/org-admin/attendance-config"),
+    enabled: allowed,
+  });
+  const bioDevicesQ = useQuery({
+    queryKey: ["org-bio-devices"],
+    queryFn: () => api<any[]>("/biometric/devices"),
+    enabled: allowed,
+  });
+  const updateAttConfig = useMutation({
+    mutationFn: (body: Record<string, boolean>) =>
+      api("/org-admin/attendance-config", { method: "PUT", body }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["org-att-config"] });
+      qc.invalidateQueries({ queryKey: ["org-admin-org"] });
+      qc.invalidateQueries({ queryKey: ["dashboard"] });
+      toast("Attendance channel configuration saved");
+    },
+    onError: (e: any) => toast(e.message ?? "Could not update attendance config", "error"),
+  });
+  const toggleEduMode = useMutation({
+    mutationFn: (education_mode: boolean) =>
+      api("/org-admin/education-config", { method: "PUT", body: { education_mode } }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["org-att-config"] });
+      qc.invalidateQueries({ queryKey: ["org-admin-org"] });
+      toast("Institution module setting updated");
+    },
+  });
+
   if (!user) return <Redirect href="/login" />;
   if (!allowed) return <Redirect href="/(tabs)" />;
 
   const org = orgQ.data;
   const methods = org?.attendance_methods ?? {};
+  const attCfg = attConfigQ.data?.attendance_config ?? {};
+  const eduMode = !!attConfigQ.data?.education_mode;
 
   const NAV: { key: Section; label: string; icon: string }[] = [
     { key: "policies", label: "Org & Methods", icon: "settings-outline" },
@@ -292,6 +325,62 @@ export default function OrgAdminPortal() {
         {/* SECTION 1: ORG & ATTENDANCE METHODS */}
         {section === "policies" && (
           <View style={{ gap: spacing.lg }}>
+            <Card style={{ gap: spacing.md }}>
+              <T variant="h3">Attendance Channels &amp; Hardware Mode</T>
+              <T variant="caption" color="muted">
+                Enforced on the backend across all APIs. Enabling Hardware-Only hides mobile punch buttons and blocks mobile/web punch requests.
+              </T>
+              {[
+                { key: "mobile_gps", label: "Mobile GPS Attendance", desc: "Allow employees to clock in/out from the mobile app with GPS" },
+                { key: "geofence", label: "Campus Geofencing", desc: "Validate circular or polygon campus boundaries" },
+                { key: "selfie", label: "Selfie Attendance (Non-Biometric)", desc: "Visual audit photo only — not verified facial recognition" },
+                { key: "biometric_hardware", label: "Hardware Biometric Terminals", desc: "Accept authenticated pushes from registered biometric devices" },
+                { key: "web", label: "Web Attendance", desc: "Allow clock-in/out from the web portal" },
+                { key: "hybrid", label: "Hybrid Attendance", desc: "Allow combining mobile, web, and hardware biometric punches" },
+                { key: "hardware_only", label: "Hardware-Only Mode", desc: "Disable mobile & web punching; show history only in employee app" },
+              ].map((item) => (
+                <View key={item.key} style={[styles.toggleRow, { borderBottomColor: colors.divider }]}>
+                  <View style={{ flex: 1 }}>
+                    <T variant="bodyMedium">{item.label}</T>
+                    <T variant="caption" color="muted">{item.desc}</T>
+                  </View>
+                  <Switch
+                    value={!!attCfg[item.key]}
+                    onValueChange={(val) => updateAttConfig.mutate({ [item.key]: val })}
+                  />
+                </View>
+              ))}
+              <View style={[styles.toggleRow, { borderBottomColor: colors.divider }]}>
+                <View style={{ flex: 1 }}>
+                  <T variant="bodyMedium">Educational Institution Features (Optional)</T>
+                  <T variant="caption" color="muted">Enable faculty timetables, exam/university on-duty categories &amp; department academic reports</T>
+                </View>
+                <Switch value={eduMode} onValueChange={(val) => toggleEduMode.mutate(val)} />
+              </View>
+            </Card>
+
+            <Card style={{ gap: spacing.sm }}>
+              <T variant="h3">Registered Biometric Devices ({(bioDevicesQ.data ?? []).length})</T>
+              <T variant="caption" color="muted">
+                Protocol adapters (eSSL ADMS, ZKTeco Push, Matrix COSEC, Generic JSON) require physical device validation before vendor certification.
+              </T>
+              {(bioDevicesQ.data ?? []).length === 0 ? (
+                <T variant="caption" color="muted">No hardware biometric devices registered yet.</T>
+              ) : (
+                (bioDevicesQ.data ?? []).map((dev: any) => (
+                  <View key={dev.id} style={[styles.toggleRow, { borderBottomColor: colors.divider }]}>
+                    <View style={{ flex: 1 }}>
+                      <T variant="bodyMedium">{dev.name} ({dev.serial_number})</T>
+                      <T variant="caption" color="muted">
+                        Adapter: {dev.adapter} · Status: {dev.status} · Failed syncs: {dev.failed_sync_count ?? 0}
+                      </T>
+                    </View>
+                    <StatusBadge status={dev.status === "active" ? "approved" : "rejected"} />
+                  </View>
+                ))
+              )}
+            </Card>
+
             <Card style={{ gap: spacing.md }}>
               <T variant="h3">Configurable Attendance Methods</T>
               <T variant="caption" color="muted">

@@ -32,6 +32,8 @@ from core import (
     verify_qr_payload,
 )
 
+from services.attendance_service import enforce_attendance_channel, get_org_attendance_bundle
+
 router = APIRouter()
 
 # ================================================================ Geofences
@@ -264,7 +266,8 @@ async def _find_open_attendance_record(oid: str, user_id: str, business_date: st
 @router.post("/attendance/smart-punch")
 async def smart_punch(body: SmartPunchIn, user: dict = Depends(current_user)):
     oid = org_id_of(user)
-    org, methods, policy = await _org_config(oid)
+    org, cfg, methods, policy = await get_org_attendance_bundle(oid, user.get("office_id"))
+    enforce_attendance_channel(cfg, methods, "mobile", body.method)
 
     # Anti-replay check using unique request_id
     if body.request_id:

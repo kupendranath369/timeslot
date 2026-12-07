@@ -12,7 +12,7 @@ import { Role, useAuth } from "@/src/auth";
 import { NotificationBell } from "@/src/components/NotificationsSheet";
 import { PunchCard } from "@/src/components/PunchCard";
 import { RegularizeSheet } from "@/src/components/RegularizeSheet";
-import { Avatar, Card, ErrorCard, SectionTitle, Skeleton, T } from "@/src/components/ui";
+import { Avatar, Button, Card, ErrorCard, SectionTitle, Skeleton, T } from "@/src/components/ui";
 import { fmtShort, greeting, roleLabel } from "@/src/format";
 import { useDashboard } from "@/src/hooks";
 import { usesNativeTabs } from "@/src/navigation";
@@ -207,17 +207,54 @@ export default function Home() {
               </Card>
             )}
 
-            {/* Status Banner + Big Check In / Check Out Buttons */}
+            {/* Status Banner + Big Check In / Check Out Buttons (hidden in hardware-only / mobile-disabled mode) */}
             <Animated.View entering={FadeInDown.duration(300)}>
-              <PunchCard
-                key={d.today?.id ?? "none"}
-                today={d.today}
-                office={d.office}
-                settings={d.settings}
-                organisation={d.organisation}
-                employeeName={d.user?.name}
-                userId={d.user?.id}
-              />
+              {(d.attendance_config?.hardware_only || (d.attendance_config?.mobile_gps === false && d.attendance_config?.hybrid === false)) ? (
+                <Card style={{ gap: spacing.sm, borderWidth: 1, borderColor: colors.border }} testID="hardware-only-banner">
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: spacing.sm }}>
+                    <Ionicons name="hardware-chip-outline" size={22} color={colors.brandPrimary} />
+                    <View style={{ flex: 1 }}>
+                      <T variant="h3">
+                        {d.attendance_config?.hardware_only ? "Hardware Biometric Attendance Active" : "Mobile Attendance Disabled"}
+                      </T>
+                      <T variant="caption" color="muted">
+                        Please use your authorised workplace biometric terminal. Attendance syncs automatically below.
+                      </T>
+                    </View>
+                  </View>
+                  <View style={{ flexDirection: "row", justifyContent: "space-between", paddingTop: spacing.xs }}>
+                    <View>
+                      <T variant="caption" color="muted">Today&apos;s Status</T>
+                      <T variant="bodyMedium">{d.today?.status ? String(d.today.status).toUpperCase() : "Not Punched Yet"}</T>
+                    </View>
+                    <View>
+                      <T variant="caption" color="muted">Shift</T>
+                      <T variant="bodyMedium">{d.settings?.shift_start ?? "09:30"} – {d.settings?.shift_end ?? "18:30"}</T>
+                    </View>
+                    <View>
+                      <T variant="caption" color="muted">Hours</T>
+                      <T variant="bodyMedium">{d.today?.hours ?? 0}h</T>
+                    </View>
+                  </View>
+                  <Button
+                    small
+                    variant="secondary"
+                    icon="calendar-outline"
+                    title="View Attendance History"
+                    onPress={() => router.push("/(tabs)/attendance")}
+                  />
+                </Card>
+              ) : (
+                <PunchCard
+                  key={d.today?.id ?? "none"}
+                  today={d.today}
+                  office={d.office}
+                  settings={d.settings}
+                  organisation={d.organisation}
+                  employeeName={d.user?.name}
+                  userId={d.user?.id}
+                />
+              )}
             </Animated.View>
 
             {/* Mockup Screen 2: 3x3 Clean White Tile Grid */}
