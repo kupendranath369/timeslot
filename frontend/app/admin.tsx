@@ -151,7 +151,9 @@ function EmployeeSheet({
   const [error, setError] = useState("");
   const { colors } = useTheme();
 
-  useEffect(() => {
+  const [prevValue, setPrevValue] = useState(value);
+  if (value !== prevValue) {
+    setPrevValue(value);
     setError("");
     if (e)
       setForm({
@@ -179,7 +181,7 @@ function EmployeeSheet({
         active: true,
         google_email: "",
       });
-  }, [value]); // eslint-disable-line react-hooks/exhaustive-deps
+  }
 
   const set = (k: string, v: any) => setForm((f) => ({ ...f, [k]: v }));
   const managers = employees.filter(
@@ -404,14 +406,15 @@ function ShiftCard() {
     shift_end: "",
     grace_minutes: "",
   });
-  useEffect(() => {
-    if (q.data)
-      setS({
-        shift_start: q.data.shift_start,
-        shift_end: q.data.shift_end,
-        grace_minutes: String(q.data.grace_minutes),
-      });
-  }, [q.data]);
+  const [prevData, setPrevData] = useState<any>(null);
+  if (q.data && q.data !== prevData) {
+    setPrevData(q.data);
+    setS({
+      shift_start: q.data.shift_start,
+      shift_end: q.data.shift_end,
+      grace_minutes: String(q.data.grace_minutes),
+    });
+  }
   const m = useMutation({
     mutationFn: () =>
       api("/admin/shift", {

@@ -1,15 +1,15 @@
 {
   "expo": {
-    "name": "Clock-iN",
-    "slug": "frontend",
-    "version": "1.0.0",
+    "name": "Clock-In",
+    "slug": "clock-in",
+    "version": "2.0.0",
     "orientation": "portrait",
     "icon": "./assets/images/icon.png",
-    "scheme": "frontend",
+    "scheme": "clockin",
     "userInterfaceStyle": "automatic",
     "ios": {
       "supportsTablet": true,
-      "bundleIdentifier": "com.emergent.esshrms.m31v84",
+      "bundleIdentifier": "com.clockin.app",
       "infoPlist": {
         "NSLocationWhenInUseUsageDescription": "Verify you're at the office when punching in",
         "NSCameraUsageDescription": "Snap expense receipts for quick claims",
@@ -21,7 +21,7 @@
         "foregroundImage": "./assets/images/adaptive-icon.png",
         "backgroundColor": "#000000"
       },
-      "package": "com.emergent.esshrms.m31v84",
+      "package": "com.clockin.app",
       "permissions": [
         "ACCESS_FINE_LOCATION",
         "ACCESS_COARSE_LOCATION",

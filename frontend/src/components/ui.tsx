@@ -1,7 +1,7 @@
 import { Ionicons } from "@react-native-vector-icons/ionicons";
 import { Image } from "expo-image";
 import { router } from "expo-router";
-import { ComponentProps, ReactNode, useEffect } from "react";
+import { ComponentProps, ReactNode, useEffect, useState } from "react";
 import {
   ActivityIndicator,
   Modal,
@@ -28,7 +28,7 @@ import Animated, {
 } from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
-import { API_BASE } from "@/src/api";
+import { API_BASE, buildAuthorizedUrl } from "@/src/api";
 import { useAuth } from "@/src/auth";
 import { initials } from "@/src/format";
 import { font, makeStyles, radius, spacing, ThemeColors, useTheme } from "@/src/theme";
@@ -326,13 +326,25 @@ const AVATARS: Record<string, string> = {
 };
 export function Avatar({ name, email, photoUrl, size = 40 }: { name?: string; email?: string; photoUrl?: string | null; size?: number }) {
   const { colors } = useTheme();
-  const resolved = photoUrl
-    ? photoUrl.startsWith("http") || photoUrl.startsWith("blob:") || photoUrl.startsWith("data:") || photoUrl.startsWith("file:")
-      ? photoUrl
-      : `${API_BASE}${photoUrl}`
-    : email
-      ? AVATARS[email]
-      : undefined;
+  const isDirect = !!photoUrl && (photoUrl.startsWith("http") || photoUrl.startsWith("blob:") || photoUrl.startsWith("data:") || photoUrl.startsWith("file:"));
+  const [signedUri, setSignedUri] = useState<string | undefined>(undefined);
+
+  useEffect(() => {
+    let active = true;
+    if (!photoUrl || isDirect) return;
+    const pathNoQuery = photoUrl.split("?")[0];
+    const isPhotoEndpoint = pathNoQuery.startsWith("/me/photo/");
+    const resourceId = isPhotoEndpoint ? pathNoQuery.slice("/me/photo/".length) : pathNoQuery.replace(/^\/files\//, "");
+    const scope = isPhotoEndpoint ? "photo" : "file";
+    buildAuthorizedUrl(`${API_BASE}${photoUrl}`, scope, resourceId).then((url) => {
+      if (active && url) setSignedUri(url);
+    });
+    return () => {
+      active = false;
+    };
+  }, [photoUrl, isDirect]);
+
+  const resolved = photoUrl ? (isDirect ? photoUrl : signedUri) : email ? AVATARS[email] : undefined;
   return (
     <View style={{ width: size, height: size, borderRadius: size / 2, backgroundColor: colors.brandTertiary, alignItems: "center", justifyContent: "center", overflow: "hidden" }}>
       {resolved ? (

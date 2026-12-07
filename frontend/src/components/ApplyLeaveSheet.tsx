@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import dayjs from "dayjs";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { StyleSheet, Switch, View } from "react-native";
 
 import { api } from "@/src/api";
@@ -30,7 +30,9 @@ export function ApplyLeaveSheet({ visible, onClose, balance }: { visible: boolea
   const [reason, setReason] = useState("");
   const [error, setError] = useState("");
 
-  useEffect(() => {
+  const [prevVisible, setPrevVisible] = useState(visible);
+  if (visible !== prevVisible) {
+    setPrevVisible(visible);
     if (visible) {
       setError("");
       setReason("");
@@ -38,16 +40,13 @@ export function ApplyLeaveSheet({ visible, onClose, balance }: { visible: boolea
       setFrom(nextWorkday());
       setTo(nextWorkday());
     }
-  }, [visible]);
+  }
 
-  useEffect(() => {
-    if (to < from) setTo(from);
-    if (half && to !== from) setTo(from);
-  }, [from, to, half]);
+  const effectiveTo = half || to < from ? from : to;
 
   const preview = useQuery({
-    queryKey: ["leave-preview", from, to, half],
-    queryFn: () => api<{ days: number }>(`/leaves/preview?from_date=${from}&to_date=${to}&half_day=${half}`),
+    queryKey: ["leave-preview", from, effectiveTo, half],
+    queryFn: () => api<{ days: number }>(`/leaves/preview?from_date=${from}&to_date=${effectiveTo}&half_day=${half}`),
     enabled: visible && !!user,
   });
   const days = preview.data?.days ?? 0;
@@ -55,7 +54,7 @@ export function ApplyLeaveSheet({ visible, onClose, balance }: { visible: boolea
   const over = days > available;
 
   const m = useMutation({
-    mutationFn: () => api("/workflow/leaves", { body: { leave_type: type, from_date: from, to_date: to, half_day: half, reason } }),
+    mutationFn: () => api("/workflow/leaves", { body: { leave_type: type, from_date: from, to_date: effectiveTo, half_day: half, reason } }),
     onSuccess: () => {
       toast("Leave request submitted into approval workflow");
       qc.invalidateQueries({ queryKey: ["leaves"] });
@@ -94,7 +93,7 @@ export function ApplyLeaveSheet({ visible, onClose, balance }: { visible: boolea
         ]}
       />
       <DateField label="From" value={from} onChange={setFrom} testID="leave-from-date" />
-      {!half && <DateField label="To" value={to} onChange={setTo} testID="leave-to-date" isDisabled={(d) => d < from} />}
+      {!half && <DateField label="To" value={effectiveTo} onChange={setTo} testID="leave-to-date" isDisabled={(d) => d < from} />}
       <View style={[styles.row, { backgroundColor: colors.surfaceSecondary }]}>
         <View style={{ flex: 1 }}>
           <T variant="bodyMedium">Half day</T>

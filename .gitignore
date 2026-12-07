@@ -82,7 +82,11 @@ memory/test_credentials.md
 android-sdk/
 .env
 .env.*
+!.env.example
 *.env
 credentials.json
+local_rotated_credentials.json
+backups/
+backend/uploads/
 *.key
 .credentials

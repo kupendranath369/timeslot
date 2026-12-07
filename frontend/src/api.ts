@@ -61,9 +61,37 @@ export async function api<T = any>(path: string, opts: { method?: string; body?:
 }
 
 export function fileUrl(path: string) {
-  return `${API_BASE}/files/${path}?token=${token ?? ""}`;
+  return `${API_BASE}/files/${path}`;
 }
 
 export function authHeaders(): Record<string, string> {
   return token ? { Authorization: `Bearer ${token}` } : {};
+}
+
+export type ResourceScope = "photo" | "file" | "attendance_report" | "hr_report" | "bulk_template";
+
+const _rtCache = new Map<string, { rt: string; exp: number }>();
+
+export async function getResourceToken(scope: ResourceScope, resourceId = ""): Promise<string | null> {
+  if (!token) return null;
+  const cacheKey = `${token.slice(-12)}:${scope}:${resourceId}`;
+  const cached = _rtCache.get(cacheKey);
+  if (cached && cached.exp > Date.now() + 15_000) return cached.rt;
+  try {
+    const res = await api<{ rt: string; expires_in: number }>("/auth/resource-token", {
+      method: "POST",
+      body: { scope, resource_id: resourceId },
+    });
+    _rtCache.set(cacheKey, { rt: res.rt, exp: Date.now() + (res.expires_in ?? 120) * 1000 });
+    return res.rt;
+  } catch {
+    return null;
+  }
+}
+
+export async function buildAuthorizedUrl(url: string, scope: ResourceScope, resourceId = ""): Promise<string | null> {
+  const rt = await getResourceToken(scope, resourceId);
+  if (!rt) return null;
+  const sep = url.includes("?") ? "&" : "?";
+  return `${url}${sep}rt=${encodeURIComponent(rt)}`;
 }

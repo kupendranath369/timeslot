@@ -141,11 +141,45 @@ def make_token(user: dict, active_role: Optional[str] = None) -> str:
             "role": role,
             "roles": user_roles(user),
             "org_id": user.get("org_id", DEFAULT_ORG_ID),
+            "tv": int(user.get("token_version", 1)),
+            "iat": now_utc(),
             "exp": now_utc() + timedelta(days=TOKEN_DAYS),
         },
         JWT_SECRET,
         algorithm=JWT_ALG,
     )
+
+
+def make_resource_token(user: dict, scope: str, resource_id: str, ttl_sec: int = 120) -> str:
+    """Create a short-lived, resource-scoped signed token for file/report downloads (never a general session JWT)."""
+    exp = int(now_utc().timestamp()) + ttl_sec
+    oid = user.get("org_id") or ""
+    payload = f"{user['id']}|{oid}|{user['role']}|{scope}|{resource_id}|{exp}"
+    sig = hmac.new(JWT_SECRET.encode(), payload.encode(), hashlib.sha256).hexdigest()[:24]
+    raw = f"{payload}|{sig}".encode()
+    return base64.urlsafe_b64encode(raw).decode()
+
+
+def verify_resource_token(rt: str, expected_scope: str, expected_resource_id: Optional[str] = None) -> Optional[dict]:
+    try:
+        decoded = base64.urlsafe_b64decode(rt.encode()).decode()
+        parts = decoded.split("|")
+        if len(parts) != 7:
+            return None
+        uid, oid, role, scope, res_id, exp_str, sig = parts
+        if scope != expected_scope:
+            return None
+        if expected_resource_id is not None and res_id != expected_resource_id:
+            return None
+        if int(exp_str) < int(now_utc().timestamp()):
+            return None
+        payload = f"{uid}|{oid}|{role}|{scope}|{res_id}|{exp_str}"
+        expected_sig = hmac.new(JWT_SECRET.encode(), payload.encode(), hashlib.sha256).hexdigest()[:24]
+        if not hmac.compare_digest(sig, expected_sig):
+            return None
+        return {"id": uid, "org_id": oid or None, "role": role, "scope": scope, "resource_id": res_id}
+    except Exception:
+        return None
 
 
 def encrypt_biometric(payload: dict) -> str:
@@ -212,13 +246,19 @@ def verify_qr_payload(token: str, expected_org_id: str, max_age_sec: int = 120) 
 
 
 def org_id_of(user: dict) -> str:
-    return user.get("org_id") or DEFAULT_ORG_ID
+    oid = user.get("org_id")
+    if not oid or not isinstance(oid, str) or not oid.strip():
+        raise HTTPException(403, "Account is not associated with a valid organisation")
+    return oid
 
 
 def org_filter(user: dict, extra: Optional[dict] = None) -> dict:
     q: dict[str, Any] = {"org_id": org_id_of(user)}
     if extra:
-        q.update(extra)
+        # Never allow caller-supplied extra dict to override tenant org_id
+        for k, v in extra.items():
+            if k != "org_id":
+                q[k] = v
     return q
 
 
@@ -282,8 +322,9 @@ async def record_audit(
 
 
 async def current_user(request: Request) -> dict:
+    # Strictly require Authorization: Bearer header; general session JWTs in query params are rejected
     auth = request.headers.get("authorization", "")
-    token = auth[7:] if auth.lower().startswith("bearer ") else request.query_params.get("token")
+    token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
     if not token:
         raise HTTPException(401, "Not authenticated")
     try:
@@ -293,14 +334,22 @@ async def current_user(request: Request) -> dict:
     user = await db.users.find_one({"id": claims.get("sub")}, NO_ID)
     if not user or not user.get("active", True):
         raise HTTPException(401, "Invalid or expired token")
+    # Invalidate previously issued sessions when password/credentials are rotated (token_version incremented)
+    if int(claims.get("tv", 1)) != int(user.get("token_version", 1)):
+        raise HTTPException(401, "Session expired due to credential rotation. Please sign in again.")
     # Check organisation status for non-super-admin users
+    # Check organisation status for non-super-admin users (fail closed if missing or unknown)
     if user.get("role") != "super_admin":
         oid = org_id_of(user)
         org = await db.organisations.find_one({"id": oid}, {"_id": 0, "status": 1, "name": 1})
-        if org and org.get("status") == "suspended":
+        if not org:
+            raise HTTPException(403, "Organisation record not found or deactivated")
+        if org.get("status") == "suspended":
             raise HTTPException(403, f"Organisation '{org.get('name', oid)}' is currently suspended. Contact Clock-In support.")
-        if org and org.get("status") == "pending":
+        if org.get("status") == "pending":
             raise HTTPException(403, f"Organisation '{org.get('name', oid)}' is awaiting Super Admin activation.")
+        if org.get("status") != "active":
+            raise HTTPException(403, "Organisation is not active")
         user["org_id"] = oid
     # Honour active_role from JWT only if it is in the user's backend-authorized roles
     token_role = claims.get("role")
@@ -323,3 +372,26 @@ def require_roles(*roles: str):
 
 def require_org_admin():
     return require_roles("hr_admin", "org_admin")
+
+
+async def resolve_user_or_rt(request: Request, scope: str, resource_id: Optional[str] = None) -> dict:
+    """Authenticate via Authorization: Bearer header OR a short-lived signed ?rt= resource token (never ?token=)."""
+    if request.headers.get("authorization", "").lower().startswith("bearer "):
+        return await current_user(request)
+    rt = request.query_params.get("rt", "").strip()
+    if not rt:
+        raise HTTPException(401, "Not authenticated")
+    claims = verify_resource_token(rt, expected_scope=scope, expected_resource_id=resource_id)
+    if not claims:
+        raise HTTPException(401, "Invalid or expired download token")
+    user = await db.users.find_one({"id": claims["id"]}, NO_ID)
+    if not user or not user.get("active", True):
+        raise HTTPException(401, "Invalid or expired download token")
+    if user.get("role") != "super_admin":
+        oid = org_id_of(user)
+        if claims.get("org_id") != oid:
+            raise HTTPException(403, "Organisation mismatch on download token")
+        org = await db.organisations.find_one({"id": oid}, {"_id": 0, "status": 1})
+        if not org or org.get("status") != "active":
+            raise HTTPException(403, "Organisation is not active")
+    return user

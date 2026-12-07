@@ -1,7 +1,7 @@
 // Design tokens for Clock-iN. Keys match the "color" block of /app/design_guidelines.json,
 // plus attendance-status tokens. Light + dark, with an in-app override (Profile → Appearance).
 import { useMemo, useSyncExternalStore } from "react";
-import { Appearance, StyleSheet, useColorScheme } from "react-native";
+import { Appearance, ImageStyle, StyleSheet, TextStyle, useColorScheme, ViewStyle } from "react-native";
 
 export type ColorScheme = "light" | "dark";
 
@@ -145,8 +145,10 @@ export function useTheme(): { scheme: ColorScheme; colors: ThemeColors } {
   return { scheme, colors: themes[scheme] };
 }
 
-export function makeStyles<T extends StyleSheet.NamedStyles<T> | StyleSheet.NamedStyles<any>>(
-  factory: (colors: ThemeColors) => T & StyleSheet.NamedStyles<any>,
+type NamedStyleMap = Record<string, ViewStyle | TextStyle | ImageStyle>;
+
+export function makeStyles<T extends NamedStyleMap>(
+  factory: (colors: ThemeColors) => T,
 ): () => T {
   return function useStyles(): T {
     const { colors } = useTheme();

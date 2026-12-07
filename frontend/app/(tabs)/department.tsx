@@ -5,7 +5,7 @@ import { useState } from "react";
 import { Linking, Pressable, RefreshControl, ScrollView, StyleSheet, TextInput, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
-import { API_BASE, api, getApiToken } from "@/src/api";
+import { API_BASE, api, buildAuthorizedUrl } from "@/src/api";
 import { useAuth } from "@/src/auth";
 import { NotificationBell } from "@/src/components/NotificationsSheet";
 import { Button, Card, Field, StatusBadge, T } from "@/src/components/ui";
@@ -76,8 +76,9 @@ export default function RoleDepartmentScreen() {
     },
   });
 
-  function openExport(period: "daily" | "weekly" | "monthly", fmt: "csv" | "xlsx" | "html") {
-    Linking.openURL(`${API_BASE}/hr/reports/export?period=${period}&fmt=${fmt}&token=${getApiToken() ?? ""}`);
+  async function openExport(period: "daily" | "weekly" | "monthly", fmt: "csv" | "xlsx" | "html") {
+    const url = await buildAuthorizedUrl(`${API_BASE}/hr/reports/export?period=${period}&fmt=${fmt}`, "hr_report");
+    if (url) Linking.openURL(url);
   }
 
   const title = isHod ? "Department" : isHr ? "HR & Employees" : isPrincipal ? "Institution Overview" : "Management";

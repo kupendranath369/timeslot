@@ -1,6 +1,6 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import dayjs from "dayjs";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { View } from "react-native";
 
 import { api } from "@/src/api";
@@ -41,7 +41,9 @@ export function RegularizeSheet({
   const [reason, setReason] = useState("");
   const [error, setError] = useState("");
 
-  useEffect(() => {
+  const [prevVisible, setPrevVisible] = useState(visible);
+  if (visible !== prevVisible) {
+    setPrevVisible(visible);
     if (visible) {
       setDate(initialDate ?? dayjs().subtract(1, "day").format("YYYY-MM-DD"));
       setPin(initialIn || "09:30");
@@ -49,7 +51,7 @@ export function RegularizeSheet({
       setError("");
       setReason("");
     }
-  }, [visible, initialDate, initialIn, initialOut]);
+  }
 
   const m = useMutation({
     mutationFn: () => api("/attendance/regularize", { body: { date, kind, punch_in: pin, punch_out: pout, reason } }),

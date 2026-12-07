@@ -146,20 +146,7 @@ export default function Profile() {
     },
     onError: (e: any) => toast(e.message ?? "Could not save profile", "error"),
   });
-  const enrolFace = useMutation({
-    mutationFn: () => {
-      const seed = Array.from({ length: 16 }, (_, i) => Number((((user?.id.charCodeAt(i % (user?.id.length || 1)) ?? 65) + i * 7) / 255).toFixed(4)));
-      return api("/face/enrol", {
-        method: "POST",
-        body: { descriptor: seed, liveness_passed: true, sample_hash: `enrol-${user?.id}-${Date.now()}`, consent_given: true },
-      });
-    },
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["face-status"] });
-      toast("Encrypted face profile enrolled");
-    },
-    onError: (e: any) => toast(e.message ?? "Enrolment failed", "error"),
-  });
+  // Simulated face enrolment disabled until an evaluated ML biometric provider is integrated.
   if (!user) return null;
 
   const rows: [IconName, string, string][] = [
@@ -257,21 +244,20 @@ export default function Profile() {
         </Card>
 
         <Card style={{ gap: spacing.sm }}>
-          <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
+          <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: spacing.sm }}>
             <View style={{ flex: 1 }}>
-              <T variant="bodyMedium">Face Identity Verification (Optional)</T>
+              <T variant="bodyMedium">Face Identity Verification</T>
               <T variant="caption" color="muted">
                 {faceQ.data?.enrolled
-                  ? `Enrolled (${faceQ.data?.profile?.status ?? "active"}) · Biometric template encrypted at rest`
-                  : "Optional encrypted face enrolment. Non-biometric methods remain available."}
+                  ? `Enrolled (${faceQ.data?.profile?.status ?? "active"}) · Simulated enrolment disabled`
+                  : "Disabled until an evaluated biometric ML provider is configured. GPS, Geofence, QR, and Selfie methods remain available."}
               </T>
             </View>
             <Button
               small
-              variant={faceQ.data?.enrolled ? "secondary" : "primary"}
-              title={faceQ.data?.enrolled ? "Re-enrol" : "Enrol"}
-              loading={enrolFace.isPending}
-              onPress={() => enrolFace.mutate()}
+              variant="secondary"
+              title="Disabled"
+              disabled
             />
           </View>
         </Card>

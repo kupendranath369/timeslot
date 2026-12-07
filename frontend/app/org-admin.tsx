@@ -5,7 +5,7 @@ import { useState } from "react";
 import { Linking, Platform, Pressable, ScrollView, StyleSheet, Switch, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
-import { API_BASE, api, authHeaders } from "@/src/api";
+import { API_BASE, api, authHeaders, buildAuthorizedUrl } from "@/src/api";
 import { useAuth } from "@/src/auth";
 import { StackHeader } from "@/src/components/StackHeader";
 import { Button, Card, Field, StatusBadge, T } from "@/src/components/ui";
@@ -364,7 +364,10 @@ export default function OrgAdminPortal() {
                   variant="secondary"
                   small
                   icon="download-outline"
-                  onPress={() => Linking.openURL(`${API_BASE}/org-admin/employees/bulk-template?token=${authHeaders().Authorization?.replace("Bearer ", "") ?? ""}`)}
+                  onPress={async () => {
+                    const url = await buildAuthorizedUrl(`${API_BASE}/org-admin/employees/bulk-template`, "bulk_template");
+                    if (url) Linking.openURL(url);
+                  }}
                 />
                 <Button
                   title="Upload CSV / Excel"

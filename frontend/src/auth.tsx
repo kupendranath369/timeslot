@@ -187,30 +187,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const googleSignIn = useCallback(async () => {
-    setAuthError("");
-    const redirectUrl = Platform.OS === "web" ? window.location.origin + "/" : Linking.createURL("");
-    const authUrl = `https://auth.emergentagent.com/?redirect=${encodeURIComponent(redirectUrl)}`;
-    if (Platform.OS === "web") {
-      window.location.href = authUrl;
-      return;
-    }
-    let captured: string | null = null;
-    const sub = Linking.addEventListener("url", ({ url }) => {
-      captured = url;
-    });
-    try {
-      setGoogleBusy(true);
-      const result = await WebBrowser.openAuthSessionAsync(authUrl, redirectUrl);
-      const url = (result.type === "success" ? result.url : null) ?? captured ?? (await Linking.getInitialURL());
-      const id = extractSessionId(url);
-      if (id) await exchange(id);
-    } catch {
-      setAuthError("Couldn't open Google sign-in. Please try again.");
-    } finally {
-      sub.remove();
-      setGoogleBusy(false);
-    }
-  }, [exchange]);
+    setAuthError("Google sign-in is disabled until independent Google OAuth credentials are configured.");
+  }, []);
 
   const clearAuthError = useCallback(() => setAuthError(""), []);
 

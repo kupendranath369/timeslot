@@ -4,7 +4,7 @@ from datetime import date, timedelta
 from typing import List, Literal, Optional
 
 import openpyxl
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
@@ -14,6 +14,7 @@ from core import (
     create_notification,
     current_user,
     db,
+    make_resource_token,
     make_token,
     new_id,
     now_utc,
@@ -23,6 +24,7 @@ from core import (
     record_audit,
     require_org_admin,
     require_roles,
+    resolve_user_or_rt,
     today_ist,
     user_roles,
 )
@@ -34,6 +36,17 @@ router = APIRouter()
 
 class SwitchRoleIn(BaseModel):
     role: Literal["employee", "hod", "manager", "hr_admin", "org_admin", "principal", "super_admin"]
+
+
+class ResourceTokenIn(BaseModel):
+    scope: Literal["photo", "file", "attendance_report", "hr_report", "bulk_template"]
+    resource_id: str = Field(default="*", max_length=256)
+
+
+@router.post("/auth/resource-token")
+async def issue_resource_token(body: ResourceTokenIn, user: dict = Depends(current_user)):
+    rt = make_resource_token(user, scope=body.scope, resource_id=body.resource_id, ttl_sec=120)
+    return {"rt": rt, "expires_in_sec": 120}
 
 
 @router.post("/auth/switch-role")
@@ -592,10 +605,13 @@ async def hr_dashboard(user: dict = Depends(require_roles("hr_admin", "org_admin
 
 @router.get("/hr/reports/export")
 async def export_org_report(
+    request: Request,
     period: Literal["daily", "weekly", "monthly"] = "monthly",
     fmt: Literal["csv", "xlsx", "html"] = "csv",
-    user: dict = Depends(require_roles("hr_admin", "org_admin", "principal", "hod")),
 ):
+    user = await resolve_user_or_rt(request, scope="hr_report")
+    if user["role"] not in ("hr_admin", "org_admin", "principal", "hod"):
+        raise HTTPException(403, "You don't have access to this resource")
     oid = org_id_of(user)
     today = today_ist()
     if period == "daily":

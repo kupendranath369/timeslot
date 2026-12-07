@@ -1,7 +1,7 @@
 import { Ionicons } from "@react-native-vector-icons/ionicons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import dayjs from "dayjs";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { Pressable, StyleSheet, View } from "react-native";
 
 import { api } from "@/src/api";
@@ -85,7 +85,9 @@ function HolidaySheet({ value, onClose, defaultYear }: { value: Holiday | "new" 
   const [offices, setOffices] = useState<string[]>([]);
   const [error, setError] = useState("");
 
-  useEffect(() => {
+  const [prevValue, setPrevValue] = useState(value);
+  if (value !== prevValue) {
+    setPrevValue(value);
     setError("");
     if (h) {
       setDate(h.date);
@@ -97,7 +99,7 @@ function HolidaySheet({ value, onClose, defaultYear }: { value: Holiday | "new" 
       setName("");
       setOffices([]);
     }
-  }, [value]); // eslint-disable-line react-hooks/exhaustive-deps
+  }
 
   const done = (msg: string) => {
     toast(msg);

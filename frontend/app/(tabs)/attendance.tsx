@@ -5,7 +5,7 @@ import { useState } from "react";
 import { Linking, RefreshControl, ScrollView, StyleSheet, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
-import { API_BASE, api, getApiToken } from "@/src/api";
+import { API_BASE, api, buildAuthorizedUrl } from "@/src/api";
 import { MonthGrid, MonthNav } from "@/src/components/calendar";
 import { CancelRequestButton } from "@/src/components/CancelRequestButton";
 import { RegularizeSheet } from "@/src/components/RegularizeSheet";
@@ -196,7 +196,10 @@ export default function Attendance() {
                 small
                 variant="secondary"
                 icon="download-outline"
-                onPress={() => Linking.openURL(`${API_BASE}/attendance/report?month=${month}&token=${getApiToken() ?? ""}`)}
+                onPress={async () => {
+                  const url = await buildAuthorizedUrl(`${API_BASE}/attendance/report?month=${month}`, "attendance_report");
+                  if (url) Linking.openURL(url);
+                }}
                 testID="download-attendance-report"
               />
             </View>

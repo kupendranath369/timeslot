@@ -48,17 +48,24 @@ from core import (
     public_user,
     record_audit,
     require_roles,
+    resolve_user_or_rt,
     today_ist,
     verify_pw,
 )
 from routers import employees_ext, organisations, role_dashboards, smart_attendance, super_admin
+from storage import build_org_key, get_storage, validate_safe_key
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / ".env")
 
 INDEXES: dict[str, list[IndexModel]] = {
     "organisations": [IndexModel([("id", ASCENDING)], name="id", unique=True), IndexModel([("joining_code", ASCENDING)], name="joining_code", unique=True)],
-    "users": [IndexModel([("email", ASCENDING)], name="email", unique=True), IndexModel([("id", ASCENDING)], name="id", unique=True), IndexModel([("org_id", ASCENDING), ("employee_code", ASCENDING)], name="org_employee_code"), IndexModel([("google_email", ASCENDING)], name="google_email")],
+    "users": [
+        IndexModel([("email", ASCENDING)], name="email", unique=True),
+        IndexModel([("id", ASCENDING)], name="id", unique=True),
+        IndexModel([("org_id", ASCENDING), ("employee_code", ASCENDING)], name="org_employee_code_unique", unique=True, partialFilterExpression={"org_id": {"$type": "string"}}),
+        IndexModel([("google_email", ASCENDING)], name="google_email"),
+    ],
     "attendance": [IndexModel([("user_id", ASCENDING), ("date", ASCENDING)], name="user_date", unique=True), IndexModel([("org_id", ASCENDING), ("date", ASCENDING)], name="org_date")],
     "leaves": [IndexModel([("org_id", ASCENDING), ("user_id", ASCENDING), ("created_at", DESCENDING)], name="org_user_created"), IndexModel([("approver_id", ASCENDING), ("status", ASCENDING)], name="approver_status")],
     "regularizations": [IndexModel([("org_id", ASCENDING), ("user_id", ASCENDING), ("created_at", DESCENDING)], name="org_user_created"), IndexModel([("approver_id", ASCENDING), ("status", ASCENDING)], name="approver_status")],
@@ -70,8 +77,15 @@ INDEXES: dict[str, list[IndexModel]] = {
     "geofences": [IndexModel([("org_id", ASCENDING), ("active", ASCENDING)], name="org_active")],
     "offline_attendance": [IndexModel([("org_id", ASCENDING), ("request_id", ASCENDING)], name="org_req", unique=True)],
     "face_profiles": [IndexModel([("org_id", ASCENDING), ("user_id", ASCENDING)], name="org_user", unique=True)],
+    "face_verifications": [IndexModel([("org_id", ASCENDING), ("status", ASCENDING), ("created_at", DESCENDING)], name="org_status_created")],
     "punch_requests": [IndexModel([("org_id", ASCENDING), ("request_id", ASCENDING)], name="org_punch_req", unique=True)],
-    "files": [IndexModel([("storage_path", ASCENDING)], name="storage_path", unique=True)],
+    "notifications": [IndexModel([("user_id", ASCENDING), ("created_at", DESCENDING)], name="user_created_desc"), IndexModel([("org_id", ASCENDING), ("user_id", ASCENDING), ("read", ASCENDING)], name="org_user_read")],
+    "audit_logs": [IndexModel([("org_id", ASCENDING), ("created_at", DESCENDING)], name="org_created_desc")],
+    "departments": [IndexModel([("org_id", ASCENDING), ("name", ASCENDING)], name="org_name")],
+    "offices": [IndexModel([("org_id", ASCENDING), ("id", ASCENDING)], name="org_office_id")],
+    "shifts": [IndexModel([("org_id", ASCENDING), ("name", ASCENDING)], name="org_name")],
+    "settings": [IndexModel([("org_id", ASCENDING), ("id", ASCENDING)], name="org_setting_id")],
+    "files": [IndexModel([("storage_path", ASCENDING)], name="storage_path", unique=True), IndexModel([("org_id", ASCENDING), ("owner_id", ASCENDING)], name="org_owner")],
 }
 
 
@@ -214,13 +228,19 @@ async def approver_for(user: dict) -> str:
     return hr["id"] if hr else user["id"]
 
 
-async def user_names(ids: list[str]) -> dict:
-    docs = await db.users.find({"id": {"$in": list(set(ids))}}, {"_id": 0, "id": 1, "name": 1, "designation": 1}).to_list(500)
+async def user_names(ids: list[str], org_id: Optional[str] = None) -> dict:
+    q: dict = {"id": {"$in": list(set(ids))}}
+    if org_id:
+        q["org_id"] = org_id
+    docs = await db.users.find(q, {"_id": 0, "id": 1, "name": 1, "designation": 1}).to_list(500)
     return {d["id"]: d for d in docs}
 
 
-async def holiday_map(office_id: Optional[str]) -> dict:
-    docs = await db.holidays.find({"$or": [{"office_ids": []}, {"office_ids": office_id}]}, NO_ID).to_list(500)
+async def holiday_map(office_id: Optional[str], org_id: Optional[str] = None) -> dict:
+    q: dict = {"$or": [{"office_ids": []}, {"office_ids": office_id}]}
+    if org_id:
+        q["org_id"] = org_id
+    docs = await db.holidays.find(q, NO_ID).to_list(500)
     return {d["date"]: d["name"] for d in docs}
 
 
@@ -346,9 +366,15 @@ class PayrollIn(BaseModel):
 # ---------------------------------------------------------------- settings
 
 
-async def get_settings() -> dict:
-    s = await db.settings.find_one({"id": "shift"}, NO_ID)
-    return s or {"id": "shift", "shift_start": "09:30", "shift_end": "18:30", "grace_minutes": 15}
+async def get_settings(org_id: Optional[str] = None) -> dict:
+    if org_id:
+        s = await db.settings.find_one({"id": f"shift:{org_id}", "org_id": org_id}, NO_ID)
+        if s:
+            return s
+        s = await db.settings.find_one({"id": "shift", "org_id": org_id}, NO_ID)
+        if s:
+            return s
+    return {"id": f"shift:{org_id or 'default'}", "org_id": org_id, "shift_start": "09:30", "shift_end": "18:30", "grace_minutes": 15}
 
 
 def hhmm_to_min(s: str) -> int:
@@ -366,20 +392,12 @@ def status_for(punch_in_ist: datetime, wfh: bool, settings: dict) -> str:
 # ---------------------------------------------------------------- auth routes
 
 
-DEMO = [
-    {"email": "ananya.chem@sunrise.edu", "password": "Sunrise@123", "role": "employee", "label": "Faculty · Sunrise Tech"},
-    {"email": "hod.chem@sunrise.edu", "password": "Sunrise@123", "role": "hod", "label": "HOD Chemistry · Sunrise Tech"},
-    {"email": "hr@sunrise.edu", "password": "Sunrise@123", "role": "hr_admin", "label": "HR Manager · Sunrise Tech"},
-    {"email": "principal@sunrise.edu", "password": "Sunrise@123", "role": "principal", "label": "Principal · Sunrise Tech"},
-    {"email": "superadmin@clockin.app", "password": "SuperAdmin@123", "role": "super_admin", "label": "Super Admin · Platform"},
-]
-
-
 @api.get("/auth/demo-accounts")
 async def demo_accounts():
-    docs = await db.users.find({"email": {"$in": [d["email"] for d in DEMO]}}, {"_id": 0, "email": 1, "name": 1, "designation": 1}).to_list(10)
-    by = {d["email"]: d for d in docs}
-    return [{**d, "name": by.get(d["email"], {}).get("name", d["label"]), "designation": by.get(d["email"], {}).get("designation", "")} for d in DEMO]
+    # Disabled by default for security; never expose plaintext passwords in API responses
+    if os.environ.get("ENABLE_DEMO_ACCOUNTS", "false").strip().lower() != "true":
+        return []
+    return []
 
 
 MAX_ATTEMPTS = 5
@@ -451,24 +469,10 @@ async def activate(body: ActivateIn):
 
 @api.post("/auth/session")
 async def google_session(body: GoogleSessionIn):
-    import httpx
-
-    async with httpx.AsyncClient(timeout=20) as hc:
-        r = await hc.get("https://api.emergent.sh/auth/v1/env/oauth/session-data", headers={"X-Session-ID": body.session_id})
-    if r.status_code != 200:
-        raise HTTPException(401, "Google sign-in expired. Please try again.")
-    data = r.json()
-    email = (data.get("email") or "").lower()
-    if not email:
-        raise HTTPException(401, "Google didn't share an email address")
-    user = await db.users.find_one({"$or": [{"email": email}, {"google_email": email}]}, NO_ID)
-    if not user:
-        raise HTTPException(403, f"{email} isn't linked to any Clock-iN employee. Ask HR to add this Gmail to your profile.")
-    if not user.get("active", True):
-        raise HTTPException(403, "Your account is inactive. Please contact HR.")
-    await db.users.update_one({"id": user["id"]}, {"$set": {"google_linked": True, "google_email": user.get("google_email") or email, "picture": data.get("picture"), "last_google_login": now_utc().isoformat()}})
-    user = await db.users.find_one({"id": user["id"]}, NO_ID)
-    return _auth_response(user)
+    # Independent Google OAuth is disabled until GOOGLE_CLIENT_ID is configured (Emergent OAuth removed)
+    if not os.environ.get("GOOGLE_CLIENT_ID"):
+        raise HTTPException(501, "Google sign-in is disabled until independent Google OAuth credentials are configured.")
+    raise HTTPException(501, "Independent Google OAuth verification requires google-auth setup.")
 
 
 @api.get("/auth/me")
@@ -488,7 +492,7 @@ async def dashboard_summary(user: dict = Depends(current_user)):
     uid = user["id"]
     oid = org_id_of(user)
     settings, office, rec, anns, org = await asyncio.gather(
-        get_settings(),
+        get_settings(oid),
         db.offices.find_one({"org_id": oid, "id": user.get("office_id", "blr")}, NO_ID),
         today_record(uid),
         db.announcements.find({"org_id": oid}, NO_ID).sort("created_at", -1).limit(3).to_list(3),
@@ -517,11 +521,12 @@ async def dashboard_summary(user: dict = Depends(current_user)):
 
 @api.post("/attendance/punch")
 async def punch(body: PunchIn, user: dict = Depends(current_user)):
+    oid = org_id_of(user)
     rec = await today_record(user["id"])
     if rec and rec.get("punch_out"):
         raise HTTPException(400, "You've already completed today's shift")
     distance = None
-    office = await db.offices.find_one({"id": user.get("office_id", "blr")}, NO_ID)
+    office = await db.offices.find_one(org_filter(user, {"id": user.get("office_id")}), NO_ID)
     if body.lat is not None and body.lng is not None and office:
         distance = round(haversine_m(body.lat, body.lng, office["lat"], office["lng"]))
     wfh = body.wfh if not rec else rec.get("mode") == "wfh"
@@ -532,9 +537,9 @@ async def punch(body: PunchIn, user: dict = Depends(current_user)):
             raise HTTPException(400, f"You're {distance/1000:.1f} km from {office['name']}. Move within {office['radius_m']} m or switch to WFH.")
     n = now_utc()
     if not rec:
-        settings = await get_settings()
+        settings = await get_settings(oid)
         rec = {
-            "id": new_id(), "user_id": user["id"], "date": today_ist().isoformat(), "punch_in": n.isoformat(), "punch_out": None,
+            "id": new_id(), "org_id": oid, "user_id": user["id"], "date": today_ist().isoformat(), "punch_in": n.isoformat(), "punch_out": None,
             "mode": "wfh" if wfh else "office", "in_lat": body.lat, "in_lng": body.lng, "in_distance_m": distance,
             "status": status_for(n.astimezone(IST), wfh, settings), "hours": 0, "regularized": False,
         }
@@ -542,7 +547,7 @@ async def punch(body: PunchIn, user: dict = Depends(current_user)):
         rec.pop("_id", None)
         return {"action": "in", "record": rec}
     hours = round((n - datetime.fromisoformat(rec["punch_in"])).total_seconds() / 3600, 2)
-    await db.attendance.update_one({"id": rec["id"]}, {"$set": {"punch_out": n.isoformat(), "hours": hours, "out_lat": body.lat, "out_lng": body.lng}})
+    await db.attendance.update_one({"id": rec["id"], "org_id": oid}, {"$set": {"punch_out": n.isoformat(), "hours": hours, "out_lat": body.lat, "out_lng": body.lng}})
     rec.update({"punch_out": n.isoformat(), "hours": hours})
     return {"action": "out", "record": rec}
 
@@ -568,7 +573,7 @@ async def attendance_month(month: str = Query(..., pattern=r"^\d{4}-\d{2}$"), us
             leave_days.add(d.isoformat())
             d += timedelta(days=1)
     today = today_ist()
-    hol = await holiday_map(user.get("office_id"))
+    hol = await holiday_map(user.get("office_id"), oid)
     joined = user.get("joining_date") or "2000-01-01"
     days = []
     counts = {
@@ -661,7 +666,7 @@ async def regularize(body: RegularizeIn, user: dict = Depends(current_user)):
 
 @api.get("/attendance/regularizations")
 async def my_regularizations(user: dict = Depends(current_user)):
-    return await db.regularizations.find({"user_id": user["id"]}, NO_ID).sort("created_at", -1).to_list(100)
+    return await db.regularizations.find(org_filter(user, {"user_id": user["id"]}), NO_ID).sort("created_at", -1).to_list(100)
 
 
 # ---------------------------------------------------------------- leaves
@@ -669,25 +674,26 @@ async def my_regularizations(user: dict = Depends(current_user)):
 
 @api.post("/leaves")
 async def apply_leave(body: LeaveIn, user: dict = Depends(current_user)):
+    oid = org_id_of(user)
     f, t = parse_date(body.from_date), parse_date(body.to_date)
     if t < f:
         raise HTTPException(400, "End date must be on or after start date")
     if body.half_day and f != t:
         raise HTTPException(400, "Half-day leave must be for a single date")
-    hol = await holiday_map(user.get("office_id"))
+    hol = await holiday_map(user.get("office_id"), oid)
     days = 0.5 if body.half_day else business_days(f, t, hol)
     if body.half_day and is_off_day(f, hol):
         days = 0
     if days <= 0:
         raise HTTPException(400, "Selected dates fall on weekends or holidays")
-    overlap = await db.leaves.find_one({"user_id": user["id"], "status": {"$in": ["pending", "approved"]}, "from_date": {"$lte": body.to_date}, "to_date": {"$gte": body.from_date}})
+    overlap = await db.leaves.find_one({"org_id": oid, "user_id": user["id"], "status": {"$in": ["pending", "pending_hod", "pending_hr", "pending_principal", "approved"]}, "from_date": {"$lte": body.to_date}, "to_date": {"$gte": body.from_date}})
     if overlap:
         raise HTTPException(400, "You already have a leave request covering these dates")
-    pend = await db.leaves.find({"user_id": user["id"], "status": "pending", "leave_type": body.leave_type}, {"_id": 0, "days": 1}).to_list(100)
+    pend = await db.leaves.find({"org_id": oid, "user_id": user["id"], "status": {"$in": ["pending", "pending_hod", "pending_hr", "pending_principal"]}, "leave_type": body.leave_type}, {"_id": 0, "days": 1}).to_list(100)
     available = user.get("leave_balance", {}).get(body.leave_type, 0) - sum(p["days"] for p in pend)
     if days > available:
         raise HTTPException(400, f"Insufficient {body.leave_type} leave balance. Available: {available:g} day(s)")
-    doc = {"id": new_id(), "user_id": user["id"], **body.model_dump(), "days": days, "status": "pending", "approver_id": await approver_for(user),
+    doc = {"id": new_id(), "org_id": oid, "user_id": user["id"], "department": user.get("department", "General"), **body.model_dump(), "days": days, "status": "pending", "approver_id": await approver_for(user),
            "comment": "", "created_at": now_utc().isoformat()}
     await db.leaves.insert_one(dict(doc))
     return {k: v for k, v in doc.items() if k != "_id"}
@@ -695,7 +701,7 @@ async def apply_leave(body: LeaveIn, user: dict = Depends(current_user)):
 
 @api.get("/leaves")
 async def my_leaves(user: dict = Depends(current_user)):
-    items = await db.leaves.find({"user_id": user["id"]}, NO_ID).sort("created_at", -1).to_list(200)
+    items = await db.leaves.find(org_filter(user, {"user_id": user["id"]}), NO_ID).sort("created_at", -1).to_list(200)
     return {"balance": user.get("leave_balance", {}), "items": items}
 
 
@@ -704,7 +710,7 @@ async def leave_preview(from_date: str, to_date: str, half_day: bool = False, us
     f, t = parse_date(from_date), parse_date(to_date)
     if t < f:
         return {"days": 0}
-    hol = await holiday_map(user.get("office_id"))
+    hol = await holiday_map(user.get("office_id"), org_id_of(user))
     return {"days": (0.5 if not is_off_day(f, hol) else 0) if half_day else business_days(f, t, hol)}
 
 
@@ -713,13 +719,13 @@ async def leave_preview(from_date: str, to_date: str, half_day: bool = False, us
 
 @api.get("/payslips")
 async def my_payslips(user: dict = Depends(current_user)):
-    return await db.payslips.find({"user_id": user["id"], "published": True}, NO_ID).sort("month", -1).to_list(36)
+    return await db.payslips.find(org_filter(user, {"user_id": user["id"], "published": True}), NO_ID).sort("month", -1).to_list(36)
 
 
 @api.get("/payslips/{pid}")
 async def payslip(pid: str, user: dict = Depends(current_user)):
-    p = await db.payslips.find_one({"id": pid}, NO_ID)
-    if not p or (p["user_id"] != user["id"] and user["role"] != "hr_admin"):
+    p = await db.payslips.find_one(org_filter(user, {"id": pid}), NO_ID)
+    if not p or (p["user_id"] != user["id"] and user["role"] not in ("hr_admin", "org_admin")):
         raise HTTPException(404, "Payslip not found")
     return p
 
@@ -744,75 +750,61 @@ async def documents(user: dict = Depends(current_user)):
     return [form16, *POLICIES]
 
 
-# ---------------------------------------------------------------- storage
-
-
-STORAGE_BASE = (os.environ.get("INTEGRATION_PROXY_URL") or "").strip() or "https://integrations.emergentagent.com"
-STORAGE_URL = STORAGE_BASE.rstrip("/") + "/objstore/api/v1/storage"
-EMERGENT_KEY = os.environ.get("EMERGENT_LLM_KEY")
-storage_key: Optional[str] = None
-
-
-def init_storage() -> str:
-    global storage_key
-    if storage_key:
-        return storage_key
-    resp = requests.post(f"{STORAGE_URL}/init", json={"emergent_key": EMERGENT_KEY}, timeout=30)
-    resp.raise_for_status()
-    storage_key = resp.json()["storage_key"]
-    return storage_key
-
-
-def put_object(path: str, data: bytes, content_type: str) -> dict:
-    global storage_key
-    key = init_storage()
-    resp = requests.put(f"{STORAGE_URL}/objects/{path}", headers={"X-Storage-Key": key, "Content-Type": content_type}, data=data, timeout=120)
-    if resp.status_code == 503:
-        storage_key = None
-        key = init_storage()
-        resp = requests.put(f"{STORAGE_URL}/objects/{path}", headers={"X-Storage-Key": key, "Content-Type": content_type}, data=data, timeout=120)
-    if resp.status_code == 402:
-        raise HTTPException(402, "Storage credits exhausted. Please try again later.")
-    resp.raise_for_status()
-    return resp.json()
-
-
-def get_object(path: str) -> tuple[bytes, str]:
-    key = init_storage()
-    resp = requests.get(f"{STORAGE_URL}/objects/{path}", headers={"X-Storage-Key": key}, timeout=60)
-    resp.raise_for_status()
-    return resp.content, resp.headers.get("Content-Type", "application/octet-stream")
-
-
-ALLOWED_TYPES = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "image/heic": "heic", "image/jpg": "jpg"}
+# ---------------------------------------------------------------- independent storage (local dev / private S3-R2 prod)
 
 
 @api.post("/upload")
 async def upload(file: UploadFile = File(...), user: dict = Depends(current_user)):
-    ctype = (file.content_type or "image/jpeg").lower()
-    if ctype not in ALLOWED_TYPES:
-        raise HTTPException(400, "Only JPG, PNG, WEBP or HEIC images are allowed")
+    oid = org_id_of(user)
     data = await file.read()
-    if len(data) > 8 * 1024 * 1024:
-        raise HTTPException(400, "Receipt must be under 8 MB")
-    path = f"{APP_NAME}/uploads/{user['id']}/{uuid.uuid4()}.{ALLOWED_TYPES[ctype]}"
-    result = await run_in_threadpool(put_object, path, data, ctype)
-    await db.files.insert_one({"id": new_id(), "storage_path": result["path"], "owner_id": user["id"], "content_type": ctype,
-                               "original_filename": file.filename, "size": len(data), "is_deleted": False, "created_at": now_utc().isoformat()})
+    if not data or len(data) > 8 * 1024 * 1024:
+        raise HTTPException(400, "File must be non-empty and under 8 MB")
+    key, ctype = build_org_key(oid, "receipts", user["id"], file.content_type or "image/jpeg")
+    store = get_storage()
+    result = await run_in_threadpool(store.put_bytes, key, data, ctype)
+    await db.files.insert_one({
+        "id": new_id(),
+        "org_id": oid,
+        "storage_path": result["path"],
+        "storage_backend": result.get("backend", "local"),
+        "owner_id": user["id"],
+        "content_type": ctype,
+        "original_filename": Path(file.filename or "upload").name[:120],
+        "size": len(data),
+        "is_deleted": False,
+        "created_at": now_utc().isoformat(),
+    })
     return {"path": result["path"]}
 
 
 @api.get("/files/{path:path}")
-async def download(path: str, user: dict = Depends(current_user)):
-    rec = await db.files.find_one({"storage_path": path, "is_deleted": False}, NO_ID)
+async def download(path: str, request: Request):
+    validate_safe_key(path)
+    user = await resolve_user_or_rt(request, scope="file", resource_id=path)
+    rec = await db.files.find_one(org_filter(user, {"storage_path": path, "is_deleted": False}), NO_ID)
     if not rec:
         raise HTTPException(404, "File not found")
-    if rec["owner_id"] != user["id"] and user["role"] != "hr_admin":
-        allowed = user["role"] == "manager" and await db.claims.find_one({"receipt_path": path, "approver_id": user["id"]})
+    if rec["owner_id"] != user["id"] and user["role"] not in ("hr_admin", "org_admin", "principal"):
+        allowed = user["role"] in ("manager", "hod") and await db.claims.find_one(org_filter(user, {"receipt_path": path, "approver_id": user["id"]}))
         if not allowed:
             raise HTTPException(403, "You don't have access to this file")
-    data, ctype = await run_in_threadpool(get_object, path)
-    return Response(content=data, media_type=rec.get("content_type", ctype), headers={"Cache-Control": "private, max-age=86400"})
+    store = get_storage()
+    data = await run_in_threadpool(store.get_bytes, path)
+    return Response(content=data, media_type=rec.get("content_type", "application/octet-stream"), headers={"Cache-Control": "private, max-age=3600"})
+
+
+@api.delete("/files/{path:path}")
+async def delete_uploaded_file(path: str, user: dict = Depends(current_user)):
+    validate_safe_key(path)
+    rec = await db.files.find_one(org_filter(user, {"storage_path": path, "is_deleted": False}), NO_ID)
+    if not rec:
+        raise HTTPException(404, "File not found")
+    if rec["owner_id"] != user["id"] and user["role"] not in ("hr_admin", "org_admin"):
+        raise HTTPException(403, "You cannot delete this file")
+    store = get_storage()
+    await run_in_threadpool(store.delete, path)
+    await db.files.update_one(org_filter(user, {"storage_path": path}), {"$set": {"is_deleted": True, "deleted_at": now_utc().isoformat()}})
+    return {"ok": True}
 
 
 # ---------------------------------------------------------------- claims
@@ -820,12 +812,13 @@ async def download(path: str, user: dict = Depends(current_user)):
 
 @api.post("/claims")
 async def create_claim(body: ClaimIn, user: dict = Depends(current_user)):
+    oid = org_id_of(user)
     d = parse_date(body.date)
     if d > today_ist():
         raise HTTPException(400, "Expense date can't be in the future")
-    if body.receipt_path and not await db.files.find_one({"storage_path": body.receipt_path, "owner_id": user["id"]}):
+    if body.receipt_path and not await db.files.find_one(org_filter(user, {"storage_path": body.receipt_path, "owner_id": user["id"]})):
         raise HTTPException(400, "Receipt not found, please upload again")
-    doc = {"id": new_id(), "user_id": user["id"], **body.model_dump(), "status": "pending", "approver_id": await approver_for(user),
+    doc = {"id": new_id(), "org_id": oid, "user_id": user["id"], **body.model_dump(), "status": "pending", "approver_id": await approver_for(user),
            "comment": "", "created_at": now_utc().isoformat(), "timeline": [{"status": "pending", "at": now_utc().isoformat()}]}
     await db.claims.insert_one(dict(doc))
     return {k: v for k, v in doc.items() if k != "_id"}
@@ -833,15 +826,15 @@ async def create_claim(body: ClaimIn, user: dict = Depends(current_user)):
 
 @api.get("/claims")
 async def my_claims(user: dict = Depends(current_user)):
-    return await db.claims.find({"user_id": user["id"]}, NO_ID).sort("created_at", -1).to_list(200)
+    return await db.claims.find(org_filter(user, {"user_id": user["id"]}), NO_ID).sort("created_at", -1).to_list(200)
 
 
 @api.post("/claims/{cid}/pay")
-async def pay_claim(cid: str, user: dict = Depends(require_roles("hr_admin"))):
-    c = await db.claims.find_one({"id": cid}, NO_ID)
+async def pay_claim(cid: str, user: dict = Depends(require_roles("hr_admin", "org_admin"))):
+    c = await db.claims.find_one(org_filter(user, {"id": cid}), NO_ID)
     if not c or c["status"] != "approved":
         raise HTTPException(400, "Only approved claims can be marked paid")
-    await db.claims.update_one({"id": cid}, {"$set": {"status": "paid"}, "$push": {"timeline": {"status": "paid", "at": now_utc().isoformat()}}})
+    await db.claims.update_one(org_filter(user, {"id": cid}), {"$set": {"status": "paid"}, "$push": {"timeline": {"status": "paid", "at": now_utc().isoformat()}}})
     return {"ok": True}
 
 
@@ -863,7 +856,7 @@ async def approvals(user: dict = Depends(require_roles("manager", "hr_admin", "o
         db.claims.find(q, NO_ID).sort("created_at", -1).to_list(200),
     )
     to_pay = await db.claims.find({"org_id": oid, "status": "approved"}, NO_ID).sort("created_at", -1).to_list(200) if user["role"] in ("hr_admin", "org_admin") else []
-    names = await user_names([x["user_id"] for x in leaves + regs + claims + to_pay])
+    names = await user_names([x["user_id"] for x in leaves + regs + claims + to_pay], oid)
     tag = lambda items, t: [{**x, "type": t, "employee": names.get(x["user_id"], {})} for x in items]
     return {"leaves": tag(leaves, "leave"), "regularizations": tag(regs, "regularization"), "claims": tag(claims, "claim"), "to_pay": tag(to_pay, "claim")}
 
@@ -887,7 +880,7 @@ async def decide(kind: Literal["leave", "regularization", "claim"], item_id: str
             raise HTTPException(400, "Employee no longer has enough leave balance")
         await db.users.update_one({"id": item["user_id"]}, {"$inc": {f"leave_balance.{item['leave_type']}": -item["days"]}})
     if status == "approved" and kind == "regularization":
-        settings = await get_settings()
+        settings = await get_settings(oid)
         d = date.fromisoformat(item["date"])
         pin = datetime.combine(d, datetime.strptime(item["punch_in"], "%H:%M").time(), IST)
         pout = datetime.combine(d, datetime.strptime(item["punch_out"], "%H:%M").time(), IST)
@@ -916,16 +909,16 @@ async def decide(kind: Literal["leave", "regularization", "claim"], item_id: str
 @api.post("/requests/{kind}/{item_id}/cancel")
 async def cancel_request(kind: Literal["leave", "regularization", "claim"], item_id: str, user: dict = Depends(current_user)):
     coll = db[COLL[kind]]
-    item = await coll.find_one({"id": item_id, "user_id": user["id"]}, NO_ID)
+    item = await coll.find_one(org_filter(user, {"id": item_id, "user_id": user["id"]}), NO_ID)
     if not item:
         raise HTTPException(404, "Request not found")
-    if item["status"] != "pending":
+    if item["status"] not in ("pending", "pending_hod", "pending_hr", "pending_principal"):
         raise HTTPException(400, "Only pending requests can be cancelled")
     n = now_utc().isoformat()
-    update = {"$set": {"status": "cancelled", "cancelled_at": n}}
+    update: dict = {"$set": {"status": "cancelled", "cancelled_at": n}}
     if kind == "claim":
         update["$push"] = {"timeline": {"status": "cancelled", "at": n}}
-    await coll.update_one({"id": item_id}, update)
+    await coll.update_one(org_filter(user, {"id": item_id}), update)
     return {"ok": True, "status": "cancelled"}
 
 
@@ -933,40 +926,43 @@ async def cancel_request(kind: Literal["leave", "regularization", "claim"], item
 
 
 @api.get("/team/today")
-async def team_today(user: dict = Depends(require_roles("manager", "hr_admin"))):
-    q = {"active": True, "id": {"$ne": user["id"]}}
+async def team_today(user: dict = Depends(require_roles("manager", "hod", "hr_admin", "org_admin", "principal"))):
+    oid = org_id_of(user)
+    q: dict = org_filter(user, {"active": True, "id": {"$ne": user["id"]}, "role": {"$ne": "super_admin"}})
     if user["role"] == "manager":
         q["manager_id"] = user["id"]
+    elif user["role"] == "hod":
+        q["department"] = {"$in": user.get("authorized_departments") or [user.get("department")]}
     members = await db.users.find(q, {"_id": 0, "password_hash": 0}).sort("name", 1).to_list(1000)
     ids = [m["id"] for m in members]
     t = today_ist()
     tk = t.isoformat()
-    recs = {r["user_id"]: r for r in await db.attendance.find({"user_id": {"$in": ids}, "date": tk}, NO_ID).to_list(1000)}
-    leaves = {l["user_id"]: l for l in await db.leaves.find({"user_id": {"$in": ids}, "status": "approved", "from_date": {"$lte": tk}, "to_date": {"$gte": tk}}, NO_ID).to_list(1000)}
-    offices = {o["id"]: o for o in await db.offices.find({}, NO_ID).to_list(20)}
+    recs = {r["user_id"]: r for r in await db.attendance.find({"org_id": oid, "user_id": {"$in": ids}, "date": tk}, NO_ID).to_list(1000)}
+    leaves = {l["user_id"]: l for l in await db.leaves.find({"org_id": oid, "user_id": {"$in": ids}, "status": "approved", "from_date": {"$lte": tk}, "to_date": {"$gte": tk}}, NO_ID).to_list(1000)}
+    offices = {o["id"]: o for o in await db.offices.find({"org_id": oid}, NO_ID).to_list(100)}
     hol_cache: dict = {}
     counts = {"in_office": 0, "wfh": 0, "late": 0, "on_leave": 0, "not_in": 0, "off": 0}
     out = []
     for m in members:
         r, lv = recs.get(m["id"]), leaves.get(m["id"])
-        oid = m.get("office_id")
-        if oid not in hol_cache:
-            hol_cache[oid] = await holiday_map(oid)
+        off_id = m.get("office_id")
+        if off_id not in hol_cache:
+            hol_cache[off_id] = await holiday_map(off_id, oid)
         if r:
             status = "wfh" if r.get("mode") == "wfh" else ("late" if r.get("status") == "late" else "in_office")
         elif lv:
             status = "on_leave"
-        elif is_off_day(t, hol_cache[oid]):
+        elif is_off_day(t, hol_cache[off_id]):
             status = "off"
         else:
             status = "not_in"
         counts[status] += 1
         out.append({
             "id": m["id"], "name": m["name"], "email": m["email"], "designation": m.get("designation", ""),
-            "office": offices.get(oid, {}).get("city", ""), "status": status,
+            "office": offices.get(off_id, {}).get("city", ""), "status": status,
             "punch_in": r.get("punch_in") if r else None, "punch_out": r.get("punch_out") if r else None,
             "hours": r.get("hours", 0) if r else 0, "leave_type": lv.get("leave_type") if lv else None,
-            "leave_to": lv.get("to_date") if lv else None, "holiday": hol_cache[oid].get(tk),
+            "leave_to": lv.get("to_date") if lv else None, "holiday": hol_cache[off_id].get(tk),
         })
     return {"date": tk, "counts": counts, "members": out}
 
@@ -977,21 +973,21 @@ async def team_today(user: dict = Depends(require_roles("manager", "hr_admin")))
 @api.get("/holidays")
 async def list_holidays(year: Optional[int] = None, all_offices: bool = False, user: dict = Depends(current_user)):
     y = year or today_ist().year
-    q: dict = {"date": {"$gte": f"{y}-01-01", "$lte": f"{y}-12-31"}}
-    if not (all_offices and user["role"] == "hr_admin"):
+    q: dict = org_filter(user, {"date": {"$gte": f"{y}-01-01", "$lte": f"{y}-12-31"}})
+    if not (all_offices and user["role"] in ("hr_admin", "org_admin")):
         q["$or"] = [{"office_ids": []}, {"office_ids": user.get("office_id")}]
     return await db.holidays.find(q, NO_ID).sort("date", 1).to_list(500)
 
 
-async def _validate_offices(ids: List[str]):
+async def _validate_offices(ids: List[str], org_id: str):
     if ids:
-        found = await db.offices.count_documents({"id": {"$in": ids}})
+        found = await db.offices.count_documents({"org_id": org_id, "id": {"$in": ids}})
         if found != len(set(ids)):
             raise HTTPException(400, "Unknown office selected")
 
 
-async def _check_duplicate(body: HolidayIn, exclude: Optional[str] = None):
-    q: dict = {"date": body.date}
+async def _check_duplicate(body: HolidayIn, org_id: str, exclude: Optional[str] = None):
+    q: dict = {"org_id": org_id, "date": body.date}
     if exclude:
         q["id"] = {"$ne": exclude}
     if body.office_ids:
@@ -1001,29 +997,31 @@ async def _check_duplicate(body: HolidayIn, exclude: Optional[str] = None):
 
 
 @api.post("/admin/holidays")
-async def create_holiday(body: HolidayIn, user: dict = Depends(require_roles("hr_admin"))):
+async def create_holiday(body: HolidayIn, user: dict = Depends(require_roles("hr_admin", "org_admin"))):
+    oid = org_id_of(user)
     parse_date(body.date)
-    await _validate_offices(body.office_ids)
-    await _check_duplicate(body)
-    doc = {"id": new_id(), **body.model_dump(), "created_at": now_utc().isoformat()}
+    await _validate_offices(body.office_ids, oid)
+    await _check_duplicate(body, oid)
+    doc = {"id": new_id(), "org_id": oid, **body.model_dump(), "created_at": now_utc().isoformat()}
     await db.holidays.insert_one(dict(doc))
     return {k: v for k, v in doc.items() if k != "_id"}
 
 
 @api.put("/admin/holidays/{hid}")
-async def update_holiday(hid: str, body: HolidayIn, user: dict = Depends(require_roles("hr_admin"))):
+async def update_holiday(hid: str, body: HolidayIn, user: dict = Depends(require_roles("hr_admin", "org_admin"))):
+    oid = org_id_of(user)
     parse_date(body.date)
-    await _validate_offices(body.office_ids)
-    await _check_duplicate(body, hid)
-    res = await db.holidays.update_one({"id": hid}, {"$set": body.model_dump()})
+    await _validate_offices(body.office_ids, oid)
+    await _check_duplicate(body, oid, hid)
+    res = await db.holidays.update_one({"org_id": oid, "id": hid}, {"$set": body.model_dump()})
     if not res.matched_count:
         raise HTTPException(404, "Holiday not found")
-    return await db.holidays.find_one({"id": hid}, NO_ID)
+    return await db.holidays.find_one({"org_id": oid, "id": hid}, NO_ID)
 
 
 @api.delete("/admin/holidays/{hid}")
-async def delete_holiday(hid: str, user: dict = Depends(require_roles("hr_admin"))):
-    res = await db.holidays.delete_one({"id": hid})
+async def delete_holiday(hid: str, user: dict = Depends(require_roles("hr_admin", "org_admin"))):
+    res = await db.holidays.delete_one(org_filter(user, {"id": hid}))
     if not res.deleted_count:
         raise HTTPException(404, "Holiday not found")
     return {"ok": True}
@@ -1034,12 +1032,12 @@ async def delete_holiday(hid: str, user: dict = Depends(require_roles("hr_admin"
 
 @api.get("/announcements")
 async def list_announcements(user: dict = Depends(current_user)):
-    return await db.announcements.find({}, NO_ID).sort("created_at", -1).to_list(50)
+    return await db.announcements.find(org_filter(user), NO_ID).sort("created_at", -1).to_list(50)
 
 
 @api.post("/announcements")
-async def post_announcement(body: AnnouncementIn, user: dict = Depends(require_roles("hr_admin"))):
-    doc = {"id": new_id(), **body.model_dump(), "posted_by": user["name"], "created_at": now_utc().isoformat()}
+async def post_announcement(body: AnnouncementIn, user: dict = Depends(require_roles("hr_admin", "org_admin", "principal"))):
+    doc = {"id": new_id(), "org_id": org_id_of(user), **body.model_dump(), "posted_by": user["name"], "created_at": now_utc().isoformat()}
     await db.announcements.insert_one(dict(doc))
     return {k: v for k, v in doc.items() if k != "_id"}
 
@@ -1122,40 +1120,55 @@ async def update_office(oid: str, body: OfficeUpdate, user: dict = Depends(requi
 
 @api.get("/admin/shift")
 async def get_shift(user: dict = Depends(current_user)):
-    return await get_settings()
+    return await get_settings(org_id_of(user))
 
 
 @api.put("/admin/shift")
-async def put_shift(body: ShiftUpdate, user: dict = Depends(require_roles("hr_admin"))):
-    if hhmm_to_min(body.shift_end) <= hhmm_to_min(body.shift_start):
-        raise HTTPException(400, "Shift end must be after shift start")
-    await db.settings.update_one({"id": "shift"}, {"$set": body.model_dump()}, upsert=True)
-    return await get_settings()
+async def put_shift(body: ShiftUpdate, user: dict = Depends(require_roles("hr_admin", "org_admin"))):
+    oid = org_id_of(user)
+    s_min, e_min = hhmm_to_min(body.shift_start), hhmm_to_min(body.shift_end)
+    if e_min == s_min:
+        raise HTTPException(400, "Shift start and shift end cannot be identical")
+    is_overnight = e_min < s_min
+    await db.settings.update_one(
+        {"id": f"shift:{oid}", "org_id": oid},
+        {"$set": {**body.model_dump(), "is_overnight": is_overnight, "id": f"shift:{oid}", "org_id": oid}},
+        upsert=True,
+    )
+    return await get_settings(oid)
 
 
 @api.get("/admin/payroll")
-async def payroll_months(user: dict = Depends(require_roles("hr_admin"))):
-    pipeline = [{"$group": {"_id": "$month", "count": {"$sum": 1}, "total_net": {"$sum": "$net_pay"}, "published": {"$min": "$published"}}}, {"$sort": {"_id": -1}}, {"$limit": 12}]
+async def payroll_months(user: dict = Depends(require_roles("hr_admin", "org_admin"))):
+    oid = org_id_of(user)
+    pipeline = [
+        {"$match": {"org_id": oid}},
+        {"$group": {"_id": "$month", "count": {"$sum": 1}, "total_net": {"$sum": "$net_pay"}, "published": {"$min": "$published"}}},
+        {"$sort": {"_id": -1}},
+        {"$limit": 12},
+    ]
     rows = await db.payslips.aggregate(pipeline).to_list(12)
     return [{"month": r["_id"], "month_label": month_label(r["_id"]), "count": r["count"], "total_net": r["total_net"], "published": r["published"]} for r in rows]
 
 
 @api.post("/admin/payroll/generate")
-async def generate_payroll(body: PayrollIn, user: dict = Depends(require_roles("hr_admin"))):
-    users = await db.users.find({"active": True}, NO_ID).to_list(1000)
+async def generate_payroll(body: PayrollIn, user: dict = Depends(require_roles("hr_admin", "org_admin"))):
+    oid = org_id_of(user)
+    users = await db.users.find({"org_id": oid, "active": True, "role": {"$ne": "super_admin"}}, NO_ID).to_list(1000)
     for u in users:
         slip = compute_payslip(u, body.month, body.publish)
-        existing = await db.payslips.find_one({"user_id": u["id"], "month": body.month}, {"_id": 0, "id": 1, "published": 1})
+        slip["org_id"] = oid
+        existing = await db.payslips.find_one({"org_id": oid, "user_id": u["id"], "month": body.month}, {"_id": 0, "id": 1, "published": 1})
         if existing:
             slip["id"] = existing["id"]
             slip["published"] = existing.get("published", False) or body.publish
-        await db.payslips.replace_one({"user_id": u["id"], "month": body.month}, slip, upsert=True)
+        await db.payslips.replace_one({"org_id": oid, "user_id": u["id"], "month": body.month}, slip, upsert=True)
     return {"ok": True, "count": len(users), "month_label": month_label(body.month)}
 
 
 @api.post("/admin/payroll/publish")
-async def publish_payroll(body: PayrollIn, user: dict = Depends(require_roles("hr_admin"))):
-    res = await db.payslips.update_many({"month": body.month}, {"$set": {"published": body.publish}})
+async def publish_payroll(body: PayrollIn, user: dict = Depends(require_roles("hr_admin", "org_admin"))):
+    res = await db.payslips.update_many(org_filter(user, {"month": body.month}), {"$set": {"published": body.publish}})
     return {"ok": True, "count": res.modified_count}
 
 
@@ -1325,12 +1338,40 @@ async def migrate_multitenant_v2():
             "created_at": now_utc().isoformat(),
         })
 
-    # Non-destructive backfill of org_id across existing collections
+    # Quarantine any legacy orphan records missing org_id (NEVER auto-assign unknown ownership)
     for coll_name in ("users", "attendance", "leaves", "regularizations", "claims", "payslips", "announcements", "holidays", "offices", "settings", "files"):
-        q = {"org_id": {"$exists": False}}
+        q: dict = {"org_id": {"$exists": False}}
         if coll_name == "users":
             q["role"] = {"$ne": "super_admin"}
-        await db[coll_name].update_many(q, {"$set": {"org_id": DEFAULT_ORG_ID}})
+        orphans = await db[coll_name].find(q, NO_ID).to_list(500)
+        if orphans:
+            for doc in orphans:
+                await db.quarantine_orphan_records.update_one(
+                    {"source_collection": coll_name, "source_id": doc.get("id")},
+                    {"$setOnInsert": {"source_collection": coll_name, "source_id": doc.get("id"), "record": doc, "quarantined_at": now_utc().isoformat()}},
+                    upsert=True,
+                )
+            logger.warning("Quarantined %d orphan document(s) from %s for manual review", len(orphans), coll_name)
+
+    # Safe index migration: create & validate compound org_employee_code_unique BEFORE dropping global employee_code_unique
+    try:
+        await db.users.create_indexes([
+            IndexModel(
+                [("org_id", ASCENDING), ("employee_code", ASCENDING)],
+                name="org_employee_code_unique",
+                unique=True,
+                partialFilterExpression={"org_id": {"$type": "string"}},
+            )
+        ])
+        idxs = await db.users.index_information()
+        if "org_employee_code_unique" in idxs:
+            if "employee_code_unique" in idxs:
+                await db.users.drop_index("employee_code_unique")
+                logger.info("Dropped legacy global index employee_code_unique after validating org_employee_code_unique")
+            if "org_employee_code" in idxs:
+                await db.users.drop_index("org_employee_code")
+    except Exception as exc:
+        logger.error("Index migration error on users: %s", exc)
 
     # Seed circular geofences from existing offices if none exist for default org
     if await db.geofences.count_documents({"org_id": DEFAULT_ORG_ID}) == 0:
@@ -1473,7 +1514,15 @@ api.include_router(smart_attendance.router)
 api.include_router(role_dashboards.router)
 app.include_router(api)
 
-app.add_middleware(CORSMiddleware, allow_credentials=False, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+_cors_raw = os.environ.get("CORS_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000")
+_cors_origins = [o.strip() for o in _cors_raw.split(",") if o.strip() and o.strip() != "*"]
+app.add_middleware(
+    CORSMiddleware,
+    allow_credentials=False,
+    allow_origins=_cors_origins or ["http://localhost:3000"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-Biometric-Key"],
+)
 
 # Lightweight per-IP API rate limiter (240 requests / 60s)
 _rate_buckets: dict[str, list[float]] = {}
@@ -1502,10 +1551,7 @@ async def startup():
         await seed_sunrise_demo()
     except Exception as exc:
         logger.exception("seed/migration failed: %s", exc)
-    try:
-        await run_in_threadpool(init_storage)
-    except Exception as exc:
-        logger.error("storage init failed: %s", exc)
+    get_storage()
 
 
 @app.on_event("shutdown")

@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import List, Literal, Optional
 
 import openpyxl
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
@@ -20,6 +20,7 @@ from core import (
     public_user,
     record_audit,
     require_org_admin,
+    resolve_user_or_rt,
     today_ist,
 )
 
@@ -111,11 +112,17 @@ async def upload_my_photo(file: UploadFile = File(...), user: dict = Depends(cur
 
 
 @router.get("/me/photo/{uid}")
-async def get_user_photo(uid: str):
+async def get_user_photo(uid: str, request: Request):
+    user = await resolve_user_or_rt(request, scope="photo", resource_id=uid)
+    # Enforce strict tenant isolation: caller must belong to the same org as uid (or be super_admin)
+    if user.get("role") != "super_admin":
+        target = await db.users.find_one(org_filter(user, {"id": uid}), {"_id": 0, "id": 1})
+        if not target:
+            raise HTTPException(403, "You are not authorized to access this profile photo")
     for ext, mime in (("jpg", "image/jpeg"), ("png", "image/png"), ("webp", "image/webp")):
         p = AVATAR_DIR / f"{uid}.{ext}"
         if p.exists():
-            return Response(content=p.read_bytes(), media_type=mime, headers={"Cache-Control": "no-cache"})
+            return Response(content=p.read_bytes(), media_type=mime, headers={"Cache-Control": "private, no-cache"})
     raise HTTPException(404, "Photo not found")
 
 
@@ -245,7 +252,10 @@ async def set_employee_status(eid: str, body: StatusToggleIn, user: dict = Depen
 
 
 @router.get("/org-admin/employees/bulk-template")
-async def download_bulk_template(user: dict = Depends(require_org_admin())):
+async def download_bulk_template(request: Request):
+    user = await resolve_user_or_rt(request, scope="bulk_template")
+    if user["role"] not in ("hr_admin", "org_admin"):
+        raise HTTPException(403, "You don't have access to this resource")
     buf = io.StringIO()
     w = csv.writer(buf)
     w.writerow([

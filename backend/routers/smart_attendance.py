@@ -5,7 +5,7 @@ import math
 from datetime import date, datetime, timedelta, timezone
 from typing import List, Literal, Optional
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
@@ -26,6 +26,7 @@ from core import (
     point_in_polygon,
     record_audit,
     require_org_admin,
+    resolve_user_or_rt,
     sign_qr_payload,
     today_ist,
     verify_qr_payload,
@@ -215,6 +216,51 @@ def _compute_sessions_metrics(sessions: list[dict], policy: dict) -> tuple[float
     return work_h, break_h, ot_h
 
 
+def _parse_hhmm(hhmm: str) -> tuple[int, int]:
+    h, m = hhmm.split(":")
+    return int(h), int(m)
+
+
+def compute_shift_window(local_dt: datetime, shift: dict) -> dict:
+    """
+    Determine the scheduled shift start/end timestamps (tz-aware) and attendance business date.
+    For overnight shifts (e.g. 22:00 -> 06:00), punches after midnight before shift_end (+ grace/extension)
+    belong to the previous calendar day's shift start business date.
+    """
+    sh, sm = _parse_hhmm(shift.get("shift_start", "09:30"))
+    eh, em = _parse_hhmm(shift.get("shift_end", "18:30"))
+    start_min = sh * 60 + sm
+    end_min = eh * 60 + em
+    is_overnight = end_min <= start_min
+    cur_min = local_dt.hour * 60 + local_dt.minute
+    tz = local_dt.tzinfo or IST
+
+    if is_overnight and cur_min < start_min - 120:
+        # Post-midnight portion of yesterday's overnight shift
+        biz_date = local_dt.date() - timedelta(days=1)
+    else:
+        biz_date = local_dt.date()
+
+    shift_start_dt = datetime(biz_date.year, biz_date.month, biz_date.day, sh, sm, tzinfo=tz)
+    end_date = biz_date + timedelta(days=1) if is_overnight else biz_date
+    shift_end_dt = datetime(end_date.year, end_date.month, end_date.day, eh, em, tzinfo=tz)
+    return {
+        "business_date": biz_date.isoformat(),
+        "is_overnight": is_overnight,
+        "shift_start_dt": shift_start_dt,
+        "shift_end_dt": shift_end_dt,
+        "grace_minutes": int(shift.get("grace_minutes", 15)),
+    }
+
+
+async def _find_open_attendance_record(oid: str, user_id: str, business_date: str) -> Optional[dict]:
+    """Find an open attendance record (punch_out is None) for business_date or the most recent open session."""
+    rec = await db.attendance.find_one({"org_id": oid, "user_id": user_id, "punch_out": None}, NO_ID, sort=[("date", -1)])
+    if rec:
+        return rec
+    return await db.attendance.find_one({"org_id": oid, "user_id": user_id, "date": business_date}, NO_ID)
+
+
 @router.post("/attendance/smart-punch")
 async def smart_punch(body: SmartPunchIn, user: dict = Depends(current_user)):
     oid = org_id_of(user)
@@ -229,8 +275,13 @@ async def smart_punch(body: SmartPunchIn, user: dict = Depends(current_user)):
     if not methods.get(body.method, False):
         raise HTTPException(403, f"Attendance method '{body.method}' is disabled by your organisation")
 
-    today_key = today_ist().isoformat()
-    rec = await db.attendance.find_one({"org_id": oid, "user_id": user["id"], "date": today_key}, NO_ID)
+    server_now = now_utc()
+    local_now = server_now.astimezone(IST)
+    shift = await _shift_for(user)
+    win = compute_shift_window(local_now, shift)
+    today_key = win["business_date"]
+
+    rec = await _find_open_attendance_record(oid, user["id"], today_key)
     sessions = list((rec or {}).get("sessions") or [])
     if rec and not sessions and rec.get("punch_in"):
         sessions = [{"in": rec["punch_in"], "out": rec.get("punch_out"), "method": rec.get("mode", "office")}]
@@ -243,8 +294,12 @@ async def smart_punch(body: SmartPunchIn, user: dict = Depends(current_user)):
         raise HTTPException(409, "You already have an active check-in. Check out first.")
     if action == "out" and not open_session:
         raise HTTPException(400, "No active check-in found to check out from.")
-    if action == "in" and sessions and not policy.get("allow_multiple_punches", True):
+    if action == "in" and rec and rec.get("date") == today_key and sessions and not policy.get("allow_multiple_punches", True):
         raise HTTPException(400, "Multiple check-ins per day are disabled by your organisation.")
+    if action == "in" and rec and rec.get("date") != today_key:
+        # Previous day's record is closed; start a fresh record for today's business_date
+        rec = None
+        sessions = []
 
     # Risk & location verification signals
     risk_flags: list[str] = []
@@ -312,15 +367,7 @@ async def smart_punch(body: SmartPunchIn, user: dict = Depends(current_user)):
     if "mock_gps_signal" in risk_flags or "suspicious_location_jump" in risk_flags:
         verification_status = "pending_verification"
 
-    server_now = now_utc()
-    shift = await _shift_for(user)
-    start_parts = [int(x) for x in shift.get("shift_start", "09:30").split(":")]
-    end_parts = [int(x) for x in shift.get("shift_end", "18:30").split(":")]
-    start_min = start_parts[0] * 60 + start_parts[1]
-    end_min = end_parts[0] * 60 + end_parts[1]
-    grace = int(shift.get("grace_minutes", 15))
-    local_now = server_now.astimezone(IST)
-    now_min = local_now.hour * 60 + local_now.minute
+    is_late = local_now > (win["shift_start_dt"] + timedelta(minutes=win["grace_minutes"]))
 
     if action == "in":
         sessions.append({
@@ -341,7 +388,7 @@ async def smart_punch(body: SmartPunchIn, user: dict = Depends(current_user)):
             status = "on_duty"
         elif body.method == "wfh":
             status = "wfh"
-        elif len(sessions) == 1 and now_min > start_min + grace:
+        elif len(sessions) == 1 and is_late:
             status = "late"
         else:
             status = (rec or {}).get("status") or "present"
@@ -401,7 +448,7 @@ async def smart_punch(body: SmartPunchIn, user: dict = Depends(current_user)):
         sessions[-1]["out_lng"] = body.lng
         work_h, break_h, ot_h = _compute_sessions_metrics(sessions, policy)
         early_grace = int(policy.get("early_departure_grace_min", 15))
-        early_dep = now_min < (end_min - early_grace)
+        early_dep = local_now < (win["shift_end_dt"] - timedelta(minutes=early_grace))
         half_day_h = float(policy.get("half_day_hours", 4.5))
         new_status = rec.get("status", "present")
         if new_status not in ("pending_verification", "on_duty", "wfh") and work_h < half_day_h:
@@ -749,7 +796,8 @@ async def review_offline_attendance(rid: str, body: ReviewDecisionIn, user: dict
 
 
 @router.get("/attendance/report")
-async def download_attendance_report(month: str = Query(..., pattern=r"^\d{4}-\d{2}$"), user: dict = Depends(current_user)):
+async def download_attendance_report(request: Request, month: str = Query(..., pattern=r"^\d{4}-\d{2}$")):
+    user = await resolve_user_or_rt(request, scope="attendance_report")
     y, m = map(int, month.split("-"))
     first = date(y, m, 1)
     last = date(y + (m // 12), (m % 12) + 1, 1) - timedelta(days=1)

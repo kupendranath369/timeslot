@@ -3,7 +3,7 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import dayjs from "dayjs";
 import { Image } from "expo-image";
 import * as ImagePicker from "expo-image-picker";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { Linking, Platform, Pressable, StyleSheet, View } from "react-native";
 
 import { api, API_BASE, authHeaders } from "@/src/api";
@@ -27,7 +27,9 @@ export function ClaimSheet({ visible, onClose }: { visible: boolean; onClose: ()
   const [error, setError] = useState("");
   const [blocked, setBlocked] = useState<null | "camera" | "library">(null);
 
-  useEffect(() => {
+  const [prevVisible, setPrevVisible] = useState(visible);
+  if (visible !== prevVisible) {
+    setPrevVisible(visible);
     if (visible) {
       setAmount("");
       setDesc("");
@@ -36,7 +38,7 @@ export function ClaimSheet({ visible, onClose }: { visible: boolean; onClose: ()
       setBlocked(null);
       setDate(dayjs().format("YYYY-MM-DD"));
     }
-  }, [visible]);
+  }
 
   async function pick(source: "camera" | "library") {
     setBlocked(null);
