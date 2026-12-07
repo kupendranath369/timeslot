@@ -139,6 +139,9 @@ class WorkflowLeaveIn(BaseModel):
     from_date: str
     to_date: str
     half_day: bool = False
+    short_leave: bool = False
+    start_time: Optional[str] = Field(default=None, pattern=r"^\d{2}:\d{2}$")
+    end_time: Optional[str] = Field(default=None, pattern=r"^\d{2}:\d{2}$")
     reason: str = Field(..., min_length=3, max_length=500)
     attachment_url: Optional[str] = None
 
@@ -170,12 +173,28 @@ async def submit_workflow_leave(body: WorkflowLeaveIn, user: dict = Depends(curr
         raise HTTPException(400, "Invalid date format (YYYY-MM-DD)")
     if td < fd:
         raise HTTPException(400, "End date must be on or after start date")
-    if body.half_day and fd != td:
-        raise HTTPException(400, "Half-day leave must be a single date")
+    if (body.half_day or body.short_leave) and fd != td:
+        raise HTTPException(400, "Half-day or short leave must be for a single date")
 
-    # Calculate business days (exclude Sun & Sat)
-    days = 0.5 if body.half_day else 0.0
-    if not body.half_day:
+    short_hours: Optional[float] = None
+    if body.short_leave:
+        if not body.start_time or not body.end_time:
+            raise HTTPException(400, "Start time and end time (HH:MM) are required for short leave")
+        sh, sm = (int(x) for x in body.start_time.split(":"))
+        eh, em = (int(x) for x in body.end_time.split(":"))
+        if not (0 <= sh <= 23 and 0 <= sm <= 59 and 0 <= eh <= 23 and 0 <= em <= 59):
+            raise HTTPException(400, "Invalid time value (use 00:00–23:59)")
+        diff_min = (eh * 60 + em) - (sh * 60 + sm)
+        if diff_min <= 0:
+            raise HTTPException(400, "End time must be after start time")
+        if diff_min < 30 or diff_min > 240:
+            raise HTTPException(400, "Short leave duration must be between 30 minutes and 4 hours")
+        short_hours = round(diff_min / 60.0, 2)
+        days = round(short_hours / 8.0, 2)
+    elif body.half_day:
+        days = 0.5
+    else:
+        days = 0.0
         cur = fd
         while cur <= td:
             if cur.weekday() < 5:
@@ -202,6 +221,10 @@ async def submit_workflow_leave(body: WorkflowLeaveIn, user: dict = Depends(curr
         "from_date": body.from_date,
         "to_date": body.to_date,
         "half_day": body.half_day,
+        "short_leave": body.short_leave,
+        "start_time": body.start_time if body.short_leave else None,
+        "end_time": body.end_time if body.short_leave else None,
+        "short_hours": short_hours,
         "days": days,
         "reason": body.reason.strip(),
         "attachment_url": body.attachment_url,

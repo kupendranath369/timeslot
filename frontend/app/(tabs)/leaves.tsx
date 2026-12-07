@@ -162,7 +162,7 @@ export default function Leaves() {
                   >
                     <View style={styles.between}>
                       <T variant="h3">
-                        {leaveTypeLabel[l.leave_type]} leave · {l.days}d
+                        {leaveTypeLabel[l.leave_type]} leave · {l.short_leave && l.short_hours ? `${l.short_hours}h` : `${l.days}d`}
                       </T>
                       <StatusBadge
                         status={l.status}
@@ -173,7 +173,11 @@ export default function Leaves() {
                       {l.from_date === l.to_date
                         ? fmtShort(l.from_date)
                         : `${fmtShort(l.from_date)} → ${fmtShort(l.to_date)}`}
-                      {l.half_day ? " · Half day" : ""}
+                      {l.short_leave && l.start_time && l.end_time
+                        ? ` · Short leave (${l.start_time} – ${l.end_time})`
+                        : l.half_day
+                          ? " · Half day"
+                          : ""}
                     </T>
                     <T variant="body" color="onSurfaceTertiary">
                       {l.reason}
