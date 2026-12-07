@@ -5,8 +5,9 @@ import { useAuth } from "@/src/auth";
 import { font, radius, spacing, useTheme } from "@/src/theme";
 
 export function GoogleButton({ label = "Continue with Google", testID = "google-signin-button" }: { label?: string; testID?: string }) {
-  const { googleSignIn, googleBusy } = useAuth();
+  const { googleSignIn, googleBusy, googleEnabled } = useAuth();
   const { colors } = useTheme();
+  if (!googleEnabled) return null;
   return (
     <Pressable
       testID={testID}

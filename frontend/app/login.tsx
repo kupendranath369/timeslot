@@ -25,7 +25,7 @@ type Demo = {
 };
 
 export default function Login() {
-  const { user, login, authError } = useAuth();
+  const { user, login, authError, googleEnabled } = useAuth();
   const { colors } = useTheme();
   const insets = useSafeAreaInsets();
   const toast = useToast();
@@ -174,15 +174,19 @@ export default function Login() {
             )}
           </Pressable>
 
-          <View style={styles.divider}>
-            <View style={[styles.line, { backgroundColor: colors.divider }]} />
-            <T variant="caption" color="muted">
-              or
-            </T>
-            <View style={[styles.line, { backgroundColor: colors.divider }]} />
-          </View>
+          {googleEnabled && (
+            <>
+              <View style={styles.divider}>
+                <View style={[styles.line, { backgroundColor: colors.divider }]} />
+                <T variant="caption" color="muted">
+                  or
+                </T>
+                <View style={[styles.line, { backgroundColor: colors.divider }]} />
+              </View>
 
-          <GoogleButton />
+              <GoogleButton />
+            </>
+          )}
 
           {!!authError && (
             <T variant="bodyMedium" color="error" testID="login-google-error">

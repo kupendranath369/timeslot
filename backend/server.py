@@ -477,12 +477,48 @@ async def activate(body: ActivateIn):
     return _auth_response(user)
 
 
+class GoogleIdTokenIn(BaseModel):
+    id_token: str = Field(..., min_length=20)
+
+
+@api.get("/auth/providers")
+async def auth_providers():
+    cid = (os.environ.get("GOOGLE_CLIENT_ID") or "").strip()
+    return {"google_enabled": bool(cid), "google_client_id": cid or None}
+
+
+@api.post("/auth/google")
+async def google_id_token_login(body: GoogleIdTokenIn):
+    cid = (os.environ.get("GOOGLE_CLIENT_ID") or "").strip()
+    if not cid:
+        raise HTTPException(501, "Google sign-in is disabled until GOOGLE_CLIENT_ID is configured.")
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client_http:
+            r = await client_http.get("https://oauth2.googleapis.com/tokeninfo", params={"id_token": body.id_token})
+    except Exception:
+        raise HTTPException(502, "Unable to reach Google token verification service")
+    if r.status_code != 200:
+        raise HTTPException(401, "Invalid or expired Google ID token")
+    info = r.json()
+    if info.get("aud") != cid:
+        raise HTTPException(401, "Google token audience mismatch")
+    if str(info.get("email_verified", "")).lower() != "true":
+        raise HTTPException(401, "Google account email is not verified")
+    email = (info.get("email") or "").strip().lower()
+    if not email:
+        raise HTTPException(401, "Google token did not include an email address")
+    user = await db.users.find_one({"$or": [{"email": email}, {"google_email": email}], "active": {"$ne": False}}, NO_ID)
+    if not user:
+        raise HTTPException(403, f"No active Clock-In account found for {email}. Please contact HR or register first.")
+    return _auth_response(user)
+
+
 @api.post("/auth/session")
 async def google_session(body: GoogleSessionIn):
-    # Independent Google OAuth is disabled until GOOGLE_CLIENT_ID is configured (Emergent OAuth removed)
+    # Legacy Emergent session endpoint removed; use POST /api/auth/google with independent GOOGLE_CLIENT_ID
     if not os.environ.get("GOOGLE_CLIENT_ID"):
         raise HTTPException(501, "Google sign-in is disabled until independent Google OAuth credentials are configured.")
-    raise HTTPException(501, "Independent Google OAuth verification requires google-auth setup.")
+    raise HTTPException(501, "Legacy Emergent session exchange is removed. Use POST /api/auth/google.")
 
 
 @api.get("/auth/me")

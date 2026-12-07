@@ -52,6 +52,7 @@ type AuthState = {
   user: User | null;
   authError: string;
   googleBusy: boolean;
+  googleEnabled: boolean;
   clearAuthError: () => void;
   login: (identifier: string, password: string) => Promise<User>;
   activate: (employeeCode: string, email: string, activationCode: string, password: string) => Promise<User>;
@@ -71,14 +72,22 @@ function extractSessionId(url?: string | null) {
   return m ? decodeURIComponent(m[1]) : null;
 }
 
+const GOOGLE_CLIENT_ID = (process.env.EXPO_PUBLIC_GOOGLE_CLIENT_ID ?? "").trim();
+
+function extractIdToken(url?: string | null) {
+  const m = url?.match(/[?#&]id_token=([^&#]+)/);
+  return m ? decodeURIComponent(m[1]) : null;
+}
+
 function cleanWebUrl() {
   if (Platform.OS !== "web" || typeof window === "undefined") return;
   const u = new URL(window.location.href);
   u.searchParams.delete("session_id");
+  u.searchParams.delete("id_token");
   const hash = u.hash
     .replace(/^#/, "")
     .split("&")
-    .filter((p) => p && !p.startsWith("session_id="))
+    .filter((p) => p && !p.startsWith("session_id=") && !p.startsWith("id_token=") && !p.startsWith("state="))
     .join("&");
   u.hash = hash ? `#${hash}` : "";
   window.history.replaceState(window.history.state, "", u.toString());
@@ -105,6 +114,26 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     queryClient.clear();
     setUser(null);
   }, []);
+
+  const exchangeGoogleIdToken = useCallback(
+    async (idToken: string) => {
+      if (sentSessionIds.has(idToken)) return false;
+      sentSessionIds.add(idToken);
+      setGoogleBusy(true);
+      try {
+        await saveSession(await api<AuthResponse>("/auth/google", { body: { id_token: idToken } }));
+        cleanWebUrl();
+        return true;
+      } catch (e: any) {
+        cleanWebUrl();
+        setAuthError(e.message ?? "Google sign-in failed");
+        return false;
+      } finally {
+        setGoogleBusy(false);
+      }
+    },
+    [saveSession],
+  );
 
   const exchange = useCallback(
     async (sessionId: string) => {
@@ -187,13 +216,39 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const googleSignIn = useCallback(async () => {
-    setAuthError("Google sign-in is disabled until independent Google OAuth credentials are configured.");
+    if (!GOOGLE_CLIENT_ID) {
+      setAuthError("Google sign-in is not configured. Please sign in with your email and password.");
+      return;
+    }
+    if (Platform.OS === "web" && typeof window !== "undefined") {
+      const redirectUri = `${window.location.origin}/login`;
+      const nonce = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+      const params = new URLSearchParams({
+        client_id: GOOGLE_CLIENT_ID,
+        redirect_uri: redirectUri,
+        response_type: "id_token",
+        scope: "openid email profile",
+        nonce,
+        prompt: "select_account",
+      });
+      window.location.href = `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`;
+      return;
+    }
+    setAuthError("Use email and password on mobile until native Google OAuth redirect is configured.");
   }, []);
+
+  useEffect(() => {
+    if (Platform.OS !== "web" || typeof window === "undefined") return;
+    const idTok = extractIdToken(window.location.href);
+    if (idTok) {
+      Promise.resolve().then(() => exchangeGoogleIdToken(idTok));
+    }
+  }, [exchangeGoogleIdToken]);
 
   const clearAuthError = useCallback(() => setAuthError(""), []);
 
   const value = useMemo(
-    () => ({ ready, user, authError, googleBusy, clearAuthError, login, activate, switchRole, refreshUser, googleSignIn, logout }),
+    () => ({ ready, user, authError, googleBusy, googleEnabled: !!GOOGLE_CLIENT_ID, clearAuthError, login, activate, switchRole, refreshUser, googleSignIn, logout }),
     [ready, user, authError, googleBusy, clearAuthError, login, activate, switchRole, refreshUser, googleSignIn, logout],
   );
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
