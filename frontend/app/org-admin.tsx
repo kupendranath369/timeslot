@@ -13,7 +13,7 @@ import { fmtDate } from "@/src/format";
 import { radius, spacing, useTheme } from "@/src/theme";
 import { useToast } from "@/src/toast";
 
-type Section = "policies" | "employees" | "structure" | "geofences" | "reviews";
+type Section = "policies" | "biometric" | "employees" | "structure" | "geofences" | "reviews";
 
 const METHOD_LABELS: { key: string; label: string; desc: string }[] = [
   { key: "gps", label: "GPS Attendance", desc: "Capture location coordinates on check-in" },
@@ -226,6 +226,70 @@ export default function OrgAdminPortal() {
     input.click();
   }
 
+  const [devName, setDevName] = useState("");
+  const [devMfr, setDevMfr] = useState<"eSSL" | "ZKTeco" | "Matrix COSEC" | "Generic">("Generic");
+  const [devModel, setDevModel] = useState("");
+  const [devSerial, setDevSerial] = useState("");
+  const [devAdapter, setDevAdapter] = useState<"generic_json" | "essl_adms" | "zkteco_push" | "matrix_cosec">("generic_json");
+  const [devDept, setDevDept] = useState("");
+  const [newDevSecret, setNewDevSecret] = useState<{ id: string; secret: string } | null>(null);
+
+  const bioDashQ = useQuery({
+    queryKey: ["org-bio-dash"],
+    queryFn: () => api<any>("/biometric/dashboard"),
+    enabled: allowed,
+  });
+  const registerDevice = useMutation({
+    mutationFn: () =>
+      api<any>("/biometric/devices", {
+        method: "POST",
+        body: {
+          name: devName.trim(),
+          manufacturer: devMfr,
+          model_number: devModel.trim() || undefined,
+          serial_number: devSerial.trim(),
+          adapter: devAdapter,
+          department: devDept.trim() || undefined,
+        },
+      }),
+    onSuccess: (res) => {
+      setDevName("");
+      setDevModel("");
+      setDevSerial("");
+      setDevDept("");
+      setNewDevSecret({ id: res.id, secret: res.device_secret });
+      qc.invalidateQueries({ queryKey: ["org-bio-dash"] });
+      qc.invalidateQueries({ queryKey: ["org-bio-devices"] });
+      toast("Biometric device registered — copy the one-time secret now");
+    },
+    onError: (e: any) => toast(e.message ?? "Could not register device", "error"),
+  });
+  const toggleDeviceStatus = useMutation({
+    mutationFn: ({ id, status }: { id: string; status: "active" | "inactive" }) =>
+      api(`/biometric/devices/${id}`, { method: "PATCH", body: { status } }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["org-bio-dash"] });
+      qc.invalidateQueries({ queryKey: ["org-bio-devices"] });
+      toast("Device status updated");
+    },
+  });
+  const rotateDeviceSecret = useMutation({
+    mutationFn: (id: string) => api<any>(`/biometric/devices/${id}/rotate-secret`, { method: "POST" }),
+    onSuccess: (res) => {
+      setNewDevSecret({ id: res.device_id, secret: res.device_secret });
+      qc.invalidateQueries({ queryKey: ["org-bio-dash"] });
+      toast("Device secret rotated — previous secret invalidated");
+    },
+  });
+  const revokeDevice = useMutation({
+    mutationFn: (id: string) => api(`/biometric/devices/${id}/revoke`, { method: "POST" }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["org-bio-dash"] });
+      qc.invalidateQueries({ queryKey: ["org-bio-devices"] });
+      toast("Device credentials revoked");
+    },
+  });
+
   const attConfigQ = useQuery({
     queryKey: ["org-att-config"],
     queryFn: () => api<any>("/org-admin/attendance-config"),
@@ -299,6 +363,7 @@ export default function OrgAdminPortal() {
 
   const NAV: { key: Section; label: string; icon: string }[] = [
     { key: "policies", label: "Org & Methods", icon: "settings-outline" },
+    { key: "biometric", label: "Biometric Devices", icon: "hardware-chip-outline" },
     { key: "employees", label: "Employees & Bulk", icon: "people-outline" },
     { key: "structure", label: "Branches & Shifts", icon: "git-network-outline" },
     { key: "geofences", label: "Geo-fences & QR", icon: "map-outline" },
@@ -492,6 +557,115 @@ export default function OrgAdminPortal() {
                     {org.biometric_api_key}
                   </T>
                 </View>
+              )}
+            </Card>
+          </View>
+        )}
+
+        {/* SECTION 1B: BIOMETRIC HARDWARE DEVICES & DASHBOARD */}
+        {section === "biometric" && (
+          <View style={{ gap: spacing.lg }}>
+            <Card style={{ gap: spacing.md }}>
+              <T variant="h3">Biometric Hardware Dashboard</T>
+              <T variant="caption" color="muted">
+                Last sync: {bioDashQ.data?.last_sync_at ? fmtDate(bioDashQ.data.last_sync_at) : "No events synced yet"} · Vendor adapters (eSSL, ZKTeco, Matrix COSEC) require physical device validation before certification.
+              </T>
+              <View style={styles.navRow}>
+                {[
+                  ["Total", bioDashQ.data?.total_devices ?? 0],
+                  ["Active", bioDashQ.data?.active_devices ?? 0],
+                  ["Online", bioDashQ.data?.online_devices ?? 0],
+                  ["Offline", bioDashQ.data?.offline_devices ?? 0],
+                  ["Today Events", bioDashQ.data?.today_events ?? 0],
+                  ["Synced", bioDashQ.data?.successful_syncs ?? 0],
+                  ["Failed", bioDashQ.data?.failed_syncs ?? 0],
+                  ["Unmapped", bioDashQ.data?.unmapped_events ?? 0],
+                ].map(([lbl, val]) => (
+                  <View key={String(lbl)} style={[styles.infoBox, { backgroundColor: colors.surfaceSecondary, minWidth: 96 }]}>
+                    <T variant="h3">{val}</T>
+                    <T variant="caption" color="muted">{lbl}</T>
+                  </View>
+                ))}
+              </View>
+              <View style={styles.navRow}>
+                <Button
+                  small
+                  variant="secondary"
+                  icon="download-outline"
+                  title="Download CSV Import Template"
+                  onPress={async () => {
+                    const url = await buildAuthorizedUrl(`${API_BASE}/biometric/import/template`, "bulk_template");
+                    if (url) Linking.openURL(url);
+                  }}
+                />
+              </View>
+            </Card>
+
+            <Card style={{ gap: spacing.md }}>
+              <T variant="h3">Register Biometric Device</T>
+              <Field label="Device Name" value={devName} onChangeText={setDevName} placeholder="Main Gate Terminal" />
+              <Field label="Serial Number" value={devSerial} onChangeText={setDevSerial} placeholder="ESSL-SN-2026-01" />
+              <Field label="Model Number (Optional)" value={devModel} onChangeText={setDevModel} placeholder="X990 / uFace / COSEC" />
+              <Field label="Department (Optional)" value={devDept} onChangeText={setDevDept} placeholder="All / Computer Science" />
+              <View style={styles.navRow}>
+                {(["Generic", "eSSL", "ZKTeco", "Matrix COSEC"] as const).map((mfr) => (
+                  <Pressable
+                    key={mfr}
+                    onPress={() => {
+                      setDevMfr(mfr);
+                      setDevAdapter(mfr === "eSSL" ? "essl_adms" : mfr === "ZKTeco" ? "zkteco_push" : mfr === "Matrix COSEC" ? "matrix_cosec" : "generic_json");
+                    }}
+                    style={[styles.navPill, { backgroundColor: devMfr === mfr ? colors.brandPrimary : colors.surfaceSecondary }]}
+                  >
+                    <T variant="caption" color={devMfr === mfr ? "#FFFFFF" : "onSurface"}>{mfr}</T>
+                  </Pressable>
+                ))}
+              </View>
+              <Button
+                title="Register Device"
+                icon="add-circle-outline"
+                disabled={devName.trim().length < 2 || devSerial.trim().length < 2}
+                loading={registerDevice.isPending}
+                onPress={() => registerDevice.mutate()}
+              />
+              {newDevSecret && (
+                <View style={[styles.infoBox, { backgroundColor: colors.warningSoft }]}>
+                  <T variant="bodyMedium">One-Time Device Credentials (Copy Now)</T>
+                  <T variant="caption">Device ID: {newDevSecret.id}</T>
+                  <T variant="caption">Secret: {newDevSecret.secret}</T>
+                </View>
+              )}
+            </Card>
+
+            <Card style={{ gap: spacing.sm }}>
+              <T variant="h3">Registered Devices ({(bioDashQ.data?.devices ?? []).length})</T>
+              {(bioDashQ.data?.devices ?? []).length === 0 ? (
+                <T variant="caption" color="muted">No biometric terminals registered for this organisation yet.</T>
+              ) : (
+                (bioDashQ.data?.devices ?? []).map((dev: any) => (
+                  <View key={dev.id} style={[styles.toggleRow, { borderBottomColor: colors.divider, flexWrap: "wrap", gap: spacing.xs }]}>
+                    <View style={{ flex: 1, minWidth: 200 }}>
+                      <T variant="bodyMedium">{dev.name} · {dev.manufacturer ?? "Generic"} {dev.model_number ?? ""}</T>
+                      <T variant="caption" color="muted">
+                        SN: {dev.serial_number} · Protocol: {dev.adapter} · {dev.online ? "ONLINE" : "OFFLINE"} · Status: {dev.status} · Errors: {dev.failed_sync_count ?? 0}
+                      </T>
+                    </View>
+                    <View style={{ flexDirection: "row", gap: 6, flexWrap: "wrap" }}>
+                      {dev.status !== "revoked" && (
+                        <Button
+                          small
+                          variant="secondary"
+                          title={dev.status === "active" ? "Deactivate" : "Activate"}
+                          onPress={() => toggleDeviceStatus.mutate({ id: dev.id, status: dev.status === "active" ? "inactive" : "active" })}
+                        />
+                      )}
+                      <Button small variant="secondary" title="Rotate Secret" onPress={() => rotateDeviceSecret.mutate(dev.id)} />
+                      {dev.status !== "revoked" && (
+                        <Button small variant="danger" title="Revoke" onPress={() => revokeDevice.mutate(dev.id)} />
+                      )}
+                    </View>
+                  </View>
+                ))
               )}
             </Card>
           </View>

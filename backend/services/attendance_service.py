@@ -115,6 +115,9 @@ def enforce_attendance_channel(
     Backend enforcement of organisation attendance configuration (Part B).
     Prevents bypassing frontend restrictions via direct API calls.
     """
+    if source == "manual_import":
+        return
+
     if cfg.get("hardware_only"):
         if source != "biometric_hardware":
             raise HTTPException(
@@ -302,10 +305,11 @@ async def record_unified_punch(
     is_mocked: bool = False,
     selfie_path: Optional[str] = None,
     offline_captured_at: Optional[str] = None,
+    event_time: Optional[datetime] = None,
     notes: Optional[str] = None,
 ) -> dict:
     """
-    Unified atomic attendance punch handler for mobile, web, offline, and biometric hardware.
+    Unified atomic attendance punch handler for mobile, web, offline, manual import, and biometric hardware.
     """
     org, cfg, methods, policy = await get_org_attendance_bundle(oid, user.get("office_id"))
     enforce_attendance_channel(cfg, methods, source, method)
@@ -328,13 +332,18 @@ async def record_unified_punch(
             raise HTTPException(409, "Duplicate or replayed attendance request detected")
 
     server_now = now_utc()
+    effective_utc = event_time.astimezone(timezone.utc) if event_time else server_now
     tz = get_org_tz(policy.get("timezone"))
-    local_now = server_now.astimezone(tz)
+    local_now = effective_utc.astimezone(tz)
     shift = await resolve_effective_shift(oid, user, local_now.date().isoformat())
     win = compute_shift_window_tz(local_now, shift)
     biz_date = win["business_date"]
 
-    rec = await _find_open_record(oid, user["id"], biz_date)
+    # For delayed/historical events targeting a specific past business date, look up that exact date first
+    if event_time and biz_date != server_now.astimezone(tz).date().isoformat():
+        rec = await db.attendance.find_one({"org_id": oid, "user_id": user["id"], "date": biz_date}, NO_ID)
+    else:
+        rec = await _find_open_record(oid, user["id"], biz_date)
     sessions = list((rec or {}).get("sessions") or [])
     if rec and not sessions and rec.get("punch_in"):
         sessions = [{"in": rec["punch_in"], "out": rec.get("punch_out"), "method": rec.get("mode", "office")}]
@@ -373,7 +382,7 @@ async def record_unified_punch(
     workplace = None
     if source in ("mobile", "web", "offline_sync") and method == "geofence" and lat is not None and lng is not None:
         fences = await db.geofences.find({"org_id": oid, "active": True}, NO_ID).to_list(200)
-        offices = await db.offices.find({"org_id": oid}, NO_ID).to_list(200)
+        offices = await db.offices.find({"org_id": oid, "active": {"$ne": False}}, NO_ID).to_list(200)
         campuses: list[dict] = list(fences)
         seen_coords = {(round(f.get("lat", 0), 5), round(f.get("lng", 0), 5)) for f in fences if f.get("lat") is not None}
         for o in offices:
@@ -438,12 +447,14 @@ async def record_unified_punch(
 
     if resolved_action == "in":
         sess = {
-            "in": server_now.isoformat(),
+            "in": effective_utc.isoformat(),
             "out": None,
             "source": source,
             "method": method,
             "device_id": device_id,
             "event_id": event_id,
+            "device_event_at": effective_utc.isoformat() if event_time else None,
+            "server_received_at": server_now.isoformat(),
             "in_lat": lat,
             "in_lng": lng,
             "accuracy_m": accuracy_m,
@@ -463,8 +474,10 @@ async def record_unified_punch(
                 "org_id": oid,
                 "user_id": user["id"],
                 "date": biz_date,
-                "punch_in": server_now.isoformat(),
+                "punch_in": effective_utc.isoformat(),
                 "punch_out": None,
+                "device_event_at": effective_utc.isoformat() if event_time else None,
+                "server_received_at": server_now.isoformat(),
                 "source": source,
                 "device_id": device_id,
                 "event_id": event_id,
@@ -499,10 +512,15 @@ async def record_unified_punch(
                 raise HTTPException(409, "Simultaneous duplicate attendance record detected")
             rec.pop("_id", None)
         else:
+            # Handle out-of-order delayed check-in arriving after an already-recorded punch
+            new_punch_in = rec.get("punch_in")
+            if new_punch_in and effective_utc < datetime.fromisoformat(new_punch_in):
+                new_punch_in = effective_utc.isoformat()
             await db.attendance.update_one(
                 {"id": rec["id"], "org_id": oid},
                 {
                     "$set": {
+                        "punch_in": new_punch_in,
                         "sessions": sessions,
                         "punch_out": None,
                         "source": source,
@@ -517,19 +535,29 @@ async def record_unified_punch(
             )
             rec = await db.attendance.find_one({"id": rec["id"], "org_id": oid}, NO_ID)
     else:
-        sessions[-1]["out"] = server_now.isoformat()
+        # Handle out-of-order event where checkout timestamp precedes stored check-in timestamp
+        in_dt = datetime.fromisoformat(sessions[-1]["in"])
+        if effective_utc < in_dt:
+            sessions[-1]["out"] = sessions[-1]["in"]
+            sessions[-1]["in"] = effective_utc.isoformat()
+            out_dt = in_dt
+            in_dt = effective_utc
+            risk_flags.append("out_of_order_event_reconciled")
+        else:
+            sessions[-1]["out"] = effective_utc.isoformat()
+            out_dt = effective_utc
         sessions[-1]["out_source"] = source
         sessions[-1]["out_device_id"] = device_id
         sessions[-1]["out_lat"] = lat
         sessions[-1]["out_lng"] = lng
+        sessions[-1]["out_server_received_at"] = server_now.isoformat()
         # Preserve historical policy/shift snapshot on checkout!
         hist_policy = rec.get("policy_snapshot") or policy
         hist_shift = rec.get("shift_snapshot") or shift_snapshot
         work_h, break_h, ot_h = _compute_metrics(sessions, hist_policy)
         early_grace = int(hist_policy.get("early_departure_grace_min", 15))
-        # Compute scheduled end from historical shift snapshot
-        hist_win = compute_shift_window_tz(datetime.fromisoformat(rec["punch_in"]).astimezone(tz), hist_shift)
-        early_dep = local_now < (hist_win["shift_end_dt"] - timedelta(minutes=early_grace))
+        hist_win = compute_shift_window_tz(in_dt.astimezone(tz), hist_shift)
+        early_dep = out_dt.astimezone(tz) < (hist_win["shift_end_dt"] - timedelta(minutes=early_grace))
         half_day_h = float(hist_policy.get("half_day_hours", 4.5))
         new_status = rec.get("status", "present")
         if work_h > 0 and work_h < half_day_h and new_status == "present":
@@ -539,8 +567,9 @@ async def record_unified_punch(
             {"id": rec["id"], "org_id": oid},
             {
                 "$set": {
+                    "punch_in": min(rec["punch_in"], in_dt.isoformat()),
                     "sessions": sessions,
-                    "punch_out": server_now.isoformat(),
+                    "punch_out": out_dt.isoformat(),
                     "hours": work_h,
                     "break_hours": break_h,
                     "overtime_hours": ot_h,

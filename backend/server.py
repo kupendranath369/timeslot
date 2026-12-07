@@ -52,7 +52,7 @@ from core import (
     today_ist,
     verify_pw,
 )
-from routers import employees_ext, organisations, role_dashboards, smart_attendance, stage3_institutional, super_admin
+from routers import biometric_hw, employees_ext, organisations, role_dashboards, smart_attendance, stage3_institutional, super_admin
 from services.attendance_service import DEFAULT_ATTENDANCE_CONFIG, enforce_attendance_channel, get_org_attendance_bundle
 from storage import build_org_key, get_storage, validate_safe_key
 
@@ -92,6 +92,8 @@ INDEXES: dict[str, list[IndexModel]] = {
     "biometric_mappings": [IndexModel([("org_id", ASCENDING), ("device_id", ASCENDING), ("device_employee_code", ASCENDING)], name="org_dev_emp", unique=True)],
     "biometric_sync_logs": [IndexModel([("org_id", ASCENDING), ("created_at", DESCENDING)], name="org_bio_sync_desc")],
     "biometric_alerts": [IndexModel([("org_id", ASCENDING), ("resolved", ASCENDING), ("created_at", DESCENDING)], name="org_bio_alerts")],
+    "biometric_unmapped_events": [IndexModel([("org_id", ASCENDING), ("device_id", ASCENDING), ("event_id", ASCENDING)], name="org_bio_unmapped", unique=True)],
+    "biometric_import_batches": [IndexModel([("org_id", ASCENDING), ("created_at", DESCENDING)], name="org_bio_imports")],
     "academic_timetables": [IndexModel([("org_id", ASCENDING), ("department", ASCENDING), ("day_of_week", ASCENDING)], name="org_dept_day")],
     "extended_requests": [IndexModel([("org_id", ASCENDING), ("user_id", ASCENDING), ("created_at", DESCENDING)], name="org_ext_req")],
 }
@@ -1524,6 +1526,7 @@ api.include_router(employees_ext.router)
 api.include_router(smart_attendance.router)
 api.include_router(role_dashboards.router)
 api.include_router(stage3_institutional.router)
+api.include_router(biometric_hw.router)
 app.include_router(api)
 
 _cors_raw = os.environ.get("CORS_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000")
