@@ -13,7 +13,7 @@ import { fmtDate } from "@/src/format";
 import { radius, spacing, useTheme } from "@/src/theme";
 import { useToast } from "@/src/toast";
 
-type Section = "policies" | "biometric" | "employees" | "structure" | "geofences" | "reviews";
+type Section = "policies" | "biometric" | "hr_payroll" | "employees" | "structure" | "geofences" | "reviews";
 
 const METHOD_LABELS: { key: string; label: string; desc: string }[] = [
   { key: "gps", label: "GPS Attendance", desc: "Capture location coordinates on check-in" },
@@ -234,6 +234,46 @@ export default function OrgAdminPortal() {
   const [devDept, setDevDept] = useState("");
   const [newDevSecret, setNewDevSecret] = useState<{ id: string; secret: string } | null>(null);
 
+  const [payMonth, setPayMonth] = useState(() => new Date().toISOString().slice(0, 7));
+  const wfSummaryQ = useQuery({
+    queryKey: ["hr-wf-summary"],
+    queryFn: () => api<any>("/hr/workforce-summary"),
+    enabled: allowed,
+  });
+  const payrollRunsQ = useQuery({
+    queryKey: ["hr-payroll-runs"],
+    queryFn: () => api<any[]>("/payroll/runs"),
+    enabled: allowed,
+  });
+  const statCfgQ = useQuery({
+    queryKey: ["hr-stat-cfg"],
+    queryFn: () => api<any>("/payroll/statutory-config"),
+    enabled: allowed,
+  });
+  const genPayroll = useMutation({
+    mutationFn: () => api("/payroll/runs/generate", { method: "POST", body: { month: payMonth } }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["hr-payroll-runs"] });
+      qc.invalidateQueries({ queryKey: ["hr-wf-summary"] });
+      toast(`Payroll draft generated for ${payMonth}`);
+    },
+    onError: (e: any) => toast(e.message ?? "Could not generate payroll", "error"),
+  });
+  const payrollRunAction = useMutation({
+    mutationFn: ({ id, act }: { id: string; act: "approve" | "publish" | "lock" }) =>
+      api(`/payroll/runs/${id}/${act}`, { method: "POST" }),
+    onSuccess: (_res, vars) => {
+      qc.invalidateQueries({ queryKey: ["hr-payroll-runs"] });
+      toast(`Payroll run ${vars.act}d`);
+    },
+    onError: (e: any) => toast(e.message ?? "Payroll action failed", "error"),
+  });
+  const runAccrual = useMutation({
+    mutationFn: () => api(`/hr/leave-policies/accrue?month=${payMonth}`, { method: "POST" }),
+    onSuccess: (res: any) => toast(`Leave accrued for ${res.employees_updated ?? 0} employees`),
+    onError: (e: any) => toast(e.message ?? "Accrual failed", "error"),
+  });
+
   const bioDashQ = useQuery({
     queryKey: ["org-bio-dash"],
     queryFn: () => api<any>("/biometric/dashboard"),
@@ -364,6 +404,7 @@ export default function OrgAdminPortal() {
   const NAV: { key: Section; label: string; icon: string }[] = [
     { key: "policies", label: "Org & Methods", icon: "settings-outline" },
     { key: "biometric", label: "Biometric Devices", icon: "hardware-chip-outline" },
+    { key: "hr_payroll", label: "HR, Payroll & Reports", icon: "cash-outline" },
     { key: "employees", label: "Employees & Bulk", icon: "people-outline" },
     { key: "structure", label: "Branches & Shifts", icon: "git-network-outline" },
     { key: "geofences", label: "Geo-fences & QR", icon: "map-outline" },
@@ -667,6 +708,89 @@ export default function OrgAdminPortal() {
                   </View>
                 ))
               )}
+            </Card>
+          </View>
+        )}
+
+        {/* SECTION 1C: HR WORKFORCE, INDIAN PAYROLL & EXPORTS */}
+        {section === "hr_payroll" && (
+          <View style={{ gap: spacing.lg }}>
+            <Card style={{ gap: spacing.md }}>
+              <T variant="h3">Workforce &amp; HR Summary</T>
+              <View style={styles.navRow}>
+                {[
+                  ["Total Staff", wfSummaryQ.data?.total_employees ?? 0],
+                  ["Active", wfSummaryQ.data?.active_employees ?? 0],
+                  ["Inactive", wfSummaryQ.data?.inactive_employees ?? 0],
+                  ["Probation", wfSummaryQ.data?.probation_count ?? 0],
+                  ["Exited", wfSummaryQ.data?.exited_count ?? 0],
+                  ["Pending Approvals", wfSummaryQ.data?.pending_approvals?.total ?? 0],
+                ].map(([lbl, val]) => (
+                  <View key={String(lbl)} style={[styles.infoBox, { backgroundColor: colors.surfaceSecondary, minWidth: 105 }]}>
+                    <T variant="h3">{val}</T>
+                    <T variant="caption" color="muted">{lbl}</T>
+                  </View>
+                ))}
+              </View>
+            </Card>
+
+            <Card style={{ gap: spacing.md }}>
+              <T variant="h3">Configurable Indian Payroll &amp; Leave Accrual</T>
+              <T variant="caption" color="muted">
+                EPF {statCfgQ.data?.epf_employee_pct ?? "12.00"}% (ceiling ₹{statCfgQ.data?.epf_wage_ceiling ?? "15000.00"}) · ESI {statCfgQ.data?.esi_employee_pct ?? "0.75"}% (ceiling ₹{statCfgQ.data?.esi_wage_ceiling ?? "21000.00"}) · OT {statCfgQ.data?.overtime_hourly_multiplier ?? "1.50"}x. Validate configured statutory rates against applicable Indian regulations before production use.
+              </T>
+              <Field label="Payroll / Accrual Month (YYYY-MM)" value={payMonth} onChangeText={setPayMonth} placeholder="2026-12" />
+              <View style={styles.navRow}>
+                <Button small title="Generate Draft Payroll" icon="calculator-outline" loading={genPayroll.isPending} onPress={() => genPayroll.mutate()} />
+                <Button small variant="secondary" title="Run Monthly Leave Accrual" icon="calendar-outline" loading={runAccrual.isPending} onPress={() => runAccrual.mutate()} />
+              </View>
+              {(payrollRunsQ.data ?? []).map((run: any) => (
+                <View key={run.id} style={[styles.toggleRow, { borderBottomColor: colors.divider, flexWrap: "wrap", gap: spacing.xs }]}>
+                  <View style={{ flex: 1, minWidth: 180 }}>
+                    <T variant="bodyMedium">{run.month} · {run.employee_count} employees · Net ₹{run.total_net}</T>
+                    <T variant="caption" color="muted">
+                      Status: {run.status} · {run.locked ? "LOCKED" : "Unlocked"} · Gross ₹{run.total_gross}
+                    </T>
+                  </View>
+                  <View style={{ flexDirection: "row", gap: 6, flexWrap: "wrap" }}>
+                    {run.status === "draft" && (
+                      <Button small variant="secondary" title="Approve" onPress={() => payrollRunAction.mutate({ id: run.id, act: "approve" })} />
+                    )}
+                    {run.status === "approved" && (
+                      <Button small title="Publish" onPress={() => payrollRunAction.mutate({ id: run.id, act: "publish" })} />
+                    )}
+                    {!run.locked && (
+                      <Button small variant="danger" title="Lock" onPress={() => payrollRunAction.mutate({ id: run.id, act: "lock" })} />
+                    )}
+                  </View>
+                </View>
+              ))}
+            </Card>
+
+            <Card style={{ gap: spacing.sm }}>
+              <T variant="h3">Authorised HR &amp; Payroll CSV Exports</T>
+              <View style={styles.navRow}>
+                {[
+                  ["employees", "Employee Master"],
+                  ["leave_balances", "Leave Balances"],
+                  ["payroll_register", "Payroll Register"],
+                  ["claims", "Expense Claims"],
+                  ["rosters", "Shift Rosters"],
+                  ["overtime", "Overtime Log"],
+                ].map(([type, label]) => (
+                  <Button
+                    key={type}
+                    small
+                    variant="secondary"
+                    icon="download-outline"
+                    title={label}
+                    onPress={async () => {
+                      const url = await buildAuthorizedUrl(`${API_BASE}/reports/export/${type}?month=${payMonth}`, "hr_report");
+                      if (url) Linking.openURL(url);
+                    }}
+                  />
+                ))}
+              </View>
             </Card>
           </View>
         )}

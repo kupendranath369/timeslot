@@ -1,0 +1,970 @@
+"""
+Clock-In Stage 3C — Complete HR, Leave, Indian Payroll, Expenses & Reports Router.
+Covers Parts B, C, E, F, G, H, J, K.
+"""
+from __future__ import annotations
+
+import csv
+import io
+from datetime import date, timedelta
+from decimal import Decimal
+from typing import Any, Literal, Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from pydantic import BaseModel, Field
+from pymongo.errors import DuplicateKeyError
+
+from core import (
+    NO_ID,
+    current_user,
+    db,
+    hash_pw,
+    new_id,
+    now_utc,
+    org_filter,
+    org_id_of,
+    public_user,
+    record_audit,
+    require_roles,
+    resolve_user_or_rt,
+)
+from services.payroll_service import (
+    DEFAULT_STATUTORY_CONFIG,
+    D,
+    compute_employee_payroll_decimal,
+    money,
+    render_payslip_pdf_bytes,
+)
+
+router = APIRouter()
+
+# ========================================================================
+# PART B — EMPLOYEE LIFECYCLE MANAGEMENT (ONBOARD, CONFIRM, EXIT, SENSITIVE)
+# ========================================================================
+
+
+class EmployeeOnboardIn(BaseModel):
+    name: str = Field(..., min_length=2, max_length=120)
+    email: str = Field(..., min_length=5, max_length=160)
+    employee_code: str = Field(..., min_length=2, max_length=40)
+    password: str = Field(..., min_length=8, max_length=128)
+    department: str = "General"
+    designation: str = "Associate"
+    role: Literal["employee", "hod", "manager", "hr_admin", "org_admin", "principal"] = "employee"
+    office_id: Optional[str] = None
+    manager_id: Optional[str] = None
+    hod_id: Optional[str] = None
+    joining_date: str = Field(..., pattern=r"^\d{4}-\d{2}-\d{2}$")
+    employment_type: Literal["Full-time", "Part-time", "Contract", "Visiting", "Intern"] = "Full-time"
+    employee_category: str = "Staff"
+    probation_end_date: Optional[str] = None
+    phone: Optional[str] = None
+    emergency_contact: Optional[dict[str, str]] = None
+    bank_details: Optional[dict[str, str]] = None
+    pan: Optional[str] = None
+    uan: Optional[str] = None
+    monthly_gross: float = Field(default=30000.0, ge=0)
+
+
+class EmployeeExitIn(BaseModel):
+    exit_type: Literal["resignation", "termination", "retirement", "contract_end"]
+    last_working_day: str = Field(..., pattern=r"^\d{4}-\d{2}-\d{2}$")
+    exit_reason: str = Field(..., min_length=3, max_length=500)
+    clearance_checklist: dict[str, bool] = Field(
+        default_factory=lambda: {"it_assets": False, "id_card": False, "finance_dues": False, "hr_exit_interview": False}
+    )
+
+
+@router.post("/hr/employees/onboard")
+async def onboard_employee(
+    body: EmployeeOnboardIn,
+    user: dict = Depends(require_roles("hr_admin", "org_admin")),
+):
+    oid = org_id_of(user)
+    email_l = body.email.strip().lower()
+    code_u = body.employee_code.strip().upper()
+    org = await db.organisations.find_one({"id": oid}, NO_ID) or {}
+    leave_pol = _effective_leave_policies(org)
+    init_bal = {k: float(v.get("annual_allocation", 0)) for k, v in leave_pol.items() if k != "lwp"}
+
+    doc = {
+        "id": new_id(),
+        "org_id": oid,
+        "name": body.name.strip(),
+        "email": email_l,
+        "employee_code": code_u,
+        "password_hash": hash_pw(body.password),
+        "token_version": 0,
+        "department": body.department.strip(),
+        "designation": body.designation.strip(),
+        "role": body.role,
+        "roles": [body.role] if body.role == "employee" else [body.role, "employee"],
+        "office_id": body.office_id,
+        "manager_id": body.manager_id,
+        "hod_id": body.hod_id,
+        "joining_date": body.joining_date,
+        "employment_type": body.employment_type,
+        "employee_category": body.employee_category,
+        "employment_status": "probation" if body.probation_end_date else "active",
+        "probation_end_date": body.probation_end_date,
+        "confirmed_at": None if body.probation_end_date else now_utc().isoformat(),
+        "phone": body.phone or "",
+        "emergency_contact": body.emergency_contact or {},
+        "bank_details": body.bank_details or {},
+        "pan": body.pan or "",
+        "uan": body.uan or "",
+        "monthly_gross": body.monthly_gross,
+        "leave_balance": init_bal,
+        "documents": [],
+        "active": True,
+        "created_by": user["id"],
+        "created_at": now_utc().isoformat(),
+    }
+    try:
+        await db.users.insert_one(dict(doc))
+    except DuplicateKeyError:
+        raise HTTPException(409, "Employee email or employee_code already exists in this organisation")
+
+    await record_audit(oid, user["id"], "employee_onboard", "user", doc["id"], after={"employee_code": code_u, "department": doc["department"], "status": doc["employment_status"]})
+    return public_user(doc, admin=True)
+
+
+@router.post("/hr/employees/{emp_id}/confirm")
+async def confirm_employee_probation(
+    emp_id: str,
+    user: dict = Depends(require_roles("hr_admin", "org_admin")),
+):
+    oid = org_id_of(user)
+    emp = await db.users.find_one({"id": emp_id, "org_id": oid}, NO_ID)
+    if not emp:
+        raise HTTPException(404, "Employee not found")
+    ts = now_utc().isoformat()
+    await db.users.update_one(
+        {"id": emp_id, "org_id": oid},
+        {"$set": {"employment_status": "active", "confirmed_at": ts}},
+    )
+    await record_audit(oid, user["id"], "employee_confirm", "user", emp_id, before={"employment_status": emp.get("employment_status")}, after={"employment_status": "active", "confirmed_at": ts})
+    return {"ok": True, "user_id": emp_id, "employment_status": "active", "confirmed_at": ts}
+
+
+@router.post("/hr/employees/{emp_id}/exit")
+async def exit_employee(
+    emp_id: str,
+    body: EmployeeExitIn,
+    user: dict = Depends(require_roles("hr_admin", "org_admin")),
+):
+    """Process resignation/termination with clearance checklist while preserving all historical records."""
+    oid = org_id_of(user)
+    emp = await db.users.find_one({"id": emp_id, "org_id": oid}, NO_ID)
+    if not emp:
+        raise HTTPException(404, "Employee not found")
+    exit_record = {
+        "exit_type": body.exit_type,
+        "last_working_day": body.last_working_day,
+        "exit_reason": body.exit_reason.strip(),
+        "clearance_checklist": body.clearance_checklist,
+        "cleared": all(body.clearance_checklist.values()),
+        "processed_by": user["id"],
+        "processed_at": now_utc().isoformat(),
+    }
+    # Preserve user document & all historical attendance/leave/payroll records; deactivate login & invalidate tokens
+    await db.users.update_one(
+        {"id": emp_id, "org_id": oid},
+        {
+            "$set": {"active": False, "employment_status": "exited", "exit_record": exit_record},
+            "$inc": {"token_version": 1},
+        },
+    )
+    await record_audit(oid, user["id"], "employee_exit", "user", emp_id, after={"exit_type": body.exit_type, "last_working_day": body.last_working_day})
+    return {"ok": True, "user_id": emp_id, "employment_status": "exited", "exit_record": exit_record}
+
+
+@router.get("/hr/employees/{emp_id}/sensitive")
+async def get_employee_sensitive_info(
+    emp_id: str,
+    user: dict = Depends(current_user),
+):
+    """Bank details, PAN, UAN & emergency contact strictly restricted to self or org HR/Admin."""
+    oid = org_id_of(user)
+    is_hr = user.get("role") in ("hr_admin", "org_admin")
+    if user["id"] != emp_id and not is_hr:
+        raise HTTPException(403, "You are not authorised to view another employee's sensitive records")
+    emp = await db.users.find_one({"id": emp_id, "org_id": oid}, NO_ID)
+    if not emp:
+        raise HTTPException(404, "Employee not found")
+    return {
+        "user_id": emp["id"],
+        "employee_code": emp.get("employee_code"),
+        "bank_details": emp.get("bank_details") or {},
+        "pan": emp.get("pan") or "",
+        "uan": emp.get("uan") or "",
+        "emergency_contact": emp.get("emergency_contact") or {},
+    }
+
+
+# ========================================================================
+# PART C — CONFIGURABLE LEAVE POLICIES, ACCRUAL, OVERLAP GUARD & CALENDAR
+# ========================================================================
+
+DEFAULT_LEAVE_POLICIES: dict[str, dict[str, Any]] = {
+    "casual": {"label": "Casual Leave", "annual_allocation": 12, "monthly_accrual": 1.0, "carry_forward_max": 0, "paid": True, "requires_document": False},
+    "sick": {"label": "Sick Leave", "annual_allocation": 10, "monthly_accrual": 0.83, "carry_forward_max": 5, "paid": True, "requires_document": False},
+    "earned": {"label": "Earned Leave", "annual_allocation": 15, "monthly_accrual": 1.25, "carry_forward_max": 30, "paid": True, "requires_document": False},
+    "maternity": {"label": "Maternity Leave", "annual_allocation": 182, "monthly_accrual": 0.0, "carry_forward_max": 0, "paid": True, "requires_document": True},
+    "paternity": {"label": "Paternity Leave", "annual_allocation": 15, "monthly_accrual": 0.0, "carry_forward_max": 0, "paid": True, "requires_document": False},
+    "comp_off": {"label": "Compensatory Off", "annual_allocation": 0, "monthly_accrual": 0.0, "carry_forward_max": 5, "paid": True, "requires_document": False},
+    "lwp": {"label": "Leave Without Pay", "annual_allocation": 365, "monthly_accrual": 0.0, "carry_forward_max": 0, "paid": False, "requires_document": False},
+}
+
+
+def _effective_leave_policies(org: dict) -> dict[str, dict[str, Any]]:
+    custom = org.get("leave_policies") or {}
+    merged = {k: dict(v) for k, v in DEFAULT_LEAVE_POLICIES.items()}
+    for k, v in custom.items():
+        if isinstance(v, dict):
+            merged[k] = {**merged.get(k, {"label": k.title(), "paid": True}), **v}
+    return merged
+
+
+class LeaveApplyV2In(BaseModel):
+    leave_type: str = Field(..., min_length=2, max_length=40)
+    from_date: str = Field(..., pattern=r"^\d{4}-\d{2}-\d{2}$")
+    to_date: str = Field(..., pattern=r"^\d{4}-\d{2}-\d{2}$")
+    half_day: bool = False
+    reason: str = Field(..., min_length=3, max_length=500)
+    document_path: Optional[str] = None
+
+
+@router.get("/hr/leave-policies")
+async def get_leave_policies(user: dict = Depends(current_user)):
+    oid = org_id_of(user)
+    org = await db.organisations.find_one({"id": oid}, NO_ID) or {}
+    return _effective_leave_policies(org)
+
+
+@router.put("/hr/leave-policies")
+async def update_leave_policies(
+    policies: dict[str, dict[str, Any]],
+    user: dict = Depends(require_roles("hr_admin", "org_admin")),
+):
+    oid = org_id_of(user)
+    org = await db.organisations.find_one({"id": oid}, NO_ID) or {}
+    before = _effective_leave_policies(org)
+    await db.organisations.update_one({"id": oid}, {"$set": {"leave_policies": policies}})
+    await record_audit(oid, user["id"], "update_leave_policies", "organisation", oid, before=before, after=policies)
+    return {"ok": True, "leave_policies": _effective_leave_policies({"leave_policies": policies})}
+
+
+@router.post("/hr/leave-policies/accrue")
+async def run_monthly_leave_accrual(
+    month: str = Query(..., pattern=r"^\d{4}-\d{2}$"),
+    user: dict = Depends(require_roles("hr_admin", "org_admin")),
+):
+    """Idempotent monthly leave accrual respecting carry-forward caps."""
+    oid = org_id_of(user)
+    try:
+        await db.leave_accrual_runs.insert_one({"id": new_id(), "org_id": oid, "month": month, "run_by": user["id"], "created_at": now_utc().isoformat()})
+    except DuplicateKeyError:
+        raise HTTPException(409, f"Leave accrual for {month} has already been processed")
+
+    org = await db.organisations.find_one({"id": oid}, NO_ID) or {}
+    policies = _effective_leave_policies(org)
+    emps = await db.users.find({"org_id": oid, "active": True, "role": {"$ne": "super_admin"}}, NO_ID).to_list(2000)
+    updated = 0
+    for emp in emps:
+        bal = dict(emp.get("leave_balance") or {})
+        for cat, cfg in policies.items():
+            acc = float(cfg.get("monthly_accrual", 0))
+            if acc <= 0:
+                continue
+            cur = float(bal.get(cat, 0))
+            cap = float(cfg.get("annual_allocation", 0)) + float(cfg.get("carry_forward_max", 0))
+            nxt = round(cur + acc, 2)
+            bal[cat] = min(nxt, cap) if cap > 0 else nxt
+        await db.users.update_one({"id": emp["id"], "org_id": oid}, {"$set": {"leave_balance": bal}})
+        updated += 1
+    await record_audit(oid, user["id"], "monthly_leave_accrual", "leave_policy", month, meta={"employees_updated": updated})
+    return {"ok": True, "month": month, "employees_updated": updated}
+
+
+@router.post("/hr/leaves/apply")
+async def apply_leave_v2(body: LeaveApplyV2In, user: dict = Depends(current_user)):
+    """Policy-aware leave application with holiday exclusion, overlap prevention & balance validation."""
+    oid = org_id_of(user)
+    d1 = date.fromisoformat(body.from_date)
+    d2 = date.fromisoformat(body.to_date)
+    if d2 < d1:
+        raise HTTPException(400, "to_date cannot precede from_date")
+    if body.half_day and d1 != d2:
+        raise HTTPException(400, "Half-day leave must be for a single date")
+
+    org = await db.organisations.find_one({"id": oid}, NO_ID) or {}
+    policies = _effective_leave_policies(org)
+    cat = body.leave_type.strip().lower()
+    if cat not in policies:
+        raise HTTPException(400, f"Unknown leave category '{cat}'")
+    pol = policies[cat]
+    if pol.get("requires_document") and not body.document_path:
+        raise HTTPException(400, f"Supporting document is required for {pol.get('label', cat)}")
+
+    # Prevent overlapping pending/approved leaves
+    overlap = await db.leaves.find_one(
+        {
+            "org_id": oid,
+            "user_id": user["id"],
+            "status": {"$nin": ["rejected", "cancelled"]},
+            "from_date": {"$lte": body.to_date},
+            "to_date": {"$gte": body.from_date},
+        },
+        NO_ID,
+    )
+    if overlap:
+        raise HTTPException(409, f"Overlapping leave request already exists ({overlap['from_date']} to {overlap['to_date']})")
+
+    # Count working days excluding org holidays & weekly offs
+    hol_docs = await db.holidays.find({"org_id": oid, "date": {"$gte": body.from_date, "$lte": body.to_date}}, {"_id": 0, "date": 1}).to_list(100)
+    hol_set = {h["date"] for h in hol_docs}
+    if body.half_day:
+        days = 0.5
+    else:
+        days = 0.0
+        cur = d1
+        while cur <= d2:
+            if cur.weekday() < 5 and cur.isoformat() not in hol_set:
+                days += 1.0
+            cur += timedelta(days=1)
+        if days <= 0:
+            raise HTTPException(400, "Selected range contains no working days")
+
+    # Balance check for paid categories
+    if pol.get("paid", True):
+        avail = float((user.get("leave_balance") or {}).get(cat, 0))
+        if days > avail:
+            raise HTTPException(400, f"Insufficient {pol.get('label', cat)} balance ({avail} available, {days} requested)")
+
+    doc = {
+        "id": new_id(),
+        "org_id": oid,
+        "user_id": user["id"],
+        "user_name": user.get("name"),
+        "department": user.get("department", "General"),
+        "leave_type": cat,
+        "from_date": body.from_date,
+        "to_date": body.to_date,
+        "half_day": body.half_day,
+        "days": days,
+        "paid": bool(pol.get("paid", True)),
+        "reason": body.reason.strip(),
+        "document_path": body.document_path,
+        "status": "pending",
+        "approver_id": user.get("manager_id") or user.get("hod_id"),
+        "created_at": now_utc().isoformat(),
+    }
+    await db.leaves.insert_one(dict(doc))
+    await record_audit(oid, user["id"], "apply_leave", "leave", doc["id"], after={"leave_type": cat, "days": days, "from": body.from_date, "to": body.to_date})
+    return doc
+
+
+@router.get("/hr/leaves/department-calendar")
+async def department_leave_calendar(
+    month: str = Query(..., pattern=r"^\d{4}-\d{2}$"),
+    user: dict = Depends(require_roles("hod", "manager", "hr_admin", "org_admin", "principal")),
+):
+    oid = org_id_of(user)
+    q: dict[str, Any] = {
+        "org_id": oid,
+        "status": {"$in": ["approved", "pending", "pending_hod", "pending_hr", "pending_principal"]},
+        "$or": [{"from_date": {"$regex": f"^{month}"}}, {"to_date": {"$regex": f"^{month}"}}],
+    }
+    if user.get("role") == "hod":
+        q["department"] = user.get("department")
+    items = await db.leaves.find(q, NO_ID).sort("from_date", 1).to_list(500)
+    return {"month": month, "items": items}
+
+
+# ========================================================================
+# PARTS E & F — CONFIGURABLE INDIAN PAYROLL, REVISIONS, LOCKING & PDF
+# ========================================================================
+
+
+class StatutoryConfigIn(BaseModel):
+    effective_from: str = Field(..., pattern=r"^\d{4}-\d{2}-\d{2}$")
+    epf_enabled: bool = True
+    epf_employee_pct: str = "12.00"
+    epf_employer_pct: str = "12.00"
+    epf_wage_ceiling: str = "15000.00"
+    esi_enabled: bool = True
+    esi_employee_pct: str = "0.75"
+    esi_employer_pct: str = "3.25"
+    esi_wage_ceiling: str = "21000.00"
+    pt_enabled: bool = True
+    pt_slabs: list[dict[str, str]] = Field(default_factory=lambda: DEFAULT_STATUTORY_CONFIG["pt_slabs"])
+    tds_enabled: bool = True
+    overtime_hourly_multiplier: str = "1.50"
+    standard_monthly_days: int = Field(default=30, ge=20, le=31)
+    standard_daily_hours: int = Field(default=8, ge=4, le=12)
+
+
+class SalaryStructureIn(BaseModel):
+    effective_from: str = Field(..., pattern=r"^\d{4}-\d{2}-\d{2}$")
+    basic: str = "0.00"
+    hra: str = "0.00"
+    da: str = "0.00"
+    special_allowance: str = "0.00"
+    other_earnings: str = "0.00"
+    default_incentive: str = "0.00"
+    epf_applicable: bool = True
+    esi_applicable: bool = True
+    pt_applicable: bool = True
+    tds_monthly: str = "0.00"
+    salary_advance_deduction: str = "0.00"
+    other_deductions: str = "0.00"
+    revision_reason: Optional[str] = None
+
+
+class PayrollRunIn(BaseModel):
+    month: str = Field(..., pattern=r"^\d{4}-\d{2}$")
+    bonuses: dict[str, str] = Field(default_factory=dict)
+    incentives: dict[str, str] = Field(default_factory=dict)
+    lop_overrides: dict[str, float] = Field(default_factory=dict)
+    overtime_overrides: dict[str, float] = Field(default_factory=dict)
+
+
+class PayrollAdjustmentIn(BaseModel):
+    user_id: str
+    amount_delta: str
+    reason: str = Field(..., min_length=3, max_length=300)
+
+
+@router.get("/payroll/statutory-config")
+async def get_statutory_config(user: dict = Depends(require_roles("hr_admin", "org_admin", "principal"))):
+    oid = org_id_of(user)
+    org = await db.organisations.find_one({"id": oid}, NO_ID) or {}
+    return {**DEFAULT_STATUTORY_CONFIG, **(org.get("payroll_statutory_config") or {})}
+
+
+@router.put("/payroll/statutory-config")
+async def update_statutory_config(
+    body: StatutoryConfigIn,
+    user: dict = Depends(require_roles("hr_admin", "org_admin")),
+):
+    oid = org_id_of(user)
+    cfg = {**body.model_dump(), "compliance_notice": DEFAULT_STATUTORY_CONFIG["compliance_notice"]}
+    await db.organisations.update_one({"id": oid}, {"$set": {"payroll_statutory_config": cfg}})
+    await record_audit(oid, user["id"], "update_statutory_config", "payroll_config", oid, after=cfg)
+    return {"ok": True, "statutory_config": cfg}
+
+
+@router.put("/payroll/structures/{emp_id}")
+async def upsert_salary_structure(
+    emp_id: str,
+    body: SalaryStructureIn,
+    user: dict = Depends(require_roles("hr_admin", "org_admin")),
+):
+    oid = org_id_of(user)
+    emp = await db.users.find_one({"id": emp_id, "org_id": oid}, NO_ID)
+    if not emp:
+        raise HTTPException(404, "Employee not found in your organisation")
+    prev = await db.salary_structures.find_one({"org_id": oid, "user_id": emp_id}, NO_ID)
+    gross = money(D(body.basic) + D(body.hra) + D(body.da) + D(body.special_allowance) + D(body.other_earnings))
+    doc = {
+        "id": prev["id"] if prev else new_id(),
+        "org_id": oid,
+        "user_id": emp_id,
+        **body.model_dump(),
+        "fixed_monthly_gross": str(gross),
+        "updated_by": user["id"],
+        "updated_at": now_utc().isoformat(),
+    }
+    await db.salary_structures.replace_one({"org_id": oid, "user_id": emp_id}, doc, upsert=True)
+    await db.users.update_one({"id": emp_id, "org_id": oid}, {"$set": {"monthly_gross": float(gross)}})
+    # Record immutable salary revision history
+    await db.salary_revisions.insert_one({
+        "id": new_id(),
+        "org_id": oid,
+        "user_id": emp_id,
+        "effective_from": body.effective_from,
+        "previous_gross": prev.get("fixed_monthly_gross") if prev else None,
+        "new_gross": str(gross),
+        "reason": body.revision_reason or "Salary structure update",
+        "revised_by": user["id"],
+        "created_at": now_utc().isoformat(),
+    })
+    await record_audit(oid, user["id"], "upsert_salary_structure", "salary_structure", emp_id, after={"fixed_monthly_gross": str(gross), "effective_from": body.effective_from})
+    return doc
+
+
+@router.get("/payroll/structures/{emp_id}")
+async def get_salary_structure(emp_id: str, user: dict = Depends(current_user)):
+    oid = org_id_of(user)
+    if user["id"] != emp_id and user.get("role") not in ("hr_admin", "org_admin"):
+        raise HTTPException(403, "Restricted salary information")
+    st = await db.salary_structures.find_one({"org_id": oid, "user_id": emp_id}, NO_ID)
+    revs = await db.salary_revisions.find({"org_id": oid, "user_id": emp_id}, NO_ID).sort("created_at", -1).to_list(50)
+    return {"structure": st, "revisions": revs}
+
+
+async def _build_payroll_preview_rows(oid: str, body: PayrollRunIn) -> tuple[dict, list[dict]]:
+    org = await db.organisations.find_one({"id": oid}, NO_ID) or {}
+    statutory = {**DEFAULT_STATUTORY_CONFIG, **(org.get("payroll_statutory_config") or {})}
+    emps = await db.users.find({"org_id": oid, "active": True, "role": {"$ne": "super_admin"}}, NO_ID).to_list(2000)
+    structs = {s["user_id"]: s for s in await db.salary_structures.find({"org_id": oid}, NO_ID).to_list(2000)}
+
+    # Aggregate attendance overtime & LOP leaves for the month
+    att_rows = await db.attendance.find({"org_id": oid, "date": {"$regex": f"^{body.month}"}}, NO_ID).to_list(20000)
+    ot_by_u: dict[str, Decimal] = {}
+    for a in att_rows:
+        uid = a["user_id"]
+        ot_by_u[uid] = ot_by_u.get(uid, Decimal("0.00")) + D(a.get("overtime_hours", 0))
+
+    lwp_rows = await db.leaves.find(
+        {"org_id": oid, "status": "approved", "leave_type": "lwp", "from_date": {"$regex": f"^{body.month}"}},
+        NO_ID,
+    ).to_list(2000)
+    lop_by_u: dict[str, Decimal] = {}
+    for lv in lwp_rows:
+        uid = lv["user_id"]
+        lop_by_u[uid] = lop_by_u.get(uid, Decimal("0.00")) + D(lv.get("days", 0))
+
+    slips = []
+    for emp in emps:
+        uid = emp["id"]
+        st = structs.get(uid)
+        if not st:
+            mg = money(D(emp.get("monthly_gross", 30000)))
+            basic = money(mg * D("0.50"))
+            hra = money(mg * D("0.25"))
+            special = money(mg - basic - hra)
+            st = {"basic": str(basic), "hra": str(hra), "da": "0.00", "special_allowance": str(special), "other_earnings": "0.00", "epf_applicable": True, "esi_applicable": True, "pt_applicable": True}
+
+        lop_d = body.lop_overrides.get(uid, float(lop_by_u.get(uid, Decimal("0.00"))))
+        ot_h = body.overtime_overrides.get(uid, float(ot_by_u.get(uid, Decimal("0.00"))))
+        calc = compute_employee_payroll_decimal(
+            structure=st,
+            statutory=statutory,
+            lop_days=lop_d,
+            overtime_hours=ot_h,
+            bonus=body.bonuses.get(uid, "0.00"),
+            incentives=body.incentives.get(uid, "0.00"),
+        )
+        slips.append({
+            "user_id": uid,
+            "employee_name": emp.get("name"),
+            "employee_code": emp.get("employee_code"),
+            "department": emp.get("department"),
+            "designation": emp.get("designation"),
+            "month": body.month,
+            **calc,
+        })
+    return statutory, slips
+
+
+@router.post("/payroll/runs/preview")
+async def preview_payroll_run(body: PayrollRunIn, user: dict = Depends(require_roles("hr_admin", "org_admin"))):
+    oid = org_id_of(user)
+    statutory, slips = await _build_payroll_preview_rows(oid, body)
+    total_gross = money(sum((D(s["gross_earnings"]) for s in slips), Decimal("0.00")))
+    total_net = money(sum((D(s["net_pay_str"]) for s in slips), Decimal("0.00")))
+    return {
+        "month": body.month,
+        "employee_count": len(slips),
+        "total_gross": str(total_gross),
+        "total_net": str(total_net),
+        "compliance_notice": statutory.get("compliance_notice"),
+        "slips": slips,
+    }
+
+
+@router.post("/payroll/runs/generate")
+async def generate_payroll_run(body: PayrollRunIn, user: dict = Depends(require_roles("hr_admin", "org_admin"))):
+    oid = org_id_of(user)
+    existing_run = await db.payroll_runs.find_one({"org_id": oid, "month": body.month}, NO_ID)
+    if existing_run:
+        if existing_run.get("locked"):
+            raise HTTPException(409, f"Payroll period {body.month} is locked and cannot be regenerated")
+        raise HTTPException(409, f"Payroll run for {body.month} already exists (duplicate payroll prevented)")
+
+    statutory, slips = await _build_payroll_preview_rows(oid, body)
+    total_gross = money(sum((D(s["gross_earnings"]) for s in slips), Decimal("0.00")))
+    total_net = money(sum((D(s["net_pay_str"]) for s in slips), Decimal("0.00")))
+
+    run_id = new_id()
+    run_doc = {
+        "id": run_id,
+        "org_id": oid,
+        "month": body.month,
+        "status": "draft",
+        "locked": False,
+        "published": False,
+        "employee_count": len(slips),
+        "total_gross": str(total_gross),
+        "total_net": str(total_net),
+        "statutory_snapshot": statutory,
+        "generated_by": user["id"],
+        "created_at": now_utc().isoformat(),
+    }
+    try:
+        await db.payroll_runs.insert_one(dict(run_doc))
+    except DuplicateKeyError:
+        raise HTTPException(409, f"Duplicate payroll run for {body.month}")
+
+    for s in slips:
+        slip_doc = {
+            "id": new_id(),
+            "org_id": oid,
+            "run_id": run_id,
+            "published": False,
+            "status": "draft",
+            "created_at": now_utc().isoformat(),
+            **s,
+        }
+        await db.payslips.replace_one({"org_id": oid, "user_id": s["user_id"], "month": body.month}, slip_doc, upsert=True)
+
+    await record_audit(oid, user["id"], "payroll_generate", "payroll_run", run_id, after={"month": body.month, "count": len(slips), "total_net": str(total_net)})
+    return {**run_doc, "slips_generated": len(slips)}
+
+
+@router.post("/payroll/runs/{run_id}/approve")
+async def approve_payroll_run(run_id: str, user: dict = Depends(require_roles("org_admin", "principal", "hr_admin"))):
+    oid = org_id_of(user)
+    run = await db.payroll_runs.find_one({"id": run_id, "org_id": oid}, NO_ID)
+    if not run:
+        raise HTTPException(404, "Payroll run not found")
+    if run.get("locked"):
+        raise HTTPException(409, "Payroll run is already locked")
+    await db.payroll_runs.update_one({"id": run_id, "org_id": oid}, {"$set": {"status": "approved", "approved_by": user["id"], "approved_at": now_utc().isoformat()}})
+    await record_audit(oid, user["id"], "payroll_approve", "payroll_run", run_id)
+    return {"ok": True, "id": run_id, "status": "approved"}
+
+
+@router.post("/payroll/runs/{run_id}/publish")
+async def publish_payroll_run(run_id: str, user: dict = Depends(require_roles("org_admin", "hr_admin"))):
+    oid = org_id_of(user)
+    run = await db.payroll_runs.find_one({"id": run_id, "org_id": oid}, NO_ID)
+    if not run:
+        raise HTTPException(404, "Payroll run not found")
+    if run.get("status") not in ("approved", "published"):
+        raise HTTPException(400, "Payroll run must be approved before publication")
+    await db.payroll_runs.update_one({"id": run_id, "org_id": oid}, {"$set": {"status": "published", "published": True, "published_by": user["id"], "published_at": now_utc().isoformat()}})
+    await db.payslips.update_many({"org_id": oid, "run_id": run_id}, {"$set": {"published": True, "status": "published"}})
+    await record_audit(oid, user["id"], "payroll_publish", "payroll_run", run_id)
+    return {"ok": True, "id": run_id, "status": "published"}
+
+
+@router.post("/payroll/runs/{run_id}/lock")
+async def lock_payroll_run(run_id: str, user: dict = Depends(require_roles("org_admin", "hr_admin"))):
+    oid = org_id_of(user)
+    run = await db.payroll_runs.find_one({"id": run_id, "org_id": oid}, NO_ID)
+    if not run:
+        raise HTTPException(404, "Payroll run not found")
+    await db.payroll_runs.update_one({"id": run_id, "org_id": oid}, {"$set": {"locked": True, "locked_by": user["id"], "locked_at": now_utc().isoformat()}})
+    await record_audit(oid, user["id"], "payroll_lock", "payroll_run", run_id)
+    return {"ok": True, "id": run_id, "locked": True}
+
+
+@router.post("/payroll/runs/{run_id}/adjustments")
+async def add_payroll_adjustment(
+    run_id: str,
+    body: PayrollAdjustmentIn,
+    user: dict = Depends(require_roles("hr_admin", "org_admin")),
+):
+    """Formal audited adjustment record for post-lock payroll corrections."""
+    oid = org_id_of(user)
+    run = await db.payroll_runs.find_one({"id": run_id, "org_id": oid}, NO_ID)
+    if not run:
+        raise HTTPException(404, "Payroll run not found")
+    doc = {
+        "id": new_id(),
+        "org_id": oid,
+        "run_id": run_id,
+        "month": run["month"],
+        "user_id": body.user_id,
+        "amount_delta": str(money(D(body.amount_delta))),
+        "reason": body.reason.strip(),
+        "created_by": user["id"],
+        "created_at": now_utc().isoformat(),
+    }
+    await db.payroll_adjustments.insert_one(dict(doc))
+    await record_audit(oid, user["id"], "payroll_adjustment", "payroll_adjustment", doc["id"], after=doc)
+    return doc
+
+
+@router.get("/payroll/runs")
+async def list_payroll_runs(user: dict = Depends(require_roles("hr_admin", "org_admin", "principal"))):
+    return await db.payroll_runs.find(org_filter(user), NO_ID).sort("month", -1).to_list(36)
+
+
+@router.get("/payroll/payslips/{slip_id}")
+async def get_single_payslip(slip_id: str, user: dict = Depends(current_user)):
+    oid = org_id_of(user)
+    slip = await db.payslips.find_one({"id": slip_id, "org_id": oid}, NO_ID)
+    if not slip:
+        raise HTTPException(404, "Payslip not found")
+    is_hr = user.get("role") in ("hr_admin", "org_admin")
+    if slip["user_id"] != user["id"] and not is_hr:
+        raise HTTPException(403, "You are not authorised to access another employee's payslip")
+    if not is_hr and not slip.get("published"):
+        raise HTTPException(403, "Payslip is not published yet")
+    return slip
+
+
+@router.get("/payroll/payslips/{slip_id}/pdf")
+async def download_payslip_pdf(slip_id: str, request: Request):
+    user = await resolve_user_or_rt(request, scope="hr_report")
+    oid = org_id_of(user)
+    slip = await db.payslips.find_one({"id": slip_id, "org_id": oid}, NO_ID)
+    if not slip:
+        raise HTTPException(404, "Payslip not found")
+    is_hr = user.get("role") in ("hr_admin", "org_admin")
+    if slip["user_id"] != user["id"] and not is_hr:
+        raise HTTPException(403, "You are not authorised to download another employee's payslip")
+    if not is_hr and not slip.get("published"):
+        raise HTTPException(403, "Payslip is not published yet")
+    org = await db.organisations.find_one({"id": oid}, {"_id": 0, "name": 1}) or {}
+    pdf_bytes = render_payslip_pdf_bytes(slip, org.get("name", "Clock-In"))
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="payslip_{slip.get("employee_code", "emp")}_{slip.get("month", "")}.pdf"'},
+    )
+
+
+# ========================================================================
+# PART G — EXPENSE & REIMBURSEMENT MANAGEMENT
+# ========================================================================
+
+DEFAULT_EXPENSE_CATEGORIES = ["Travel", "Food", "Accommodation", "Fuel", "Medical", "Internet", "Other"]
+
+
+class ClaimSubmitV2In(BaseModel):
+    category: str = Field(..., min_length=2, max_length=60)
+    amount: str
+    date: str = Field(..., pattern=r"^\d{4}-\d{2}-\d{2}$")
+    description: str = Field(..., min_length=3, max_length=500)
+    receipt_path: Optional[str] = None
+
+
+class ClaimDecisionIn(BaseModel):
+    action: Literal["approve", "reject", "mark_reimbursed"]
+    rejection_reason: Optional[str] = None
+
+
+@router.get("/hr/expense-categories")
+async def get_expense_categories(user: dict = Depends(current_user)):
+    oid = org_id_of(user)
+    org = await db.organisations.find_one({"id": oid}, {"_id": 0, "expense_categories": 1}) or {}
+    return org.get("expense_categories") or DEFAULT_EXPENSE_CATEGORIES
+
+
+@router.put("/hr/expense-categories")
+async def update_expense_categories(
+    categories: list[str],
+    user: dict = Depends(require_roles("hr_admin", "org_admin")),
+):
+    oid = org_id_of(user)
+    clean = [c.strip() for c in categories if c.strip()]
+    if not clean:
+        raise HTTPException(400, "At least one expense category is required")
+    await db.organisations.update_one({"id": oid}, {"$set": {"expense_categories": clean}})
+    await record_audit(oid, user["id"], "update_expense_categories", "organisation", oid, after=clean)
+    return {"ok": True, "categories": clean}
+
+
+@router.post("/hr/claims/submit")
+async def submit_claim_v2(body: ClaimSubmitV2In, user: dict = Depends(current_user)):
+    oid = org_id_of(user)
+    amt = money(D(body.amount))
+    if amt <= Decimal("0.00"):
+        raise HTTPException(400, "Claim amount must be greater than zero")
+
+    # Duplicate claim detection
+    dup = await db.claims.find_one(
+        {
+            "org_id": oid,
+            "user_id": user["id"],
+            "category": body.category.strip(),
+            "date": body.date,
+            "amount": float(amt),
+            "status": {"$nin": ["rejected", "cancelled"]},
+        },
+        NO_ID,
+    )
+    if dup:
+        raise HTTPException(409, "Duplicate expense claim detected for the same category, date, and amount")
+
+    doc = {
+        "id": new_id(),
+        "org_id": oid,
+        "user_id": user["id"],
+        "user_name": user.get("name"),
+        "department": user.get("department", "General"),
+        "category": body.category.strip(),
+        "amount": float(amt),
+        "amount_str": str(amt),
+        "date": body.date,
+        "description": body.description.strip(),
+        "receipt_path": body.receipt_path,
+        "status": "pending",
+        "reimbursement_status": "unpaid",
+        "rejection_reason": None,
+        "created_at": now_utc().isoformat(),
+    }
+    await db.claims.insert_one(dict(doc))
+    await record_audit(oid, user["id"], "submit_expense_claim", "claim", doc["id"], after={"category": doc["category"], "amount": str(amt)})
+    return doc
+
+
+@router.post("/hr/claims/{claim_id}/decision")
+async def decide_claim_v2(
+    claim_id: str,
+    body: ClaimDecisionIn,
+    user: dict = Depends(require_roles("hod", "manager", "hr_admin", "org_admin", "principal")),
+):
+    oid = org_id_of(user)
+    claim = await db.claims.find_one({"id": claim_id, "org_id": oid}, NO_ID)
+    if not claim:
+        raise HTTPException(404, "Expense claim not found")
+    if user.get("role") == "hod" and claim.get("department") != user.get("department"):
+        raise HTTPException(403, "HOD can only decide claims within their own department")
+    if claim["user_id"] == user["id"]:
+        raise HTTPException(403, "Self-approval of expense claims is prohibited")
+    if body.action == "reject" and not (body.rejection_reason or "").strip():
+        raise HTTPException(400, "rejection_reason is required when rejecting a claim")
+
+    upd: dict[str, Any] = {"decided_by": user["id"], "decided_at": now_utc().isoformat()}
+    if body.action == "approve":
+        upd["status"] = "approved"
+    elif body.action == "reject":
+        upd["status"] = "rejected"
+        upd["rejection_reason"] = body.rejection_reason.strip()
+    elif body.action == "mark_reimbursed":
+        if user.get("role") not in ("hr_admin", "org_admin"):
+            raise HTTPException(403, "Only HR or Organisation Admin can mark claims reimbursed")
+        if claim.get("status") != "approved":
+            raise HTTPException(400, "Claim must be approved before marking reimbursed")
+        upd["status"] = "paid"
+        upd["reimbursement_status"] = "reimbursed_recorded"
+
+    await db.claims.update_one({"id": claim_id, "org_id": oid}, {"$set": upd})
+    await record_audit(oid, user["id"], f"claim_{body.action}", "claim", claim_id, after=upd)
+    return {"ok": True, "id": claim_id, **upd}
+
+
+@router.get("/hr/claims/monthly-report")
+async def monthly_expense_report(
+    month: str = Query(..., pattern=r"^\d{4}-\d{2}$"),
+    user: dict = Depends(require_roles("hr_admin", "org_admin", "principal", "hod")),
+):
+    oid = org_id_of(user)
+    q: dict[str, Any] = {"org_id": oid, "date": {"$regex": f"^{month}"}}
+    if user.get("role") == "hod":
+        q["department"] = user.get("department")
+    rows = await db.claims.find(q, NO_ID).to_list(2000)
+    by_cat: dict[str, Decimal] = {}
+    total = Decimal("0.00")
+    for r in rows:
+        amt = D(r.get("amount", 0))
+        cat = r.get("category", "Other")
+        by_cat[cat] = by_cat.get(cat, Decimal("0.00")) + amt
+        total += amt
+    return {
+        "month": month,
+        "count": len(rows),
+        "total_amount": str(money(total)),
+        "by_category": {k: str(money(v)) for k, v in by_cat.items()},
+    }
+
+
+# ========================================================================
+# PARTS J & K — HR WORKFORCE SUMMARY & UNIFIED ORG-ISOLATED EXPORTS
+# ========================================================================
+
+
+@router.get("/hr/workforce-summary")
+async def hr_workforce_summary(user: dict = Depends(require_roles("hr_admin", "org_admin", "principal"))):
+    oid = org_id_of(user)
+    total = await db.users.count_documents({"org_id": oid, "role": {"$ne": "super_admin"}})
+    active = await db.users.count_documents({"org_id": oid, "active": True, "role": {"$ne": "super_admin"}})
+    inactive = max(0, total - active)
+    probation = await db.users.count_documents({"org_id": oid, "employment_status": "probation"})
+    exited = await db.users.count_documents({"org_id": oid, "employment_status": "exited"})
+    pending_leaves = await db.leaves.count_documents({"org_id": oid, "status": {"$in": ["pending", "pending_hod", "pending_hr", "pending_principal"]}})
+    pending_claims = await db.claims.count_documents({"org_id": oid, "status": "pending"})
+    pending_ext = await db.extended_requests.count_documents({"org_id": oid, "status": "pending"})
+    latest_run = await db.payroll_runs.find({"org_id": oid}, NO_ID).sort("month", -1).limit(1).to_list(1)
+    return {
+        "total_employees": total,
+        "active_employees": active,
+        "inactive_employees": inactive,
+        "probation_count": probation,
+        "exited_count": exited,
+        "pending_approvals": {
+            "leaves": pending_leaves,
+            "claims": pending_claims,
+            "extended_requests": pending_ext,
+            "total": pending_leaves + pending_claims + pending_ext,
+        },
+        "latest_payroll_run": latest_run[0] if latest_run else None,
+    }
+
+
+@router.get("/reports/export/{report_type}")
+async def unified_report_export(
+    report_type: Literal["employees", "leave_balances", "payroll_register", "claims", "rosters", "overtime"],
+    request: Request,
+    month: Optional[str] = None,
+):
+    user = await resolve_user_or_rt(request, scope="hr_report")
+    if user.get("role") not in ("hr_admin", "org_admin", "principal", "hod"):
+        raise HTTPException(403, "Not authorised to export reports")
+    oid = org_id_of(user)
+    if report_type == "payroll_register" and user.get("role") not in ("hr_admin", "org_admin"):
+        raise HTTPException(403, "Only HR or Organisation Admin can export payroll registers")
+
+    month_prefix = month or date.today().strftime("%Y-%m")
+    buf = io.StringIO()
+    w = csv.writer(buf)
+
+    if report_type == "employees":
+        q: dict[str, Any] = {"org_id": oid, "role": {"$ne": "super_admin"}}
+        if user.get("role") == "hod":
+            q["department"] = user.get("department")
+        w.writerow(["Employee Code", "Name", "Email", "Department", "Designation", "Role", "Status", "Joining Date"])
+        for u in await db.users.find(q, NO_ID).sort("name", 1).to_list(2000):
+            w.writerow([u.get("employee_code"), u.get("name"), u.get("email"), u.get("department"), u.get("designation"), u.get("role"), u.get("employment_status", "active" if u.get("active", True) else "inactive"), u.get("joining_date")])
+    elif report_type == "leave_balances":
+        q = {"org_id": oid, "active": True, "role": {"$ne": "super_admin"}}
+        if user.get("role") == "hod":
+            q["department"] = user.get("department")
+        w.writerow(["Employee Code", "Name", "Department", "Casual", "Sick", "Earned"])
+        for u in await db.users.find(q, NO_ID).to_list(2000):
+            b = u.get("leave_balance") or {}
+            w.writerow([u.get("employee_code"), u.get("name"), u.get("department"), b.get("casual", 0), b.get("sick", 0), b.get("earned", 0)])
+    elif report_type == "payroll_register":
+        w.writerow(["Month", "Employee Code", "Name", "Department", "Payable Days", "LOP Days", "Gross", "Deductions", "Net Pay", "Published"])
+        for s in await db.payslips.find({"org_id": oid, "month": month_prefix}, NO_ID).to_list(2000):
+            w.writerow([s.get("month"), s.get("employee_code"), s.get("employee_name"), s.get("department"), s.get("payable_days", 30), s.get("lop_days", 0), s.get("gross_earnings", s.get("gross_pay", 0)), s.get("total_deductions", 0), s.get("net_pay_str", s.get("net_pay", 0)), s.get("published", False)])
+    elif report_type == "claims":
+        q = {"org_id": oid, "date": {"$regex": f"^{month_prefix}"}}
+        if user.get("role") == "hod":
+            q["department"] = user.get("department")
+        w.writerow(["Date", "Employee", "Department", "Category", "Amount", "Status", "Reimbursement"])
+        for c in await db.claims.find(q, NO_ID).to_list(2000):
+            w.writerow([c.get("date"), c.get("user_name"), c.get("department"), c.get("category"), c.get("amount"), c.get("status"), c.get("reimbursement_status", "")])
+    elif report_type == "rosters":
+        q = {"org_id": oid}
+        if user.get("role") == "hod":
+            q["department"] = user.get("department")
+        w.writerow(["Scope", "Department", "User ID", "Shift Name", "Effective From", "Effective To"])
+        for r in await db.rosters.find(q, NO_ID).to_list(1000):
+            w.writerow([r.get("scope"), r.get("department"), r.get("user_id") or "", r.get("shift_name"), r.get("effective_from"), r.get("effective_to") or ""])
+    elif report_type == "overtime":
+        w.writerow(["Date", "User ID", "Status", "Hours", "Overtime Hours"])
+        for a in await db.attendance.find({"org_id": oid, "date": {"$regex": f"^{month_prefix}"}, "overtime_hours": {"$gt": 0}}, NO_ID).to_list(5000):
+            w.writerow([a.get("date"), a.get("user_id"), a.get("status"), a.get("hours", 0), a.get("overtime_hours", 0)])
+
+    return Response(
+        content=buf.getvalue(),
+        media_type="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="clockin_{report_type}_{month_prefix}.csv"'},
+    )
