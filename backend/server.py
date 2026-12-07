@@ -163,16 +163,7 @@ def verify_pw(pw: str, hashed: Optional[str]) -> bool:
         return False
 
 
-def make_token(user: dict) -> str:
-    n = now_utc()
-    return jwt.encode({"sub": user["id"], "role": user["role"], "iat": n, "exp": n + timedelta(days=TOKEN_DAYS)}, JWT_SECRET, algorithm=JWT_ALG)
-
-
-def public_user(u: dict, admin: bool = False) -> dict:
-    hidden = ("password_hash", "_id") if admin else ("password_hash", "_id", "activation_code")
-    out = {k: v for k, v in u.items() if k not in hidden}
-    out["has_password"] = bool(u.get("password_hash"))
-    return out
+# make_token and public_user are imported from core.py (single source of truth with token_version & roles)
 
 
 def haversine_m(lat1, lng1, lat2, lng2) -> float:

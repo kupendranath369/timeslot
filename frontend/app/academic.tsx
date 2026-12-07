@@ -30,7 +30,7 @@ const OD_CATEGORIES = [
 ];
 
 export default function AcademicPortal() {
-  const { user } = useAuth();
+  const { user, ready } = useAuth();
   const { colors } = useTheme();
   const insets = useSafeAreaInsets();
   const toast = useToast();
@@ -81,6 +81,95 @@ export default function AcademicPortal() {
     enabled: !!user && eduOn,
   });
 
+  const [calTitle, setCalTitle] = useState("");
+  const [calDate, setCalDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [calType, setCalType] = useState<"academic_event" | "university_holiday" | "exam_date" | "workshop_conference">("academic_event");
+  const [exName, setExName] = useState("");
+  const [exDate, setExDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [exSession, setExSession] = useState<"morning" | "afternoon">("morning");
+  const [exRoom, setExRoom] = useState("");
+  const [ttSub, setTtSub] = useState("");
+  const [ttCode, setTtCode] = useState("");
+  const [ttRoom, setTtRoom] = useState("LH-101");
+  const [ttDay, setTtDay] = useState<"mon" | "tue" | "wed" | "thu" | "fri" | "sat">("mon");
+  const [ttStart, setTtStart] = useState("09:00");
+  const [ttEnd, setTtEnd] = useState("10:00");
+
+  const addTtSlot = useMutation({
+    mutationFn: () =>
+      api("/edu/timetable", {
+        method: "POST",
+        body: {
+          academic_year: "2026-27",
+          semester: "Odd",
+          department: user?.department || "General",
+          programme: "B.Tech",
+          subject: ttSub.trim(),
+          subject_code: ttCode.trim() || "SUB101",
+          faculty_id: user?.id,
+          classroom: ttRoom.trim() || "LH-101",
+          section: "A",
+          day_of_week: ttDay,
+          period_number: 1,
+          start_time: ttStart,
+          end_time: ttEnd,
+          session_type: "theory",
+        },
+      }),
+    onSuccess: () => {
+      setTtSub("");
+      setTtCode("");
+      qc.invalidateQueries({ queryKey: ["edu-tt"] });
+      qc.invalidateQueries({ queryKey: ["edu-wl"] });
+      toast("Timetable slot added");
+    },
+    onError: (e: any) => toast(e.message ?? "Conflict or invalid timetable slot", "error"),
+  });
+
+  const addExamDuty = useMutation({
+    mutationFn: () =>
+      api("/edu/exam-duties", {
+        method: "POST",
+        body: {
+          exam_name: exName.trim(),
+          exam_date: exDate,
+          session: exSession,
+          duty_role: "invigilation",
+          faculty_id: user?.id,
+          department: user?.department || "General",
+          room: exRoom.trim() || "LH-101",
+        },
+      }),
+    onSuccess: () => {
+      setExName("");
+      setExRoom("");
+      qc.invalidateQueries({ queryKey: ["edu-exams"] });
+      toast("Examination duty assigned");
+    },
+    onError: (e: any) => toast(e.message ?? "Could not assign exam duty", "error"),
+  });
+
+  const addCalEvent = useMutation({
+    mutationFn: () =>
+      api("/edu/calendar", {
+        method: "POST",
+        body: {
+          academic_year: "2026-27",
+          semester: "Odd",
+          title: calTitle.trim(),
+          event_type: calType,
+          from_date: calDate,
+          to_date: calDate,
+        },
+      }),
+    onSuccess: () => {
+      setCalTitle("");
+      qc.invalidateQueries({ queryKey: ["edu-cal"] });
+      toast("Academic calendar event saved");
+    },
+    onError: (e: any) => toast(e.message ?? "Could not save calendar event", "error"),
+  });
+
   const submitOd = useMutation({
     mutationFn: () =>
       api("/edu/on-duty", {
@@ -108,6 +197,7 @@ export default function AcademicPortal() {
     onError: (e: any) => toast(e.message ?? "Action failed", "error"),
   });
 
+  if (!ready) return null;
   if (!user) return <Redirect href="/login" />;
   const isApprover = ["hod", "hr_admin", "org_admin", "principal"].includes(user.role);
 
@@ -157,23 +247,45 @@ export default function AcademicPortal() {
             )}
 
             {tab === "timetable" && (
-              <Card style={{ gap: spacing.sm }}>
-                <T variant="h3">Weekly Faculty Timetable ({(ttQ.data ?? []).length} slots)</T>
-                {(ttQ.data ?? []).length === 0 ? (
-                  <T variant="caption" color="muted">No timetable slots configured yet.</T>
-                ) : (
-                  (ttQ.data ?? []).map((s: any) => (
-                    <View key={s.id} style={[styles.itemRow, { borderBottomColor: colors.divider }]}>
-                      <View style={{ flex: 1 }}>
-                        <T variant="bodyMedium">{s.day_of_week?.toUpperCase()} P{s.period_number} · {s.subject} ({s.subject_code})</T>
-                        <T variant="caption" color="muted">
-                          {s.start_time}–{s.end_time} · {s.session_type} · Room {s.classroom} · Sec {s.section} · {s.faculty_name}
-                        </T>
-                      </View>
+              <View style={{ gap: spacing.lg }}>
+                {isApprover && (
+                  <Card style={{ gap: spacing.sm }}>
+                    <T variant="h3">Add Timetable Slot (Conflict-Checked)</T>
+                    <Field label="Subject" value={ttSub} onChangeText={setTtSub} placeholder="Data Structures" />
+                    <Field label="Subject Code" value={ttCode} onChangeText={setTtCode} placeholder="CS201" />
+                    <Field label="Classroom" value={ttRoom} onChangeText={setTtRoom} placeholder="LH-101" />
+                    <View style={styles.rowWrap}>
+                      {(["mon", "tue", "wed", "thu", "fri", "sat"] as const).map((d) => (
+                        <Pressable key={d} onPress={() => setTtDay(d)} style={[styles.pill, { backgroundColor: ttDay === d ? colors.brandPrimary : colors.surfaceSecondary }]}>
+                          <T variant="caption" color={ttDay === d ? "#FFFFFF" : "onSurface"}>{d.toUpperCase()}</T>
+                        </Pressable>
+                      ))}
                     </View>
-                  ))
+                    <View style={{ flexDirection: "row", gap: spacing.sm }}>
+                      <View style={{ flex: 1 }}><Field label="Start (HH:MM)" value={ttStart} onChangeText={setTtStart} /></View>
+                      <View style={{ flex: 1 }}><Field label="End (HH:MM)" value={ttEnd} onChangeText={setTtEnd} /></View>
+                    </View>
+                    <Button small title="Add Period" disabled={ttSub.trim().length < 2} loading={addTtSlot.isPending} onPress={() => addTtSlot.mutate()} />
+                  </Card>
                 )}
-              </Card>
+                <Card style={{ gap: spacing.sm }}>
+                  <T variant="h3">Weekly Faculty Timetable ({(ttQ.data ?? []).length} slots)</T>
+                  {(ttQ.data ?? []).length === 0 ? (
+                    <T variant="caption" color="muted">No timetable slots configured yet.</T>
+                  ) : (
+                    (ttQ.data ?? []).map((s: any) => (
+                      <View key={s.id} style={[styles.itemRow, { borderBottomColor: colors.divider }]}>
+                        <View style={{ flex: 1 }}>
+                          <T variant="bodyMedium">{s.day_of_week?.toUpperCase()} P{s.period_number} · {s.subject} ({s.subject_code})</T>
+                          <T variant="caption" color="muted">
+                            {s.start_time}–{s.end_time} · {s.session_type} · Room {s.classroom} · Sec {s.section} · {s.faculty_name}
+                          </T>
+                        </View>
+                      </View>
+                    ))
+                  )}
+                </Card>
+              </View>
             )}
 
             {tab === "workload" && (
@@ -245,40 +357,80 @@ export default function AcademicPortal() {
             )}
 
             {tab === "exams" && (
-              <Card style={{ gap: spacing.sm }}>
-                <T variant="h3">Assigned Examination Duties</T>
-                {(examQ.data ?? []).length === 0 ? (
-                  <T variant="caption" color="muted">No examination duties assigned.</T>
-                ) : (
-                  (examQ.data ?? []).map((e: any) => (
-                    <View key={e.id} style={[styles.itemRow, { borderBottomColor: colors.divider }]}>
-                      <View style={{ flex: 1 }}>
-                        <T variant="bodyMedium">{e.exam_name} · {e.duty_role}</T>
-                        <T variant="caption" color="muted">{e.exam_date} ({e.session}) · {e.faculty_name} · Room {e.room || "TBD"}</T>
-                      </View>
-                      <StatusBadge status={e.status === "completed" ? "approved" : "pending"} />
+              <View style={{ gap: spacing.lg }}>
+                {isApprover && (
+                  <Card style={{ gap: spacing.sm }}>
+                    <T variant="h3">Assign Examination Duty</T>
+                    <Field label="Examination Name" value={exName} onChangeText={setExName} placeholder="End Semester Dec 2026" />
+                    <Field label="Exam Date (YYYY-MM-DD)" value={exDate} onChangeText={setExDate} />
+                    <Field label="Room" value={exRoom} onChangeText={setExRoom} placeholder="Hall A" />
+                    <View style={styles.rowWrap}>
+                      {(["morning", "afternoon"] as const).map((sess) => (
+                        <Pressable key={sess} onPress={() => setExSession(sess)} style={[styles.pill, { backgroundColor: exSession === sess ? colors.brandPrimary : colors.surfaceSecondary }]}>
+                          <T variant="caption" color={exSession === sess ? "#FFFFFF" : "onSurface"}>{sess.toUpperCase()}</T>
+                        </Pressable>
+                      ))}
                     </View>
-                  ))
+                    <Button small title="Assign Duty" disabled={exName.trim().length < 2} loading={addExamDuty.isPending} onPress={() => addExamDuty.mutate()} />
+                  </Card>
                 )}
-              </Card>
+                <Card style={{ gap: spacing.sm }}>
+                  <T variant="h3">Assigned Examination Duties</T>
+                  {(examQ.data ?? []).length === 0 ? (
+                    <T variant="caption" color="muted">No examination duties assigned.</T>
+                  ) : (
+                    (examQ.data ?? []).map((e: any) => (
+                      <View key={e.id} style={[styles.itemRow, { borderBottomColor: colors.divider }]}>
+                        <View style={{ flex: 1 }}>
+                          <T variant="bodyMedium">{e.exam_name} · {e.duty_role}</T>
+                          <T variant="caption" color="muted">{e.exam_date} ({e.session}) · {e.faculty_name} · Room {e.room || "TBD"}</T>
+                        </View>
+                        <StatusBadge status={e.status === "completed" ? "approved" : "pending"} />
+                      </View>
+                    ))
+                  )}
+                </Card>
+              </View>
             )}
 
             {tab === "calendar" && (
-              <Card style={{ gap: spacing.sm }}>
-                <T variant="h3">Academic Calendar</T>
-                {(calQ.data ?? []).length === 0 ? (
-                  <T variant="caption" color="muted">No academic calendar events scheduled.</T>
-                ) : (
-                  (calQ.data ?? []).map((ev: any) => (
-                    <View key={ev.id} style={[styles.itemRow, { borderBottomColor: colors.divider }]}>
-                      <View style={{ flex: 1 }}>
-                        <T variant="bodyMedium">{ev.title}</T>
-                        <T variant="caption" color="muted">{ev.from_date} → {ev.to_date} · {ev.event_type} · {ev.academic_year}</T>
-                      </View>
+              <View style={{ gap: spacing.lg }}>
+                {isApprover && (
+                  <Card style={{ gap: spacing.sm }}>
+                    <T variant="h3">Add Academic Calendar Event</T>
+                    <Field label="Event Title" value={calTitle} onChangeText={setCalTitle} placeholder="University Convocation Holiday" />
+                    <Field label="Date (YYYY-MM-DD)" value={calDate} onChangeText={setCalDate} />
+                    <View style={styles.rowWrap}>
+                      {([
+                        ["academic_event", "Academic Event"],
+                        ["university_holiday", "University Holiday"],
+                        ["exam_date", "Exam Date"],
+                        ["workshop_conference", "Workshop"],
+                      ] as const).map(([k, lbl]) => (
+                        <Pressable key={k} onPress={() => setCalType(k)} style={[styles.pill, { backgroundColor: calType === k ? colors.brandPrimary : colors.surfaceSecondary }]}>
+                          <T variant="caption" color={calType === k ? "#FFFFFF" : "onSurface"}>{lbl}</T>
+                        </Pressable>
+                      ))}
                     </View>
-                  ))
+                    <Button small title="Add Calendar Event" disabled={calTitle.trim().length < 2} loading={addCalEvent.isPending} onPress={() => addCalEvent.mutate()} />
+                  </Card>
                 )}
-              </Card>
+                <Card style={{ gap: spacing.sm }}>
+                  <T variant="h3">Academic Calendar</T>
+                  {(calQ.data ?? []).length === 0 ? (
+                    <T variant="caption" color="muted">No academic calendar events scheduled.</T>
+                  ) : (
+                    (calQ.data ?? []).map((ev: any) => (
+                      <View key={ev.id} style={[styles.itemRow, { borderBottomColor: colors.divider }]}>
+                        <View style={{ flex: 1 }}>
+                          <T variant="bodyMedium">{ev.title}</T>
+                          <T variant="caption" color="muted">{ev.from_date} → {ev.to_date} · {ev.event_type} · {ev.academic_year}</T>
+                        </View>
+                      </View>
+                    ))
+                  )}
+                </Card>
+              </View>
             )}
           </>
         )}

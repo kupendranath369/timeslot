@@ -28,7 +28,7 @@ const METHOD_LABELS: { key: string; label: string; desc: string }[] = [
 ];
 
 export default function OrgAdminPortal() {
-  const { user } = useAuth();
+  const { user, ready } = useAuth();
   const { colors } = useTheme();
   const insets = useSafeAreaInsets();
   const qc = useQueryClient();
@@ -56,7 +56,7 @@ export default function OrgAdminPortal() {
 
   // Geofence form
   const [gfName, setGfName] = useState("");
-  const [gfBuilding, setGfBuilding] = useState("Main Block");
+  const [gfBuilding] = useState("Main Block");
   const [gfType, setGfType] = useState<"circle" | "polygon">("circle");
   const [gfScope, setGfScope] = useState<"branch" | "department" | "employee" | "temporary" | "on_duty">("branch");
   const [gfLat, setGfLat] = useState("12.9352");
@@ -277,13 +277,25 @@ export default function OrgAdminPortal() {
     onError: (e: any) => toast(e.message ?? "Could not generate payroll", "error"),
   });
   const payrollRunAction = useMutation({
-    mutationFn: ({ id, act }: { id: string; act: "approve" | "publish" | "lock" }) =>
-      api(`/payroll/runs/${id}/${act}`, { method: "POST" }),
+    mutationFn: ({ id, act, demo }: { id: string; act: "approve" | "publish" | "lock"; demo?: boolean }) =>
+      api(`/payroll/runs/${id}/${act}${demo ? "?demo_mode=true" : ""}`, { method: "POST" }),
     onSuccess: (_res, vars) => {
       qc.invalidateQueries({ queryKey: ["hr-payroll-runs"] });
       toast(`Payroll run ${vars.act}d`);
     },
     onError: (e: any) => toast(e.message ?? "Payroll action failed", "error"),
+  });
+  const validateStatutory = useMutation({
+    mutationFn: () =>
+      api("/payroll/statutory-config/validate", {
+        method: "POST",
+        body: { reviewer_notes: "Reviewed and authorised by Organisation Admin" },
+      }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["hr-stat-cfg"] });
+      toast("Statutory configuration marked as reviewed & validated");
+    },
+    onError: (e: any) => toast(e.message ?? "Validation failed", "error"),
   });
   const runAccrual = useMutation({
     mutationFn: () => api(`/hr/leave-policies/accrue?month=${payMonth}`, { method: "POST" }),
@@ -393,6 +405,7 @@ export default function OrgAdminPortal() {
     },
   });
 
+  if (!ready) return null;
   if (!user) return <Redirect href="/login" />;
   if (!allowed) return <Redirect href="/(tabs)" />;
 
@@ -789,12 +802,15 @@ export default function OrgAdminPortal() {
             <Card style={{ gap: spacing.md }}>
               <T variant="h3">Configurable Indian Payroll &amp; Leave Accrual</T>
               <T variant="caption" color="muted">
-                EPF {statCfgQ.data?.epf_employee_pct ?? "12.00"}% (ceiling ₹{statCfgQ.data?.epf_wage_ceiling ?? "15000.00"}) · ESI {statCfgQ.data?.esi_employee_pct ?? "0.75"}% (ceiling ₹{statCfgQ.data?.esi_wage_ceiling ?? "21000.00"}) · OT {statCfgQ.data?.overtime_hourly_multiplier ?? "1.50"}x. Validate configured statutory rates against applicable Indian regulations before production use.
+                EPF {statCfgQ.data?.epf_employee_pct ?? "12.00"}% (ceiling ₹{statCfgQ.data?.epf_wage_ceiling ?? "15000.00"}) · ESI {statCfgQ.data?.esi_employee_pct ?? "0.75"}% (ceiling ₹{statCfgQ.data?.esi_wage_ceiling ?? "21000.00"}) · OT {statCfgQ.data?.overtime_hourly_multiplier ?? "1.50"}x · Statutory Status: {statCfgQ.data?.statutory_validated ? "VALIDATED" : "UNVALIDATED (Demo Publish Only)"}
               </T>
               <Field label="Payroll / Accrual Month (YYYY-MM)" value={payMonth} onChangeText={setPayMonth} placeholder="2026-12" />
               <View style={styles.navRow}>
                 <Button small title="Generate Draft Payroll" icon="calculator-outline" loading={genPayroll.isPending} onPress={() => genPayroll.mutate()} />
                 <Button small variant="secondary" title="Run Monthly Leave Accrual" icon="calendar-outline" loading={runAccrual.isPending} onPress={() => runAccrual.mutate()} />
+                {!statCfgQ.data?.statutory_validated && (
+                  <Button small variant="secondary" title="Authorise Statutory Config" icon="shield-checkmark-outline" loading={validateStatutory.isPending} onPress={() => validateStatutory.mutate()} />
+                )}
               </View>
               {(payrollRunsQ.data ?? []).map((run: any) => (
                 <View key={run.id} style={[styles.toggleRow, { borderBottomColor: colors.divider, flexWrap: "wrap", gap: spacing.xs }]}>
@@ -809,7 +825,10 @@ export default function OrgAdminPortal() {
                       <Button small variant="secondary" title="Approve" onPress={() => payrollRunAction.mutate({ id: run.id, act: "approve" })} />
                     )}
                     {run.status === "approved" && (
-                      <Button small title="Publish" onPress={() => payrollRunAction.mutate({ id: run.id, act: "publish" })} />
+                      <>
+                        <Button small title="Publish" onPress={() => payrollRunAction.mutate({ id: run.id, act: "publish" })} />
+                        <Button small variant="secondary" title="Publish (Demo)" onPress={() => payrollRunAction.mutate({ id: run.id, act: "publish", demo: true })} />
+                      </>
                     )}
                     {!run.locked && (
                       <Button small variant="danger" title="Lock" onPress={() => payrollRunAction.mutate({ id: run.id, act: "lock" })} />

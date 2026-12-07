@@ -443,6 +443,31 @@ async def get_statutory_config(user: dict = Depends(require_roles("hr_admin", "o
     return {**DEFAULT_STATUTORY_CONFIG, **(org.get("payroll_statutory_config") or {})}
 
 
+class StatutoryValidateIn(BaseModel):
+    reviewer_notes: str = Field(..., min_length=5, max_length=500)
+
+
+@router.post("/payroll/statutory-config/validate")
+async def validate_statutory_config(
+    body: StatutoryValidateIn,
+    user: dict = Depends(require_roles("org_admin", "hr_admin")),
+):
+    """Authorised sign-off confirming statutory payroll rates have been professionally reviewed."""
+    oid = org_id_of(user)
+    org = await db.organisations.find_one({"id": oid}, NO_ID) or {}
+    cfg = {
+        **DEFAULT_STATUTORY_CONFIG,
+        **(org.get("payroll_statutory_config") or {}),
+        "statutory_validated": True,
+        "validated_by": user["id"],
+        "validated_at": now_utc().isoformat(),
+        "reviewer_notes": body.reviewer_notes.strip(),
+    }
+    await db.organisations.update_one({"id": oid}, {"$set": {"payroll_statutory_config": cfg}})
+    await record_audit(oid, user["id"], "validate_statutory_config", "payroll_config", oid, after={"statutory_validated": True, "reviewer_notes": body.reviewer_notes.strip()})
+    return {"ok": True, "statutory_config": cfg}
+
+
 @router.put("/payroll/statutory-config")
 async def update_statutory_config(
     body: StatutoryConfigIn,
@@ -638,17 +663,32 @@ async def approve_payroll_run(run_id: str, user: dict = Depends(require_roles("o
 
 
 @router.post("/payroll/runs/{run_id}/publish")
-async def publish_payroll_run(run_id: str, user: dict = Depends(require_roles("org_admin", "hr_admin"))):
+async def publish_payroll_run(
+    run_id: str,
+    demo_mode: bool = Query(default=False),
+    user: dict = Depends(require_roles("org_admin", "hr_admin")),
+):
     oid = org_id_of(user)
     run = await db.payroll_runs.find_one({"id": run_id, "org_id": oid}, NO_ID)
     if not run:
         raise HTTPException(404, "Payroll run not found")
     if run.get("status") not in ("approved", "published"):
         raise HTTPException(400, "Payroll run must be approved before publication")
-    await db.payroll_runs.update_one({"id": run_id, "org_id": oid}, {"$set": {"status": "published", "published": True, "published_by": user["id"], "published_at": now_utc().isoformat()}})
-    await db.payslips.update_many({"org_id": oid, "run_id": run_id}, {"$set": {"published": True, "status": "published"}})
-    await record_audit(oid, user["id"], "payroll_publish", "payroll_run", run_id)
-    return {"ok": True, "id": run_id, "status": "published"}
+    # Part E: Enforce statutory validation gate for real payroll publication (allow synthetic demo_mode separately)
+    org = await db.organisations.find_one({"id": oid}, {"_id": 0, "payroll_statutory_config": 1}) or {}
+    stat_cfg = org.get("payroll_statutory_config") or {}
+    if not demo_mode and not stat_cfg.get("statutory_validated", False):
+        raise HTTPException(
+            400,
+            "Real payroll publication is blocked until statutory payroll configuration is professionally reviewed and validated (or pass demo_mode=true for synthetic demonstration).",
+        )
+    await db.payroll_runs.update_one(
+        {"id": run_id, "org_id": oid},
+        {"$set": {"status": "published", "published": True, "demo_mode": demo_mode, "published_by": user["id"], "published_at": now_utc().isoformat()}},
+    )
+    await db.payslips.update_many({"org_id": oid, "run_id": run_id}, {"$set": {"published": True, "status": "published", "demo_mode": demo_mode}})
+    await record_audit(oid, user["id"], "payroll_publish", "payroll_run", run_id, meta={"demo_mode": demo_mode})
+    return {"ok": True, "id": run_id, "status": "published", "demo_mode": demo_mode}
 
 
 @router.post("/payroll/runs/{run_id}/lock")

@@ -23,7 +23,7 @@ import {
 } from "@/src/components/ui";
 import { fmtDay, fmtHours, fmtTime } from "@/src/format";
 import { usesNativeTabs } from "@/src/navigation";
-import { radius, spacing, ThemeColors, useTheme } from "@/src/theme";
+import { radius, spacing, useTheme } from "@/src/theme";
 
 import { useDashboard } from "@/src/hooks";
 

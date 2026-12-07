@@ -618,25 +618,53 @@ async def decide_edu_on_duty(
     )
 
     synced_dates = []
+    preserved_dates = []
     if new_status == "approved":
         cur = date.fromisoformat(item["from_date"])
         end = date.fromisoformat(item["to_date"])
         while cur <= end:
             if cur.weekday() < 6:
                 d_iso = cur.isoformat()
-                await db.attendance.update_one(
-                    {"org_id": oid, "user_id": item["user_id"], "date": d_iso},
-                    {
-                        "$set": {"status": "on_duty", "mode": "on_duty", "on_duty_id": od_id, "workplace": item["location"], "hours": 8.0},
-                        "$setOnInsert": {"id": new_id(), "regularized": False},
-                    },
-                    upsert=True,
-                )
-                synced_dates.append(d_iso)
+                existing_att = await db.attendance.find_one({"org_id": oid, "user_id": item["user_id"], "date": d_iso}, NO_ID)
+                if existing_att and (existing_att.get("punch_in") or existing_att.get("punch_out")):
+                    # Never overwrite existing clock-in/out records or working hours!
+                    await db.attendance.update_one(
+                        {"org_id": oid, "user_id": item["user_id"], "date": d_iso},
+                        {"$set": {"on_duty_approved": True, "on_duty_id": od_id, "on_duty_location": item["location"]}},
+                    )
+                    preserved_dates.append(d_iso)
+                else:
+                    await db.attendance.update_one(
+                        {"org_id": oid, "user_id": item["user_id"], "date": d_iso},
+                        {
+                            "$set": {"status": "on_duty", "mode": "on_duty", "on_duty_id": od_id, "on_duty_auto_created": True, "workplace": item["location"], "hours": 8.0},
+                            "$setOnInsert": {"id": new_id(), "regularized": False},
+                        },
+                        upsert=True,
+                    )
+                    synced_dates.append(d_iso)
             cur += timedelta(days=1)
 
-    await record_audit(oid, user["id"], f"edu_on_duty_{new_status}", "edu_on_duty", od_id, after={"status": new_status, "synced_dates": synced_dates})
-    return {"ok": True, "id": od_id, "status": new_status, "attendance_synced_dates": synced_dates}
+    await record_audit(oid, user["id"], f"edu_on_duty_{new_status}", "edu_on_duty", od_id, after={"status": new_status, "synced_dates": synced_dates, "preserved_dates": preserved_dates})
+    return {"ok": True, "id": od_id, "status": new_status, "attendance_synced_dates": synced_dates, "preserved_existing_punch_dates": preserved_dates}
+
+
+@router.post("/edu/on-duty/{od_id}/cancel")
+async def cancel_edu_on_duty(od_id: str, user: dict = Depends(current_user)):
+    """Cancel on-duty and clean up only auto-created on-duty attendance placeholders (never deleting real punches)."""
+    oid = org_id_of(user)
+    await require_education_mode(oid)
+    item = await db.edu_on_duty.find_one({"id": od_id, "org_id": oid}, NO_ID)
+    if not item:
+        raise HTTPException(404, "On-duty request not found")
+    if item["user_id"] != user["id"] and user.get("role") not in ("hod", "hr_admin", "org_admin", "principal"):
+        raise HTTPException(403, "Not authorised to cancel this on-duty request")
+    await db.edu_on_duty.update_one({"id": od_id, "org_id": oid}, {"$set": {"status": "cancelled", "cancelled_by": user["id"], "cancelled_at": now_utc().isoformat()}})
+    # Remove only auto-created placeholder records without real punches; strip on_duty_approved flag from real punches
+    del_res = await db.attendance.delete_many({"org_id": oid, "on_duty_id": od_id, "on_duty_auto_created": True, "punch_in": None})
+    await db.attendance.update_many({"org_id": oid, "on_duty_id": od_id}, {"$unset": {"on_duty_approved": "", "on_duty_id": "", "on_duty_location": ""}})
+    await record_audit(oid, user["id"], "edu_on_duty_cancelled", "edu_on_duty", od_id, meta={"placeholders_removed": del_res.deleted_count})
+    return {"ok": True, "id": od_id, "status": "cancelled", "placeholders_removed": del_res.deleted_count}
 
 
 # ========================================================================

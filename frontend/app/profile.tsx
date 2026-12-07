@@ -16,26 +16,17 @@ import {
   Card,
   Field,
   IconName,
-  Segmented,
   Sheet,
   T,
 } from "@/src/components/ui";
-import { fmtDate, roleLabel } from "@/src/format";
+import { fmtDate } from "@/src/format";
 import { useDashboard } from "@/src/hooks";
-import {
-  setColorScheme,
-  spacing,
-  THEME_KEY,
-  useTheme,
-  useThemePreference,
-} from "@/src/theme";
+import { spacing, useTheme } from "@/src/theme";
 import { useToast } from "@/src/toast";
-import { storage } from "@/src/utils/storage";
 
 export default function Profile() {
   const { user, logout, refreshUser } = useAuth();
   const { colors } = useTheme();
-  const pref = useThemePreference();
   const insets = useSafeAreaInsets();
   const toast = useToast();
   const qc = useQueryClient();
@@ -335,49 +326,6 @@ export default function Profile() {
         </View>
       </Sheet>
     </View>
-  );
-}
-
-function MenuRow({
-  icon,
-  label,
-  sub,
-  badge,
-  onPress,
-  testID,
-}: {
-  icon: IconName;
-  label: string;
-  sub?: string;
-  badge?: number;
-  onPress: () => void;
-  testID: string;
-}) {
-  const { colors } = useTheme();
-  return (
-    <Pressable
-      testID={testID}
-      onPress={onPress}
-      style={({ pressed }) => [styles.menu, { opacity: pressed ? 0.7 : 1 }]}
-    >
-      <View
-        style={[styles.menuIcon, { backgroundColor: colors.brandTertiary }]}
-      >
-        <Ionicons name={icon} size={18} color={colors.onBrandTertiary} />
-      </View>
-      <View style={{ flex: 1 }}>
-        <T variant="bodyMedium">{label}</T>
-        {sub && <T variant="caption">{sub}</T>}
-      </View>
-      {!!badge && (
-        <View style={[styles.count, { backgroundColor: colors.error }]}>
-          <T variant="caption" color="onError">
-            {badge}
-          </T>
-        </View>
-      )}
-      <Ionicons name="chevron-forward" size={18} color={colors.muted} />
-    </Pressable>
   );
 }
 

@@ -7,7 +7,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useAuth } from "@/src/auth";
 import { NotificationBell } from "@/src/components/NotificationsSheet";
 import { Button, Card, Field, Segmented, T } from "@/src/components/ui";
-import { radius, setColorScheme, spacing, THEME_KEY, useTheme, useThemePreference } from "@/src/theme";
+import { setColorScheme, spacing, THEME_KEY, useTheme, useThemePreference } from "@/src/theme";
 import { useToast } from "@/src/toast";
 import { storage } from "@/src/utils/storage";
 

@@ -31,10 +31,6 @@ export default function Home() {
     queryKey: ["attendance", monthKey],
     queryFn: () => api<any>(`/attendance/month?month=${monthKey}`),
   });
-  const holidaysQ = useQuery({
-    queryKey: ["holidays", dayjs().year()],
-    queryFn: () => api<any[]>(`/holidays?year=${dayjs().year()}`),
-  });
   const [regOpen, setRegOpen] = useState(false);
   const [regDate, setRegDate] = useState<string | undefined>(undefined);
   const [clock, setClock] = useState(dayjs());
@@ -49,18 +45,18 @@ export default function Home() {
   const missedCheckout = (monthQ.data?.logs ?? []).find(
     (l: any) => l.date < todayIso && l.punch_in && !l.punch_out,
   );
-  const nextHoliday = (holidaysQ.data ?? []).find((h: any) => h.date >= todayIso);
-
   const TILES: { label: string; icon: string; color: string; onPress: () => void }[] = [
     { label: "Attendance", icon: "calendar-outline", color: "#1D8A56", onPress: () => router.push("/(tabs)/attendance") },
     { label: "Leave", icon: "leaf-outline", color: "#1D8A56", onPress: () => router.push("/(tabs)/leaves") },
-    { label: "On Duty", icon: "briefcase-outline", color: "#E88C43", onPress: () => { setRegDate(undefined); setRegOpen(true); } },
+    { label: "On Duty", icon: "briefcase-outline", color: "#E88C43", onPress: () => router.push(d?.organisation?.education_mode ? "/academic" : "/(tabs)/attendance") },
     { label: "Performance", icon: "trending-up-outline", color: "#1D8A56", onPress: () => router.push("/(tabs)/performance") },
     { label: "Regularise", icon: "clipboard-outline", color: "#E88C43", onPress: () => { setRegDate(undefined); setRegOpen(true); } },
     { label: "Reports", icon: "bar-chart-outline", color: "#1D8A56", onPress: () => router.push("/(tabs)/attendance") },
     { label: "Payslip", icon: "wallet-outline", color: "#E88C43", onPress: () => router.push("/(tabs)/pay") },
     { label: "Documents", icon: "folder-outline", color: "#1D8A56", onPress: () => router.push("/(tabs)/pay") },
-    { label: "More", icon: "grid-outline", color: "#1D8A56", onPress: () => router.push("/profile") },
+    ...(d?.organisation?.education_mode
+      ? [{ label: "Academic", icon: "school-outline", color: "#2563EB", onPress: () => router.push("/academic") }]
+      : [{ label: "More", icon: "grid-outline", color: "#1D8A56", onPress: () => router.push("/profile") }]),
   ];
 
   return (
