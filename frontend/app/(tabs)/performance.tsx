@@ -24,16 +24,17 @@ export default function PerformanceScreen() {
   });
   const leavesQ = useQuery({
     queryKey: ["leaves"],
-    queryFn: () => api<any[]>("/leaves"),
+    queryFn: () => api<any>("/leaves"),
   });
 
   const stats = monthQ.data?.stats;
   const counts = monthQ.data?.counts ?? {};
-  const bal = dashQ.data?.leave_balance ?? {};
+  const bal = leavesQ.data?.balance ?? dashQ.data?.leave_balance ?? {};
   const totalPaidBalance = Number(((bal.casual ?? 0) + (bal.sick ?? 0) + (bal.earned ?? 0)).toFixed(1));
 
   // Paid leaves taken in the selected month
-  const paidLeavesTaken = (leavesQ.data ?? [])
+  const leaveList: any[] = Array.isArray(leavesQ.data) ? leavesQ.data : (leavesQ.data?.items ?? []);
+  const paidLeavesTaken = leaveList
     .filter((lv) => lv.status === "approved" && (lv.from_date || "").startsWith(month))
     .reduce((sum, lv) => sum + Number(lv.days || 0), 0);
 
