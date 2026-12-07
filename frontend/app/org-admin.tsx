@@ -235,6 +235,23 @@ export default function OrgAdminPortal() {
   const [newDevSecret, setNewDevSecret] = useState<{ id: string; secret: string } | null>(null);
 
   const [payMonth, setPayMonth] = useState(() => new Date().toISOString().slice(0, 7));
+  const indCfgQ = useQuery({
+    queryKey: ["org-ind-cfg"],
+    queryFn: () => api<any>("/org-admin/industry-config"),
+    enabled: allowed,
+  });
+  const updateIndCfg = useMutation({
+    mutationFn: (body: { org_type: string; enabled_modules?: Record<string, boolean> }) =>
+      api("/org-admin/industry-config", { method: "PUT", body }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["org-ind-cfg"] });
+      qc.invalidateQueries({ queryKey: ["org-att-config"] });
+      qc.invalidateQueries({ queryKey: ["org-admin-org"] });
+      toast("Organisation industry configuration saved");
+    },
+    onError: (e: any) => toast(e.message ?? "Could not update industry config", "error"),
+  });
+
   const wfSummaryQ = useQuery({
     queryKey: ["hr-wf-summary"],
     queryFn: () => api<any>("/hr/workforce-summary"),
@@ -432,7 +449,10 @@ export default function OrgAdminPortal() {
               {org?.category} · Joining Code: <T variant="bodyMedium" color="brandSecondary">{org?.joining_code}</T> · Timezone: {org?.timezone}
             </T>
           </View>
-          <View style={{ flexDirection: "row", gap: spacing.xs }}>
+          <View style={{ flexDirection: "row", gap: spacing.xs, flexWrap: "wrap" }}>
+            {eduMode && (
+              <Button title="Academic Portal" small icon="school-outline" onPress={() => router.push("/academic")} />
+            )}
             <Button title="Legacy HR Tools" small variant="secondary" onPress={() => router.push("/admin")} />
             <Button title="Approvals" small variant="secondary" onPress={() => router.push("/approvals")} />
           </View>
@@ -463,6 +483,38 @@ export default function OrgAdminPortal() {
         {/* SECTION 1: ORG & ATTENDANCE METHODS */}
         {section === "policies" && (
           <View style={{ gap: spacing.lg }}>
+            <Card style={{ gap: spacing.sm }}>
+              <T variant="h3">Organisation Industry Type &amp; Recommended Modules</T>
+              <T variant="caption" color="muted">
+                Current type: {indCfgQ.data?.org_type ?? "general_business"} · Recommended: {(indCfgQ.data?.recommended_modules ?? []).join(", ") || "geofencing, payroll"}
+              </T>
+              <View style={styles.navRow}>
+                {[
+                  ["school", "School"],
+                  ["college", "College"],
+                  ["university", "University"],
+                  ["it_company", "IT Company"],
+                  ["manufacturing", "Manufacturing"],
+                  ["hospital", "Hospital"],
+                  ["retail", "Retail"],
+                  ["construction", "Construction"],
+                  ["general_business", "General Business"],
+                  ["other", "Other"],
+                ].map(([key, label]) => {
+                  const active = (indCfgQ.data?.org_type ?? "general_business") === key;
+                  return (
+                    <Pressable
+                      key={key}
+                      onPress={() => updateIndCfg.mutate({ org_type: key })}
+                      style={[styles.navPill, { backgroundColor: active ? colors.brandPrimary : colors.surfaceSecondary }]}
+                    >
+                      <T variant="caption" color={active ? "#FFFFFF" : "onSurface"}>{label}</T>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </Card>
+
             <Card style={{ gap: spacing.md }}>
               <T variant="h3">Attendance Channels &amp; Hardware Mode</T>
               <T variant="caption" color="muted">

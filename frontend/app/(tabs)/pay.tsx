@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { Image } from "expo-image";
 import { useState } from "react";
 import {
+  Linking,
   Pressable,
   RefreshControl,
   ScrollView,
@@ -11,7 +12,7 @@ import {
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
-import { api, authHeaders, fileUrl } from "@/src/api";
+import { API_BASE, api, authHeaders, buildAuthorizedUrl, fileUrl } from "@/src/api";
 import { CancelRequestButton } from "@/src/components/CancelRequestButton";
 import { ClaimSheet } from "@/src/components/ClaimSheet";
 import {
@@ -159,6 +160,18 @@ export default function Pay() {
                     <T variant="caption">Gross {inr(p.gross)}</T>
                   </View>
                   <T variant="mono">{inr(p.net_pay)}</T>
+                  <Pressable
+                    hitSlop={8}
+                    testID={`payslip-pdf-${p.month}`}
+                    onPress={async (e) => {
+                      e.stopPropagation?.();
+                      const url = await buildAuthorizedUrl(`${API_BASE}/payroll/payslips/${p.id}/pdf`, "hr_report");
+                      if (url) Linking.openURL(url);
+                    }}
+                    style={{ padding: 6 }}
+                  >
+                    <Ionicons name="download-outline" size={18} color={colors.brandPrimary} />
+                  </Pressable>
                   <Ionicons
                     name="chevron-forward"
                     size={18}

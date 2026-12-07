@@ -26,6 +26,7 @@ def money(val: Decimal) -> Decimal:
 
 DEFAULT_STATUTORY_CONFIG: dict[str, Any] = {
     "effective_from": "2026-04-01",
+    "statutory_validated": False,
     "epf_enabled": True,
     "epf_employee_pct": "12.00",
     "epf_employer_pct": "12.00",

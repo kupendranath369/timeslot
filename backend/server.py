@@ -52,7 +52,7 @@ from core import (
     today_ist,
     verify_pw,
 )
-from routers import biometric_hw, employees_ext, organisations, role_dashboards, smart_attendance, stage3_institutional, stage3c_hr_payroll, super_admin
+from routers import biometric_hw, employees_ext, organisations, role_dashboards, smart_attendance, stage3_institutional, stage3c_hr_payroll, stage3d_education, super_admin
 from services.attendance_service import DEFAULT_ATTENDANCE_CONFIG, enforce_attendance_channel, get_org_attendance_bundle
 from storage import build_org_key, get_storage, validate_safe_key
 
@@ -99,6 +99,11 @@ INDEXES: dict[str, list[IndexModel]] = {
     "payroll_runs": [IndexModel([("org_id", ASCENDING), ("month", ASCENDING)], name="org_payroll_month", unique=True)],
     "payroll_adjustments": [IndexModel([("org_id", ASCENDING), ("run_id", ASCENDING)], name="org_payroll_adj")],
     "leave_accrual_runs": [IndexModel([("org_id", ASCENDING), ("month", ASCENDING)], name="org_leave_accrual", unique=True)],
+    "edu_timetables": [IndexModel([("org_id", ASCENDING), ("academic_year", ASCENDING), ("semester", ASCENDING), ("day_of_week", ASCENDING)], name="org_edu_tt")],
+    "edu_substitutions": [IndexModel([("org_id", ASCENDING), ("target_date", DESCENDING)], name="org_edu_sub")],
+    "edu_on_duty": [IndexModel([("org_id", ASCENDING), ("user_id", ASCENDING), ("created_at", DESCENDING)], name="org_edu_od")],
+    "edu_exam_duties": [IndexModel([("org_id", ASCENDING), ("faculty_id", ASCENDING), ("exam_date", ASCENDING), ("session", ASCENDING)], name="org_edu_exam")],
+    "edu_calendar": [IndexModel([("org_id", ASCENDING), ("from_date", ASCENDING)], name="org_edu_cal")],
     "academic_timetables": [IndexModel([("org_id", ASCENDING), ("department", ASCENDING), ("day_of_week", ASCENDING)], name="org_dept_day")],
     "extended_requests": [IndexModel([("org_id", ASCENDING), ("user_id", ASCENDING), ("created_at", DESCENDING)], name="org_ext_req")],
 }
@@ -1569,6 +1574,7 @@ api.include_router(role_dashboards.router)
 api.include_router(stage3_institutional.router)
 api.include_router(biometric_hw.router)
 api.include_router(stage3c_hr_payroll.router)
+api.include_router(stage3d_education.router)
 app.include_router(api)
 
 _cors_raw = os.environ.get("CORS_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000")
