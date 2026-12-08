@@ -31,6 +31,11 @@ export default function Home() {
     queryKey: ["attendance", monthKey],
     queryFn: () => api<any>(`/attendance/month?month=${monthKey}`),
   });
+  const schedQ = useQuery({
+    queryKey: ["my-weekly-shift"],
+    queryFn: () => api<any>("/rosters/schedule?period=weekly"),
+    enabled: !!user,
+  });
   const [regOpen, setRegOpen] = useState(false);
   const [regDate, setRegDate] = useState<string | undefined>(undefined);
   const [clock, setClock] = useState(dayjs());
@@ -275,6 +280,22 @@ export default function Home() {
                 </Pressable>
               ))}
             </Animated.View>
+
+            {/* Weekly Shift Schedule */}
+            {(schedQ.data?.days ?? []).length > 0 && (
+              <Animated.View entering={FadeInDown.delay(90).duration(300)} style={{ gap: spacing.sm }} testID="weekly-shift-schedule">
+                <SectionTitle title="My Weekly Shift Schedule" />
+                <Card style={{ gap: spacing.xs, borderWidth: 1, borderColor: colors.border }}>
+                  {(schedQ.data.days as any[]).map((day: any) => (
+                    <View key={day.date} style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", paddingVertical: 4, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.divider }}>
+                      <T variant="caption" color="muted">{dayjs(day.date).format("ddd, D MMM")}</T>
+                      <T variant="bodyMedium">{day.shift_name ?? "General Shift"}</T>
+                      <T variant="caption" color="brandPrimary">{day.shift_start ?? "09:30"} – {day.shift_end ?? "18:30"}</T>
+                    </View>
+                  ))}
+                </Card>
+              </Animated.View>
+            )}
 
             {/* Announcements */}
             {(d.announcements ?? []).length > 0 && (

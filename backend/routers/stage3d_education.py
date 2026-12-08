@@ -12,6 +12,7 @@ Covers Parts B, C, D, E, F, G, H, I, J:
 """
 from __future__ import annotations
 
+import asyncio
 import csv
 import io
 from datetime import date, timedelta
@@ -34,6 +35,16 @@ from core import (
 )
 
 router = APIRouter()
+
+_EDU_SCHED_LOCKS: dict[str, asyncio.Lock] = {}
+
+
+def _edu_lock(oid: str) -> asyncio.Lock:
+    lk = _EDU_SCHED_LOCKS.get(oid)
+    if lk is None:
+        lk = asyncio.Lock()
+        _EDU_SCHED_LOCKS[oid] = lk
+    return lk
 
 # ========================================================================
 # PART B — ORGANISATION INDUSTRY CONFIGURATION & MODULE GATING
@@ -202,6 +213,16 @@ async def _check_timetable_conflicts(oid: str, slot: TimetableSlotIn, exclude_id
             raise HTTPException(409, f"Section '{slot.section}' already has {ex['subject']} at {ex['start_time']}–{ex['end_time']}")
 
 
+@router.get("/edu/faculty")
+async def list_edu_faculty(user: dict = Depends(require_roles("hod", "hr_admin", "org_admin", "principal"))):
+    oid = org_id_of(user)
+    await require_education_mode(oid)
+    q: dict[str, Any] = {"org_id": oid, "active": True, "role": {"$ne": "super_admin"}}
+    if user.get("role") == "hod":
+        q["department"] = user.get("department")
+    return await db.users.find(q, {"_id": 0, "id": 1, "name": 1, "department": 1, "employee_code": 1, "role": 1}).sort("name", 1).to_list(500)
+
+
 @router.get("/edu/timetable")
 async def list_edu_timetable(
     academic_year: Optional[str] = None,
@@ -244,23 +265,56 @@ async def create_edu_timetable_slot(
     fac = await db.users.find_one({"id": body.faculty_id, "org_id": oid}, NO_ID)
     if not fac:
         raise HTTPException(404, "Assigned faculty member not found in your organisation")
-    await _check_timetable_conflicts(oid, body)
+    async with _edu_lock(oid):
+        await _check_timetable_conflicts(oid, body)
 
-    dur_hrs = round((_to_min(body.end_time) - _to_min(body.start_time)) / 60.0, 2)
-    doc = {
-        "id": new_id(),
-        "org_id": oid,
-        **body.model_dump(),
-        "faculty_name": fac.get("name"),
-        "faculty_code": fac.get("employee_code"),
-        "duration_hours": dur_hrs,
-        "active": True,
-        "created_by": user["id"],
-        "created_at": now_utc().isoformat(),
-    }
-    await db.edu_timetables.insert_one(dict(doc))
+        dur_hrs = round((_to_min(body.end_time) - _to_min(body.start_time)) / 60.0, 2)
+        doc = {
+            "id": new_id(),
+            "org_id": oid,
+            **body.model_dump(),
+            "faculty_name": fac.get("name"),
+            "faculty_code": fac.get("employee_code"),
+            "duration_hours": dur_hrs,
+            "active": True,
+            "created_by": user["id"],
+            "created_at": now_utc().isoformat(),
+        }
+        await db.edu_timetables.insert_one(dict(doc))
     await record_audit(oid, user["id"], "edu_timetable_create", "edu_timetable", doc["id"], after={"subject": body.subject, "faculty_id": body.faculty_id, "day": body.day_of_week})
     return doc
+
+
+@router.put("/edu/timetable/{slot_id}")
+async def update_edu_timetable_slot(
+    slot_id: str,
+    body: TimetableSlotIn,
+    user: dict = Depends(require_roles("hod", "hr_admin", "org_admin", "principal")),
+):
+    oid = org_id_of(user)
+    await require_education_mode(oid)
+    existing = await db.edu_timetables.find_one({"id": slot_id, "org_id": oid}, NO_ID)
+    if not existing:
+        raise HTTPException(404, "Timetable slot not found")
+    if user.get("role") == "hod" and body.department != user.get("department"):
+        raise HTTPException(403, "HOD can only manage timetables for their own department")
+    fac = await db.users.find_one({"id": body.faculty_id, "org_id": oid}, NO_ID)
+    if not fac:
+        raise HTTPException(404, "Assigned faculty member not found in your organisation")
+    async with _edu_lock(oid):
+        await _check_timetable_conflicts(oid, body, exclude_id=slot_id)
+        dur_hrs = round((_to_min(body.end_time) - _to_min(body.start_time)) / 60.0, 2)
+        upd = {
+            **body.model_dump(),
+            "faculty_name": fac.get("name"),
+            "faculty_code": fac.get("employee_code"),
+            "duration_hours": dur_hrs,
+            "updated_by": user["id"],
+            "updated_at": now_utc().isoformat(),
+        }
+        await db.edu_timetables.update_one({"id": slot_id, "org_id": oid}, {"$set": upd})
+    await record_audit(oid, user["id"], "edu_timetable_update", "edu_timetable", slot_id, after={"subject": body.subject, "faculty_id": body.faculty_id, "day": body.day_of_week})
+    return {**existing, **upd}
 
 
 @router.post("/edu/timetable/import")
@@ -451,45 +505,62 @@ async def create_faculty_substitution(
     if user.get("role") == "hod" and slot.get("department") != user.get("department"):
         raise HTTPException(403, "HOD can only manage substitutions within their own department")
 
-    sub_name = None
-    if body.action == "substitute":
-        if not body.substitute_faculty_id:
-            raise HTTPException(400, "substitute_faculty_id is required for substitution")
-        sub_fac = await db.users.find_one({"id": body.substitute_faculty_id, "org_id": oid, "active": True}, NO_ID)
-        if not sub_fac:
-            raise HTTPException(404, "Substitute faculty member not found in your organisation")
-        sub_name = sub_fac.get("name")
-        # Prevent timetable conflict for substitute faculty at that slot
-        sub_slots = await db.edu_timetables.find({
-            "org_id": oid,
-            "faculty_id": body.substitute_faculty_id,
-            "academic_year": slot["academic_year"],
-            "semester": slot["semester"],
-            "day_of_week": slot["day_of_week"],
-            "active": {"$ne": False},
-        }, NO_ID).to_list(50)
-        for s in sub_slots:
-            if _overlaps(slot["start_time"], slot["end_time"], s["start_time"], s["end_time"]):
-                raise HTTPException(409, f"Substitute faculty has a conflicting class ({s['subject']} {s['start_time']}–{s['end_time']})")
+    async with _edu_lock(oid):
+        dup_sub = await db.edu_substitutions.find_one(
+            {"org_id": oid, "timetable_slot_id": body.timetable_slot_id, "target_date": body.target_date},
+            NO_ID,
+        )
+        if dup_sub:
+            raise HTTPException(409, "A substitution/action already exists for this class on the selected date")
 
-    doc = {
-        "id": new_id(),
-        "org_id": oid,
-        "timetable_slot_id": body.timetable_slot_id,
-        "department": slot["department"],
-        "subject": slot["subject"],
-        "original_faculty_id": slot["faculty_id"],
-        "original_faculty_name": slot.get("faculty_name"),
-        "target_date": body.target_date,
-        "action": body.action,
-        "substitute_faculty_id": body.substitute_faculty_id,
-        "substitute_faculty_name": sub_name,
-        "rescheduled_time": body.rescheduled_time,
-        "reason": body.reason.strip(),
-        "created_by": user["id"],
-        "created_at": now_utc().isoformat(),
-    }
-    await db.edu_substitutions.insert_one(dict(doc))
+        sub_name = None
+        if body.action == "substitute":
+            if not body.substitute_faculty_id:
+                raise HTTPException(400, "substitute_faculty_id is required for substitution")
+            if body.substitute_faculty_id == slot["faculty_id"]:
+                raise HTTPException(400, "Substitute faculty cannot be the same as the original faculty")
+            sub_fac = await db.users.find_one({"id": body.substitute_faculty_id, "org_id": oid, "active": True}, NO_ID)
+            if not sub_fac:
+                raise HTTPException(404, "Substitute faculty member not found in your organisation")
+            sub_name = sub_fac.get("name")
+            # Prevent timetable conflict for substitute faculty at that slot
+            sub_slots = await db.edu_timetables.find({
+                "org_id": oid,
+                "faculty_id": body.substitute_faculty_id,
+                "academic_year": slot["academic_year"],
+                "semester": slot["semester"],
+                "day_of_week": slot["day_of_week"],
+                "active": {"$ne": False},
+            }, NO_ID).to_list(50)
+            for s in sub_slots:
+                if _overlaps(slot["start_time"], slot["end_time"], s["start_time"], s["end_time"]):
+                    raise HTTPException(409, f"Substitute faculty has a conflicting class ({s['subject']} {s['start_time']}–{s['end_time']})")
+            # Prevent conflict with an assigned exam duty on the same date
+            sub_exam = await db.edu_exam_duties.find_one(
+                {"org_id": oid, "faculty_id": body.substitute_faculty_id, "exam_date": body.target_date, "status": {"$ne": "substituted"}},
+                NO_ID,
+            )
+            if sub_exam:
+                raise HTTPException(409, f"Substitute faculty has an examination duty ({sub_exam['exam_name']}) on {body.target_date}")
+
+        doc = {
+            "id": new_id(),
+            "org_id": oid,
+            "timetable_slot_id": body.timetable_slot_id,
+            "department": slot["department"],
+            "subject": slot["subject"],
+            "original_faculty_id": slot["faculty_id"],
+            "original_faculty_name": slot.get("faculty_name"),
+            "target_date": body.target_date,
+            "action": body.action,
+            "substitute_faculty_id": body.substitute_faculty_id,
+            "substitute_faculty_name": sub_name,
+            "rescheduled_time": body.rescheduled_time,
+            "reason": body.reason.strip(),
+            "created_by": user["id"],
+            "created_at": now_utc().isoformat(),
+        }
+        await db.edu_substitutions.insert_one(dict(doc))
     if body.substitute_faculty_id:
         await create_notification(
             oid, body.substitute_faculty_id,
@@ -700,24 +771,25 @@ async def assign_exam_duty(
     if not fac:
         raise HTTPException(404, "Faculty member not found in your organisation")
 
-    # Prevent overlapping exam duty for the same faculty on the same date & session
-    overlap = await db.edu_exam_duties.find_one(
-        {"org_id": oid, "faculty_id": body.faculty_id, "exam_date": body.exam_date, "session": body.session, "status": {"$ne": "substituted"}},
-        NO_ID,
-    )
-    if overlap:
-        raise HTTPException(409, f"Faculty already assigned to '{overlap['exam_name']}' ({body.exam_date} {body.session})")
+    async with _edu_lock(oid):
+        # Prevent overlapping exam duty for the same faculty on the same date & session
+        overlap = await db.edu_exam_duties.find_one(
+            {"org_id": oid, "faculty_id": body.faculty_id, "exam_date": body.exam_date, "session": body.session, "status": {"$ne": "substituted"}},
+            NO_ID,
+        )
+        if overlap:
+            raise HTTPException(409, f"Faculty already assigned to '{overlap['exam_name']}' ({body.exam_date} {body.session})")
 
-    doc = {
-        "id": new_id(),
-        "org_id": oid,
-        **body.model_dump(),
-        "faculty_name": fac.get("name"),
-        "status": "assigned",
-        "assigned_by": user["id"],
-        "created_at": now_utc().isoformat(),
-    }
-    await db.edu_exam_duties.insert_one(dict(doc))
+        doc = {
+            "id": new_id(),
+            "org_id": oid,
+            **body.model_dump(),
+            "faculty_name": fac.get("name"),
+            "status": "assigned",
+            "assigned_by": user["id"],
+            "created_at": now_utc().isoformat(),
+        }
+        await db.edu_exam_duties.insert_one(dict(doc))
     await create_notification(oid, body.faculty_id, f"Exam Duty Assigned: {body.exam_name}", f"{body.duty_role} on {body.exam_date} ({body.session} session).", kind="exam_duty", ref_id=doc["id"])
     await record_audit(oid, user["id"], "edu_exam_duty_assign", "edu_exam_duty", doc["id"], after=doc)
     return doc

@@ -15,7 +15,7 @@ import { useToast } from "@/src/toast";
 const PLANS = ["starter", "growth", "enterprise", "campus"] as const;
 
 export default function SuperAdminPortal() {
-  const { user, logout } = useAuth();
+  const { user, ready, logout } = useAuth();
   const { colors } = useTheme();
   const insets = useSafeAreaInsets();
   const qc = useQueryClient();
@@ -81,6 +81,7 @@ export default function SuperAdminPortal() {
     onError: (e: any) => toast(e.message ?? "Update failed", "error"),
   });
 
+  if (!ready) return null;
   if (!user) return <Redirect href="/login" />;
   if (user.role !== "super_admin") return <Redirect href="/(tabs)" />;
 

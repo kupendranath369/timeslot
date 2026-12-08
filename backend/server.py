@@ -19,6 +19,7 @@ from fastapi.responses import Response
 from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel, EmailStr, Field
 from pymongo import ASCENDING, DESCENDING, IndexModel
+from pymongo.errors import DuplicateKeyError
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.cors import CORSMiddleware
 
@@ -278,6 +279,7 @@ class PunchIn(BaseModel):
     wfh: bool = False
     lat: Optional[float] = None
     lng: Optional[float] = None
+    force_out: bool = False
 
 
 class RegularizeIn(BaseModel):
@@ -567,39 +569,58 @@ async def dashboard_summary(user: dict = Depends(current_user)):
 # ---------------------------------------------------------------- attendance
 
 
+_PUNCH_LOCKS: dict[str, asyncio.Lock] = {}
+
+
+def _punch_lock(uid: str) -> asyncio.Lock:
+    lk = _PUNCH_LOCKS.get(uid)
+    if lk is None:
+        lk = asyncio.Lock()
+        _PUNCH_LOCKS[uid] = lk
+    return lk
+
+
 @api.post("/attendance/punch")
 async def punch(body: PunchIn, user: dict = Depends(current_user)):
     oid = org_id_of(user)
     _, cfg, methods, _ = await get_org_attendance_bundle(oid, user.get("office_id"))
     enforce_attendance_channel(cfg, methods, "mobile", "wfh" if body.wfh else "gps")
-    rec = await today_record(user["id"])
-    if rec and rec.get("punch_out"):
-        raise HTTPException(400, "You've already completed today's shift")
-    distance = None
-    office = await db.offices.find_one(org_filter(user, {"id": user.get("office_id")}), NO_ID)
-    if body.lat is not None and body.lng is not None and office:
-        distance = round(haversine_m(body.lat, body.lng, office["lat"], office["lng"]))
-    wfh = body.wfh if not rec else rec.get("mode") == "wfh"
-    if not wfh and not rec:  # geofence applies to punch-in only; punch-out is allowed from anywhere
-        if distance is None:
-            raise HTTPException(400, "Location is needed to punch from office. Turn on WFH if you're working remotely.")
-        if distance > office["radius_m"]:
-            raise HTTPException(400, f"You're {distance/1000:.1f} km from {office['name']}. Move within {office['radius_m']} m or switch to WFH.")
-    n = now_utc()
-    if not rec:
-        settings = await get_settings(oid)
-        rec = {
-            "id": new_id(), "org_id": oid, "user_id": user["id"], "date": today_ist().isoformat(), "punch_in": n.isoformat(), "punch_out": None,
-            "mode": "wfh" if wfh else "office", "in_lat": body.lat, "in_lng": body.lng, "in_distance_m": distance,
-            "status": status_for(n.astimezone(IST), wfh, settings), "hours": 0, "regularized": False,
-        }
-        await db.attendance.insert_one(dict(rec))
-        rec.pop("_id", None)
-        return {"action": "in", "record": rec}
-    hours = round((n - datetime.fromisoformat(rec["punch_in"])).total_seconds() / 3600, 2)
-    await db.attendance.update_one({"id": rec["id"], "org_id": oid}, {"$set": {"punch_out": n.isoformat(), "hours": hours, "out_lat": body.lat, "out_lng": body.lng}})
-    rec.update({"punch_out": n.isoformat(), "hours": hours})
-    return {"action": "out", "record": rec}
+    async with _punch_lock(user["id"]):
+        rec = await today_record(user["id"])
+        if rec and rec.get("punch_out"):
+            raise HTTPException(400, "You've already completed today's shift")
+        distance = None
+        office = await db.offices.find_one(org_filter(user, {"id": user.get("office_id")}), NO_ID)
+        if body.lat is not None and body.lng is not None and office:
+            distance = round(haversine_m(body.lat, body.lng, office["lat"], office["lng"]))
+        wfh = body.wfh if not rec else rec.get("mode") == "wfh"
+        if not wfh and not rec:  # geofence applies to punch-in only; punch-out is allowed from anywhere
+            if distance is None:
+                raise HTTPException(400, "Location is needed to punch from office. Turn on WFH if you're working remotely.")
+            if distance > office["radius_m"]:
+                raise HTTPException(400, f"You're {distance/1000:.1f} km from {office['name']}. Move within {office['radius_m']} m or switch to WFH.")
+        n = now_utc()
+        if not rec:
+            settings = await get_settings(oid)
+            rec = {
+                "id": new_id(), "org_id": oid, "user_id": user["id"], "date": today_ist().isoformat(), "punch_in": n.isoformat(), "punch_out": None,
+                "mode": "wfh" if wfh else "office", "in_lat": body.lat, "in_lng": body.lng, "in_distance_m": distance,
+                "status": status_for(n.astimezone(IST), wfh, settings), "hours": 0, "regularized": False,
+            }
+            try:
+                await db.attendance.insert_one(dict(rec))
+            except DuplicateKeyError:
+                raise HTTPException(409, "Duplicate concurrent attendance punch prevented")
+            rec.pop("_id", None)
+            return {"action": "in", "record": rec}
+        # Prevent accidental simultaneous double-tap punch-in from immediately punching out within 2 seconds
+        elapsed_sec = (n - datetime.fromisoformat(rec["punch_in"])).total_seconds()
+        if elapsed_sec < 2.0 and not body.force_out:
+            raise HTTPException(409, "Duplicate concurrent punch request detected; please wait before punching out")
+        hours = round(elapsed_sec / 3600, 2)
+        await db.attendance.update_one({"id": rec["id"], "org_id": oid}, {"$set": {"punch_out": n.isoformat(), "hours": hours, "out_lat": body.lat, "out_lng": body.lng}})
+        rec.update({"punch_out": n.isoformat(), "hours": hours})
+        return {"action": "out", "record": rec}
 
 
 @api.get("/attendance/month")

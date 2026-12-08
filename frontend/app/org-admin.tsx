@@ -67,7 +67,7 @@ export default function OrgAdminPortal() {
   const allowed = user?.role === "hr_admin" || user?.role === "org_admin";
 
   const orgQ = useQuery({ queryKey: ["org-admin-org"], queryFn: () => api<any>("/org-admin/organisation"), enabled: allowed });
-  const empsQ = useQuery({ queryKey: ["org-admin-emps"], queryFn: () => api<any[]>("/admin/employees"), enabled: allowed && section === "employees" });
+  const empsQ = useQuery({ queryKey: ["org-admin-emps"], queryFn: () => api<any[]>("/admin/employees"), enabled: allowed && (section === "employees" || section === "biometric" || section === "hr_payroll" || section === "structure") });
   const branchesQ = useQuery({ queryKey: ["org-admin-branches"], queryFn: () => api<any[]>("/org-admin/branches"), enabled: allowed && (section === "structure" || section === "geofences") });
   const deptsQ = useQuery({ queryKey: ["org-admin-depts"], queryFn: () => api<any[]>("/org-admin/departments"), enabled: allowed && section === "structure" });
   const shiftsQ = useQuery({ queryKey: ["org-admin-shifts"], queryFn: () => api<any[]>("/org-admin/shifts"), enabled: allowed && section === "structure" });
@@ -301,6 +301,253 @@ export default function OrgAdminPortal() {
     mutationFn: () => api(`/hr/leave-policies/accrue?month=${payMonth}`, { method: "POST" }),
     onSuccess: (res: any) => toast(`Leave accrued for ${res.employees_updated ?? 0} employees`),
     onError: (e: any) => toast(e.message ?? "Accrual failed", "error"),
+  });
+
+  // --- Stage 3E.1 Part B: Biometric Mapping & CSV Preview/Confirm ---
+  const [mapDevId, setMapDevId] = useState("");
+  const [mapEmpId, setMapEmpId] = useState("");
+  const [mapDevCode, setMapDevCode] = useState("");
+  const [bioPreview, setBioPreview] = useState<any>(null);
+  const [bioImportBusy, setBioImportBusy] = useState(false);
+  const bioMappingsQ = useQuery({
+    queryKey: ["org-bio-mappings"],
+    queryFn: () => api<any[]>("/biometric/mappings"),
+    enabled: allowed && section === "biometric",
+  });
+  const saveBioMapping = useMutation({
+    mutationFn: () =>
+      api("/biometric/mappings", {
+        method: "POST",
+        body: {
+          device_id: mapDevId || (bioDashQ.data?.devices?.[0]?.id ?? ""),
+          user_id: mapEmpId || (empsQ.data?.[0]?.id ?? ""),
+          device_employee_code: mapDevCode.trim(),
+        },
+      }),
+    onSuccess: () => {
+      setMapDevCode("");
+      qc.invalidateQueries({ queryKey: ["org-bio-mappings"] });
+      qc.invalidateQueries({ queryKey: ["org-bio-dash"] });
+      toast("Biometric employee ID mapping saved");
+    },
+    onError: (e: any) => toast(e.message ?? "Could not save mapping", "error"),
+  });
+
+  async function pickBioCsvPreviewWeb() {
+    if (Platform.OS !== "web" || typeof document === "undefined") {
+      toast("Open Org Admin Portal on web to upload biometric CSV / Excel files");
+      return;
+    }
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = ".csv,.xlsx";
+    input.onchange = async () => {
+      const f = input.files?.[0];
+      if (!f) return;
+      setBioImportBusy(true);
+      try {
+        const fd = new FormData();
+        fd.append("file", f);
+        const res = await fetch(`${API_BASE}/biometric/import/preview`, {
+          method: "POST",
+          headers: authHeaders(),
+          body: fd,
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data?.detail || "Preview failed");
+        setBioPreview(data);
+        toast(`Preview ready: ${data.valid_count ?? 0} valid row(s)`);
+      } catch (e: any) {
+        toast(e.message ?? "Biometric preview failed", "error");
+      } finally {
+        setBioImportBusy(false);
+      }
+    };
+    input.click();
+  }
+
+  const confirmBioImport = useMutation({
+    mutationFn: (batchId: string) => api<any>(`/biometric/import/${batchId}/confirm`, { method: "POST" }),
+    onSuccess: (res) => {
+      setBioPreview(null);
+      qc.invalidateQueries({ queryKey: ["org-bio-dash"] });
+      toast(`Imported ${res.imported_count ?? res.processed ?? 0} biometric attendance record(s)`);
+    },
+    onError: (e: any) => toast(e.message ?? "Confirm import failed", "error"),
+  });
+
+  // --- Stage 3E.1 Part B: Individual Salary Structure Editor ---
+  const [salEmpId, setSalEmpId] = useState("");
+  const [salBasic, setSalBasic] = useState("25000.00");
+  const [salHra, setSalHra] = useState("10000.00");
+  const [salDa, setSalDa] = useState("0.00");
+  const [salSpecial, setSalSpecial] = useState("5000.00");
+  const [salEffFrom, setSalEffFrom] = useState(() => new Date().toISOString().slice(0, 10));
+  const [salReason, setSalReason] = useState("Annual structure setup");
+  const [salEpf, setSalEpf] = useState(true);
+  const [salEsi, setSalEsi] = useState(true);
+  const [salPt, setSalPt] = useState(true);
+  const salStructQ = useQuery({
+    queryKey: ["hr-sal-struct", salEmpId],
+    queryFn: () => api<any>(`/payroll/structures/${salEmpId}`),
+    enabled: allowed && section === "hr_payroll" && !!salEmpId,
+  });
+  const saveSalaryStructure = useMutation({
+    mutationFn: () =>
+      api(`/payroll/structures/${salEmpId || (empsQ.data?.[0]?.id ?? "")}`, {
+        method: "PUT",
+        body: {
+          effective_from: salEffFrom,
+          basic: salBasic,
+          hra: salHra,
+          da: salDa,
+          special_allowance: salSpecial,
+          other_earnings: "0.00",
+          epf_applicable: salEpf,
+          esi_applicable: salEsi,
+          pt_applicable: salPt,
+          revision_reason: salReason.trim() || "Salary structure update",
+        },
+      }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["hr-sal-struct", salEmpId] });
+      qc.invalidateQueries({ queryKey: ["org-admin-emps"] });
+      toast("Individual salary structure saved");
+    },
+    onError: (e: any) => toast(e.message ?? "Could not save salary structure", "error"),
+  });
+
+  // --- Stage 3E.1 Part B: Leave Policy Configuration ---
+  const leavePolQ = useQuery({
+    queryKey: ["hr-leave-policies"],
+    queryFn: () => api<any>("/hr/leave-policies"),
+    enabled: allowed && section === "hr_payroll",
+  });
+  const [polCasual, setPolCasual] = useState("12");
+  const [polSick, setPolSick] = useState("10");
+  const [polEarned, setPolEarned] = useState("15");
+  const saveLeavePolicies = useMutation({
+    mutationFn: () => {
+      const base = leavePolQ.data ?? {};
+      return api("/hr/leave-policies", {
+        method: "PUT",
+        body: {
+          ...base,
+          casual: { ...(base.casual ?? { label: "Casual Leave", paid: true }), annual_allocation: Number(polCasual) || 12 },
+          sick: { ...(base.sick ?? { label: "Sick Leave", paid: true }), annual_allocation: Number(polSick) || 10 },
+          earned: { ...(base.earned ?? { label: "Earned Leave", paid: true }), annual_allocation: Number(polEarned) || 15 },
+        },
+      });
+    },
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["hr-leave-policies"] });
+      toast("Leave policies updated");
+    },
+    onError: (e: any) => toast(e.message ?? "Could not save leave policies", "error"),
+  });
+
+  // --- Stage 3E.1 Part B: Employee Exit Clearance Checklist ---
+  const [exitEmpId, setExitEmpId] = useState("");
+  const [exitType, setExitType] = useState<"resignation" | "termination" | "retirement" | "contract_end">("resignation");
+  const [exitLwd, setExitLwd] = useState(() => new Date().toISOString().slice(0, 10));
+  const [exitReason, setExitReason] = useState("");
+  const [clrIt, setClrIt] = useState(true);
+  const [clrId, setClrId] = useState(true);
+  const [clrFin, setClrFin] = useState(true);
+  const [clrHr, setClrHr] = useState(true);
+  const processExit = useMutation({
+    mutationFn: () =>
+      api(`/hr/employees/${exitEmpId}/exit`, {
+        method: "POST",
+        body: {
+          exit_type: exitType,
+          last_working_day: exitLwd,
+          exit_reason: exitReason.trim() || "Voluntary resignation",
+          clearance_checklist: {
+            it_assets: clrIt,
+            id_card: clrId,
+            finance_dues: clrFin,
+            hr_exit_interview: clrHr,
+          },
+        },
+      }),
+    onSuccess: () => {
+      setExitReason("");
+      setExitEmpId("");
+      qc.invalidateQueries({ queryKey: ["org-admin-emps"] });
+      qc.invalidateQueries({ queryKey: ["hr-wf-summary"] });
+      toast("Employee exit processed & sessions revoked");
+    },
+    onError: (e: any) => toast(e.message ?? "Could not process exit", "error"),
+  });
+
+  // --- Stage 3E.1 Part B: Single Employee Onboarding ---
+  const [obName, setObName] = useState("");
+  const [obEmail, setObEmail] = useState("");
+  const [obCode, setObCode] = useState("");
+  const [obPass, setObPass] = useState("Welcome@2026!");
+  const [obDept, setObDept] = useState("Computer Science");
+  const [obDesig, setObDesig] = useState("Assistant Professor");
+  const onboardEmp = useMutation({
+    mutationFn: () =>
+      api("/hr/employees/onboard", {
+        method: "POST",
+        body: {
+          name: obName.trim(),
+          email: obEmail.trim(),
+          employee_code: obCode.trim(),
+          password: obPass,
+          department: obDept.trim() || "General",
+          designation: obDesig.trim() || "Associate",
+          role: "employee",
+          joining_date: new Date().toISOString().slice(0, 10),
+          monthly_gross: 40000,
+        },
+      }),
+    onSuccess: () => {
+      setObName("");
+      setObEmail("");
+      setObCode("");
+      qc.invalidateQueries({ queryKey: ["org-admin-emps"] });
+      qc.invalidateQueries({ queryKey: ["hr-wf-summary"] });
+      toast("Employee onboarded successfully");
+    },
+    onError: (e: any) => toast(e.message ?? "Could not onboard employee", "error"),
+  });
+
+  // --- Stage 3E.1 Part B: Employee & Department Roster Assignment ---
+  const rostersQ = useQuery({
+    queryKey: ["org-rosters"],
+    queryFn: () => api<any[]>("/rosters"),
+    enabled: allowed && section === "structure",
+  });
+  const shiftTemplatesQ = useQuery({
+    queryKey: ["org-shift-templates"],
+    queryFn: () => api<any[]>("/shifts/templates"),
+    enabled: allowed && section === "structure",
+  });
+  const [rosScope, setRosScope] = useState<"employee" | "department">("employee");
+  const [rosEmpId, setRosEmpId] = useState("");
+  const [rosDept, setRosDept] = useState("");
+  const [rosShiftId, setRosShiftId] = useState("");
+  const [rosFrom, setRosFrom] = useState(() => new Date().toISOString().slice(0, 10));
+  const assignRoster = useMutation({
+    mutationFn: () =>
+      api("/rosters", {
+        method: "POST",
+        body: {
+          scope: rosScope,
+          user_id: rosScope === "employee" ? (rosEmpId || empsQ.data?.[0]?.id) : undefined,
+          department: rosScope === "department" ? (rosDept || deptsQ.data?.[0]?.name || "General") : undefined,
+          shift_id: rosShiftId || (shiftTemplatesQ.data?.[0]?.id ?? shiftsQ.data?.[0]?.id ?? ""),
+          effective_from: rosFrom,
+        },
+      }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["org-rosters"] });
+      toast("Roster assignment saved");
+    },
+    onError: (e: any) => toast(e.message ?? "Could not assign roster", "error"),
   });
 
   const bioDashQ = useQuery({
@@ -774,6 +1021,87 @@ export default function OrgAdminPortal() {
                 ))
               )}
             </Card>
+
+            <Card style={{ gap: spacing.md }} testID="biometric-mapping-card">
+              <T variant="h3">Biometric Employee ID Mapping ({(bioMappingsQ.data ?? []).length})</T>
+              <T variant="caption" color="muted">
+                Map each hardware terminal employee code to a Clock-In employee profile.
+              </T>
+              <T variant="label">Select Biometric Device</T>
+              <View style={styles.navRow}>
+                {(bioDashQ.data?.devices ?? []).map((d: any) => {
+                  const sel = (mapDevId || bioDashQ.data?.devices?.[0]?.id) === d.id;
+                  return (
+                    <Pressable key={d.id} onPress={() => setMapDevId(d.id)} style={[styles.navPill, { backgroundColor: sel ? colors.brandPrimary : colors.surfaceSecondary }]}>
+                      <T variant="caption" color={sel ? "#FFFFFF" : "onSurface"}>{d.name}</T>
+                    </Pressable>
+                  );
+                })}
+              </View>
+              <T variant="label">Select Employee</T>
+              <View style={styles.navRow}>
+                {(empsQ.data ?? []).slice(0, 12).map((e: any) => {
+                  const sel = (mapEmpId || empsQ.data?.[0]?.id) === e.id;
+                  return (
+                    <Pressable key={e.id} onPress={() => setMapEmpId(e.id)} style={[styles.navPill, { backgroundColor: sel ? colors.brandPrimary : colors.surfaceSecondary }]}>
+                      <T variant="caption" color={sel ? "#FFFFFF" : "onSurface"}>{e.name} ({e.employee_code})</T>
+                    </Pressable>
+                  );
+                })}
+              </View>
+              <Field label="Device Employee ID / Punch Code" value={mapDevCode} onChangeText={setMapDevCode} placeholder="BIO-1001" />
+              <Button
+                small
+                title="Save Biometric Mapping"
+                icon="link-outline"
+                disabled={!mapDevCode.trim() || (bioDashQ.data?.devices ?? []).length === 0}
+                loading={saveBioMapping.isPending}
+                onPress={() => saveBioMapping.mutate()}
+              />
+              {(bioMappingsQ.data ?? []).slice(0, 8).map((m: any) => (
+                <View key={m.id} style={[styles.toggleRow, { borderBottomColor: colors.divider }]}>
+                  <T variant="caption" style={{ flex: 1 }}>
+                    Code {m.device_employee_code} → {m.employee_name ?? m.user_id} (Device: {m.device_name ?? m.device_id})
+                  </T>
+                  <StatusBadge status="approved" />
+                </View>
+              ))}
+            </Card>
+
+            <Card style={{ gap: spacing.md }} testID="biometric-csv-import-card">
+              <T variant="h3">Biometric CSV / Excel Upload &amp; Preview</T>
+              <T variant="caption" color="muted">
+                Upload a `.csv` or `.xlsx` attendance export from eSSL, ZKTeco, or Matrix to preview valid/unmapped rows before confirming import.
+              </T>
+              <View style={styles.navRow}>
+                <Button
+                  small
+                  icon="cloud-upload-outline"
+                  title="Upload Biometric CSV / Excel"
+                  loading={bioImportBusy}
+                  onPress={pickBioCsvPreviewWeb}
+                />
+              </View>
+              {bioPreview && (
+                <View style={[styles.infoBox, { backgroundColor: colors.surfaceSecondary, gap: spacing.xs }]} testID="biometric-preview-box">
+                  <T variant="bodyMedium">
+                    Batch {bioPreview.batch_id} · Total: {bioPreview.total_rows ?? 0} · Valid: {bioPreview.valid_count ?? 0} · Conflicts: {bioPreview.conflict_count ?? 0} · Invalid: {bioPreview.invalid_count ?? 0} · Duplicates: {bioPreview.duplicate_count ?? 0}
+                  </T>
+                  {(bioPreview.valid_rows ?? []).slice(0, 5).map((r: any, i: number) => (
+                    <T key={i} variant="caption" color="muted">
+                      Row {r.row ?? i + 1}: {r.employee_code} ({r.employee_name}) · {r.date} {r.punch_in}–{r.punch_out}
+                    </T>
+                  ))}
+                  <Button
+                    small
+                    title="Confirm & Import Attendance"
+                    icon="checkmark-done-outline"
+                    loading={confirmBioImport.isPending}
+                    onPress={() => confirmBioImport.mutate(bioPreview.batch_id)}
+                  />
+                </View>
+              )}
+            </Card>
           </View>
         )}
 
@@ -838,6 +1166,102 @@ export default function OrgAdminPortal() {
               ))}
             </Card>
 
+            <Card style={{ gap: spacing.md }} testID="salary-structure-card">
+              <T variant="h3">Individual Employee Salary Structure</T>
+              <T variant="label">Select Employee</T>
+              <View style={styles.navRow}>
+                {(empsQ.data ?? []).slice(0, 12).map((e: any) => {
+                  const sel = (salEmpId || empsQ.data?.[0]?.id) === e.id;
+                  return (
+                    <Pressable key={e.id} onPress={() => setSalEmpId(e.id)} style={[styles.navPill, { backgroundColor: sel ? colors.brandPrimary : colors.surfaceSecondary }]}>
+                      <T variant="caption" color={sel ? "#FFFFFF" : "onSurface"}>{e.name} ({e.employee_code})</T>
+                    </Pressable>
+                  );
+                })}
+              </View>
+              {salStructQ.data?.structure && (
+                <T variant="caption" color="muted">
+                  Current Fixed Gross: ₹{salStructQ.data.structure.fixed_monthly_gross} (Effective {salStructQ.data.structure.effective_from})
+                </T>
+              )}
+              <View style={styles.navRow}>
+                <View style={{ flex: 1, minWidth: 110 }}><Field label="Basic (₹)" value={salBasic} onChangeText={setSalBasic} /></View>
+                <View style={{ flex: 1, minWidth: 110 }}><Field label="HRA (₹)" value={salHra} onChangeText={setSalHra} /></View>
+                <View style={{ flex: 1, minWidth: 110 }}><Field label="DA (₹)" value={salDa} onChangeText={setSalDa} /></View>
+                <View style={{ flex: 1, minWidth: 110 }}><Field label="Special Allow (₹)" value={salSpecial} onChangeText={setSalSpecial} /></View>
+              </View>
+              <View style={styles.navRow}>
+                <View style={{ flex: 1, minWidth: 130 }}><Field label="Effective From" value={salEffFrom} onChangeText={setSalEffFrom} /></View>
+                <View style={{ flex: 2, minWidth: 160 }}><Field label="Revision Reason" value={salReason} onChangeText={setSalReason} /></View>
+              </View>
+              <View style={styles.navRow}>
+                <Pressable onPress={() => setSalEpf(!salEpf)} style={[styles.navPill, { backgroundColor: salEpf ? colors.brandPrimary : colors.surfaceSecondary }]}>
+                  <T variant="caption" color={salEpf ? "#FFFFFF" : "muted"}>EPF {salEpf ? "ON" : "OFF"}</T>
+                </Pressable>
+                <Pressable onPress={() => setSalEsi(!salEsi)} style={[styles.navPill, { backgroundColor: salEsi ? colors.brandPrimary : colors.surfaceSecondary }]}>
+                  <T variant="caption" color={salEsi ? "#FFFFFF" : "muted"}>ESI {salEsi ? "ON" : "OFF"}</T>
+                </Pressable>
+                <Pressable onPress={() => setSalPt(!salPt)} style={[styles.navPill, { backgroundColor: salPt ? colors.brandPrimary : colors.surfaceSecondary }]}>
+                  <T variant="caption" color={salPt ? "#FFFFFF" : "muted"}>PT {salPt ? "ON" : "OFF"}</T>
+                </Pressable>
+              </View>
+              <Button small title="Save Salary Structure" icon="save-outline" loading={saveSalaryStructure.isPending} onPress={() => saveSalaryStructure.mutate()} />
+            </Card>
+
+            <Card style={{ gap: spacing.md }} testID="leave-policy-card">
+              <T variant="h3">Leave Policy Configuration</T>
+              <T variant="caption" color="muted">
+                Configure annual paid allocations (days/year). Current: CL {leavePolQ.data?.casual?.annual_allocation ?? 12} · SL {leavePolQ.data?.sick?.annual_allocation ?? 10} · EL {leavePolQ.data?.earned?.annual_allocation ?? 15}
+              </T>
+              <View style={styles.navRow}>
+                <View style={{ flex: 1, minWidth: 95 }}><Field label="Casual Leave / yr" value={polCasual} onChangeText={setPolCasual} /></View>
+                <View style={{ flex: 1, minWidth: 95 }}><Field label="Sick Leave / yr" value={polSick} onChangeText={setPolSick} /></View>
+                <View style={{ flex: 1, minWidth: 95 }}><Field label="Earned Leave / yr" value={polEarned} onChangeText={setPolEarned} /></View>
+              </View>
+              <Button small title="Save Leave Policies" icon="checkmark-circle-outline" loading={saveLeavePolicies.isPending} onPress={() => saveLeavePolicies.mutate()} />
+            </Card>
+
+            <Card style={{ gap: spacing.md }} testID="exit-clearance-card">
+              <T variant="h3">Employee Exit &amp; Clearance Checklist</T>
+              <T variant="caption" color="muted">
+                Deactivates login, revokes all active tokens, and preserves historical attendance and payroll records.
+              </T>
+              <View style={styles.navRow}>
+                {(empsQ.data ?? []).filter((e: any) => e.active && e.id !== user.id).slice(0, 10).map((e: any) => {
+                  const sel = exitEmpId === e.id;
+                  return (
+                    <Pressable key={e.id} onPress={() => setExitEmpId(e.id)} style={[styles.navPill, { backgroundColor: sel ? colors.error : colors.surfaceSecondary }]}>
+                      <T variant="caption" color={sel ? "#FFFFFF" : "onSurface"}>{e.name} ({e.employee_code})</T>
+                    </Pressable>
+                  );
+                })}
+              </View>
+              <View style={styles.navRow}>
+                {(["resignation", "termination", "retirement", "contract_end"] as const).map((t) => (
+                  <Pressable key={t} onPress={() => setExitType(t)} style={[styles.navPill, { backgroundColor: exitType === t ? colors.brandPrimary : colors.surfaceSecondary }]}>
+                    <T variant="caption" color={exitType === t ? "#FFFFFF" : "onSurface"}>{t.replace("_", " ").toUpperCase()}</T>
+                  </Pressable>
+                ))}
+              </View>
+              <View style={styles.navRow}>
+                <View style={{ flex: 1, minWidth: 130 }}><Field label="Last Working Day" value={exitLwd} onChangeText={setExitLwd} /></View>
+                <View style={{ flex: 2, minWidth: 160 }}><Field label="Exit Reason" value={exitReason} onChangeText={setExitReason} placeholder="Resignation / contract completion" /></View>
+              </View>
+              <View style={styles.navRow}>
+                {[
+                  ["IT Assets", clrIt, setClrIt],
+                  ["ID Card", clrId, setClrId],
+                  ["Finance Dues", clrFin, setClrFin],
+                  ["HR Interview", clrHr, setClrHr],
+                ].map(([lbl, val, setter]: any) => (
+                  <Pressable key={String(lbl)} onPress={() => setter(!val)} style={[styles.navPill, { backgroundColor: val ? colors.brandPrimary : colors.surfaceSecondary }]}>
+                    <T variant="caption" color={val ? "#FFFFFF" : "muted"}>{val ? "✓ " : "○ "}{lbl}</T>
+                  </Pressable>
+                ))}
+              </View>
+              <Button small variant="danger" title="Process Exit & Revoke Access" disabled={!exitEmpId} loading={processExit.isPending} onPress={() => processExit.mutate()} />
+            </Card>
+
             <Card style={{ gap: spacing.sm }}>
               <T variant="h3">Authorised HR &amp; Payroll CSV Exports</T>
               <View style={styles.navRow}>
@@ -869,6 +1293,21 @@ export default function OrgAdminPortal() {
         {/* SECTION 2: EMPLOYEES & BULK IMPORT */}
         {section === "employees" && (
           <View style={{ gap: spacing.lg }}>
+            <Card style={{ gap: spacing.md }} testID="employee-onboard-card">
+              <T variant="h3">Onboard New Employee</T>
+              <View style={styles.navRow}>
+                <View style={{ flex: 1, minWidth: 140 }}><Field label="Full Name" value={obName} onChangeText={setObName} placeholder="Dr. Priya Nair" /></View>
+                <View style={{ flex: 1, minWidth: 160 }}><Field label="Work Email" value={obEmail} onChangeText={setObEmail} placeholder="priya@college.edu" /></View>
+                <View style={{ flex: 1, minWidth: 100 }}><Field label="Employee Code" value={obCode} onChangeText={setObCode} placeholder="EMP201" /></View>
+              </View>
+              <View style={styles.navRow}>
+                <View style={{ flex: 1, minWidth: 130 }}><Field label="Department" value={obDept} onChangeText={setObDept} /></View>
+                <View style={{ flex: 1, minWidth: 130 }}><Field label="Designation" value={obDesig} onChangeText={setObDesig} /></View>
+                <View style={{ flex: 1, minWidth: 130 }}><Field label="Initial Password" value={obPass} onChangeText={setObPass} /></View>
+              </View>
+              <Button small title="Onboard Employee" icon="person-add-outline" disabled={!obName.trim() || !obEmail.trim() || !obCode.trim()} loading={onboardEmp.isPending} onPress={() => onboardEmp.mutate()} />
+            </Card>
+
             <Card style={{ gap: spacing.md }}>
               <T variant="h3">Bulk Employee Registration (Excel / CSV)</T>
               <T variant="caption" color="muted">
@@ -972,6 +1411,49 @@ export default function OrgAdminPortal() {
                 <View style={{ flex: 1, minWidth: 90 }}><Field label="End" value={shiftEnd} onChangeText={setShiftEnd} placeholder="18:00" /></View>
               </View>
               <Button title="Add Shift" small disabled={!shiftName.trim()} onPress={() => addShift.mutate()} />
+            </Card>
+
+            <Card style={{ gap: spacing.md }} testID="roster-assignment-card">
+              <T variant="h3">Employee &amp; Department Roster Assignment ({(rostersQ.data ?? []).length})</T>
+              <View style={styles.navRow}>
+                {(["employee", "department"] as const).map((sc) => (
+                  <Pressable key={sc} onPress={() => setRosScope(sc)} style={[styles.navPill, { backgroundColor: rosScope === sc ? colors.brandPrimary : colors.surfaceSecondary }]}>
+                    <T variant="caption" color={rosScope === sc ? "#FFFFFF" : "onSurface"}>{sc.toUpperCase()}</T>
+                  </Pressable>
+                ))}
+              </View>
+              {rosScope === "employee" ? (
+                <View style={styles.navRow}>
+                  {(empsQ.data ?? []).slice(0, 10).map((e: any) => {
+                    const sel = (rosEmpId || empsQ.data?.[0]?.id) === e.id;
+                    return (
+                      <Pressable key={e.id} onPress={() => setRosEmpId(e.id)} style={[styles.navPill, { backgroundColor: sel ? colors.brandPrimary : colors.surfaceSecondary }]}>
+                        <T variant="caption" color={sel ? "#FFFFFF" : "onSurface"}>{e.name}</T>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              ) : (
+                <Field label="Department" value={rosDept} onChangeText={setRosDept} placeholder="Computer Science" />
+              )}
+              <T variant="label">Shift Template</T>
+              <View style={styles.navRow}>
+                {(shiftTemplatesQ.data ?? shiftsQ.data ?? []).map((s: any) => {
+                  const sel = (rosShiftId || (shiftTemplatesQ.data ?? shiftsQ.data ?? [])[0]?.id) === s.id;
+                  return (
+                    <Pressable key={s.id} onPress={() => setRosShiftId(s.id)} style={[styles.navPill, { backgroundColor: sel ? colors.brandPrimary : colors.surfaceSecondary }]}>
+                      <T variant="caption" color={sel ? "#FFFFFF" : "onSurface"}>{s.name} ({s.shift_start}–{s.shift_end})</T>
+                    </Pressable>
+                  );
+                })}
+              </View>
+              <Field label="Effective From (YYYY-MM-DD)" value={rosFrom} onChangeText={setRosFrom} />
+              <Button small title="Assign Roster" icon="calendar-outline" loading={assignRoster.isPending} onPress={() => assignRoster.mutate()} />
+              {(rostersQ.data ?? []).slice(0, 6).map((r: any) => (
+                <T key={r.id} variant="caption" color="muted">
+                  • [{r.scope}] {r.department ?? r.user_id} → {r.shift_name} (from {r.effective_from})
+                </T>
+              ))}
             </Card>
           </View>
         )}
