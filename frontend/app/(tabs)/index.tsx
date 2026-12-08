@@ -1,9 +1,9 @@
 import { Ionicons } from "@react-native-vector-icons/ionicons";
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import dayjs from "dayjs";
 import { router } from "expo-router";
 import { useEffect, useState } from "react";
-import { Pressable, RefreshControl, ScrollView, StyleSheet, View } from "react-native";
+import { Modal, Pressable, RefreshControl, ScrollView, StyleSheet, View } from "react-native";
 import Animated, { FadeInDown } from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
@@ -12,7 +12,7 @@ import { Role, useAuth } from "@/src/auth";
 import { NotificationBell } from "@/src/components/NotificationsSheet";
 import { PunchCard } from "@/src/components/PunchCard";
 import { RegularizeSheet } from "@/src/components/RegularizeSheet";
-import { Avatar, Button, Card, ErrorCard, SectionTitle, Skeleton, T } from "@/src/components/ui";
+import { Avatar, Button, Card, ErrorCard, Field, SectionTitle, Skeleton, StatusBadge, T } from "@/src/components/ui";
 import { fmtShort, greeting, roleLabel } from "@/src/format";
 import { useDashboard } from "@/src/hooks";
 import { usesNativeTabs } from "@/src/navigation";
@@ -24,8 +24,46 @@ export default function Home() {
   const { colors } = useTheme();
   const insets = useSafeAreaInsets();
   const toast = useToast();
+  const qc = useQueryClient();
   const bottomChrome = usesNativeTabs ? insets.bottom : 0;
   const q = useDashboard();
+  const isHodOrPrincipal = user?.role === "hod" || user?.role === "principal";
+  const pendingLeavesQ = useQuery({
+    queryKey: ["workflow-pending-leaves", user?.role],
+    queryFn: () => api<any[]>("/workflow/leaves/pending"),
+    enabled: isHodOrPrincipal,
+    refetchInterval: 15000,
+  });
+  const [popupForceOpen, setPopupForceOpen] = useState(false);
+  const [dismissedIds, setDismissedIds] = useState<string[]>([]);
+  const [decisionRemarks, setDecisionRemarks] = useState("");
+  const pendingLeaves = pendingLeavesQ.data ?? [];
+  const activeLeavePopup = pendingLeaves.find((lv: any) => !dismissedIds.includes(lv.id)) ?? pendingLeaves[0] ?? null;
+  const hasUndismissed = pendingLeaves.some((lv: any) => !dismissedIds.includes(lv.id));
+  const showLeavePopup = isHodOrPrincipal && !!activeLeavePopup && (popupForceOpen || hasUndismissed);
+
+  const decideLeave = useMutation({
+    mutationFn: ({ id, action }: { id: string; action: "approve" | "reject" }) =>
+      api<any>(`/workflow/leaves/${id}/decide`, {
+        method: "POST",
+        body: { action, remarks: decisionRemarks.trim() },
+      }),
+    onSuccess: (res, vars) => {
+      setDecisionRemarks("");
+      qc.invalidateQueries({ queryKey: ["workflow-pending-leaves"] });
+      qc.invalidateQueries({ queryKey: ["dashboard"] });
+      if (vars.action === "approve") {
+        toast(
+          user?.role === "hod" && res?.status === "pending_principal"
+            ? "Leave approved & forwarded to Principal"
+            : "Leave approved",
+        );
+      } else {
+        toast("Leave request cancelled / rejected");
+      }
+    },
+    onError: (e: any) => toast(e.message ?? "Could not process leave decision", "error"),
+  });
   const monthKey = dayjs().format("YYYY-MM");
   const monthQ = useQuery({
     queryKey: ["attendance", monthKey],
@@ -58,7 +96,7 @@ export default function Home() {
     { label: "Regularise", icon: "clipboard-outline", color: "#E88C43", onPress: () => { setRegDate(undefined); setRegOpen(true); } },
     { label: "Reports", icon: "bar-chart-outline", color: "#1D8A56", onPress: () => router.push("/(tabs)/attendance") },
     { label: "Payslip", icon: "wallet-outline", color: "#E88C43", onPress: () => router.push("/(tabs)/pay") },
-    { label: "Documents", icon: "folder-outline", color: "#1D8A56", onPress: () => router.push("/(tabs)/pay") },
+    { label: "Workplace", icon: "briefcase-outline", color: "#1D8A56", onPress: () => router.push("/workplace") },
     ...(d?.organisation?.education_mode
       ? [{ label: "Academic", icon: "school-outline", color: "#2563EB", onPress: () => router.push("/academic") }]
       : [{ label: "More", icon: "grid-outline", color: "#1D8A56", onPress: () => router.push("/profile") }]),
@@ -190,6 +228,32 @@ export default function Home() {
           <ErrorCard message="Unable to load dashboard" onRetry={q.refetch} testID="home-error" />
         ) : (
           <>
+            {isHodOrPrincipal && pendingLeaves.length > 0 && (
+              <Card
+                style={{ gap: spacing.sm, borderWidth: 1.5, borderColor: colors.brandPrimary, backgroundColor: colors.brandTertiary }}
+                testID="pending-leave-banner"
+              >
+                <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: spacing.sm }}>
+                  <View style={{ flex: 1 }}>
+                    <T variant="bodyMedium" color="brandPrimary">
+                      {pendingLeaves.length} Pending Leave Request{pendingLeaves.length > 1 ? "s" : ""} for{" "}
+                      {user?.role === "principal" ? "Principal" : "HOD"} Approval
+                    </T>
+                    <T variant="caption" color="muted">
+                      {pendingLeaves[0]?.employee?.name ?? "Employee"} · {pendingLeaves[0]?.leave_type} ({pendingLeaves[0]?.from_date}
+                      {pendingLeaves[0]?.to_date && pendingLeaves[0]?.to_date !== pendingLeaves[0]?.from_date ? ` → ${pendingLeaves[0]?.to_date}` : ""})
+                    </T>
+                  </View>
+                  <Button
+                    small
+                    title="Review"
+                    icon="checkmark-circle-outline"
+                    onPress={() => setPopupForceOpen(true)}
+                  />
+                </View>
+              </Card>
+            )}
+
             {missedCheckout && (
               <Card
                 style={{ flexDirection: "row", alignItems: "center", gap: spacing.sm, backgroundColor: colors.warningSoft }}
@@ -320,6 +384,104 @@ export default function Home() {
                 setRegDate(undefined);
               }}
             />
+
+            {/* HOD & Principal Automatic Leave Approval Pop-Up Modal */}
+            <Modal
+              visible={showLeavePopup}
+              transparent
+              animationType="fade"
+              onRequestClose={() => {
+                if (activeLeavePopup?.id) setDismissedIds((prev) => [...prev, activeLeavePopup.id]);
+                setPopupForceOpen(false);
+              }}
+            >
+              <View style={styles.modalBackdrop} testID="leave-approval-popup">
+                <Card style={[styles.modalCard, { backgroundColor: colors.surfaceSecondary, borderColor: colors.border }]}>
+                  <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+                    <T variant="h3">
+                      {user?.role === "principal" ? "Principal Leave Approval" : "HOD Leave Approval"}
+                    </T>
+                    <Pressable
+                      onPress={() => {
+                        if (activeLeavePopup?.id) setDismissedIds((prev) => [...prev, activeLeavePopup.id]);
+                        setPopupForceOpen(false);
+                      }}
+                      style={{ padding: 4 }}
+                    >
+                      <Ionicons name="close" size={22} color={colors.muted} />
+                    </Pressable>
+                  </View>
+
+                  {activeLeavePopup && (
+                    <View style={{ gap: spacing.sm }}>
+                      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: spacing.xs }}>
+                        <View style={{ flex: 1 }}>
+                          <T variant="bodyMedium">
+                            {activeLeavePopup.employee?.name ?? "Employee"} ({activeLeavePopup.employee?.employee_code ?? ""})
+                          </T>
+                          <T variant="caption" color="muted">
+                            {activeLeavePopup.employee?.department ?? activeLeavePopup.department ?? ""} ·{" "}
+                            {activeLeavePopup.employee?.designation ?? ""}
+                          </T>
+                        </View>
+                        <StatusBadge status={activeLeavePopup.status_label ?? activeLeavePopup.status ?? "pending"} />
+                      </View>
+
+                      <View style={{ padding: spacing.sm, borderRadius: radius.md, backgroundColor: colors.surfaceTertiary, gap: 4 }}>
+                        <T variant="bodyMedium">
+                          {String(activeLeavePopup.leave_type ?? "Leave").toUpperCase()} ·{" "}
+                          {activeLeavePopup.short_leave
+                            ? `Short Leave (${activeLeavePopup.start_time ?? ""}–${activeLeavePopup.end_time ?? ""})`
+                            : `${activeLeavePopup.days ?? 1} day(s)`}
+                        </T>
+                        <T variant="caption" color="muted">
+                          Date: {activeLeavePopup.from_date}
+                          {activeLeavePopup.to_date && activeLeavePopup.to_date !== activeLeavePopup.from_date
+                            ? ` to ${activeLeavePopup.to_date}`
+                            : ""}
+                        </T>
+                        {!!activeLeavePopup.reason && (
+                          <T variant="caption">Reason: {activeLeavePopup.reason}</T>
+                        )}
+                      </View>
+
+                      <Field
+                        label="Remarks (Optional)"
+                        value={decisionRemarks}
+                        onChangeText={setDecisionRemarks}
+                        placeholder="Add approval or cancellation remarks..."
+                      />
+
+                      <View style={{ flexDirection: "row", gap: spacing.sm, marginTop: spacing.xs }}>
+                        <View style={{ flex: 1 }}>
+                          <Button
+                            title={user?.role === "principal" ? "Approve" : "Approve & Forward"}
+                            icon="checkmark-circle-outline"
+                            loading={decideLeave.isPending}
+                            onPress={() => decideLeave.mutate({ id: activeLeavePopup.id, action: "approve" })}
+                          />
+                        </View>
+                        <View style={{ flex: 1 }}>
+                          <Button
+                            title="Cancel Leave"
+                            variant="danger"
+                            icon="close-circle-outline"
+                            loading={decideLeave.isPending}
+                            onPress={() => decideLeave.mutate({ id: activeLeavePopup.id, action: "reject" })}
+                          />
+                        </View>
+                      </View>
+
+                      {pendingLeaves.length > 1 && (
+                        <T variant="caption" color="muted" style={{ textAlign: "center" }}>
+                          +{pendingLeaves.length - 1} more pending leave request{pendingLeaves.length - 1 > 1 ? "s" : ""} in queue
+                        </T>
+                      )}
+                    </View>
+                  )}
+                </Card>
+              </View>
+            </Modal>
           </>
         )}
       </ScrollView>
@@ -396,5 +558,18 @@ const styles = StyleSheet.create({
     shadowRadius: 6,
     shadowOffset: { width: 0, height: 2 },
     elevation: 1,
+  },
+  modalBackdrop: {
+    flex: 1,
+    backgroundColor: "rgba(15, 23, 42, 0.55)",
+    justifyContent: "center",
+    alignItems: "center",
+    padding: spacing.lg,
+  },
+  modalCard: {
+    width: "100%",
+    maxWidth: 440,
+    borderWidth: 1,
+    gap: spacing.md,
   },
 });

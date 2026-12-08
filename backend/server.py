@@ -53,7 +53,7 @@ from core import (
     today_ist,
     verify_pw,
 )
-from routers import biometric_hw, employees_ext, organisations, role_dashboards, smart_attendance, stage3_institutional, stage3c_hr_payroll, stage3d_education, super_admin
+from routers import biometric_hw, employees_ext, organisations, phase_a_hrms, role_dashboards, smart_attendance, stage3_institutional, stage3c_hr_payroll, stage3d_education, super_admin
 from services.attendance_service import DEFAULT_ATTENDANCE_CONFIG, enforce_attendance_channel, get_org_attendance_bundle
 from storage import build_org_key, get_storage, validate_safe_key
 
@@ -1587,6 +1587,7 @@ api.include_router(stage3_institutional.router)
 api.include_router(biometric_hw.router)
 api.include_router(stage3c_hr_payroll.router)
 api.include_router(stage3d_education.router)
+api.include_router(phase_a_hrms.router)
 app.include_router(api)
 
 _cors_raw = os.environ.get("CORS_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000")

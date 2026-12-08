@@ -160,12 +160,23 @@ async def exit_employee(
     emp = await db.users.find_one({"id": emp_id, "org_id": oid}, NO_ID)
     if not emp:
         raise HTTPException(404, "Employee not found")
+    # Phase A Asset Management integration: check unreturned assets assigned to this employee
+    pending_assets = await db.assets.find(
+        {"org_id": oid, "assigned_to": emp_id, "status": "assigned"},
+        {"_id": 0, "id": 1, "asset_code": 1, "name": 1, "category": 1},
+    ).to_list(100)
+    checklist = dict(body.clearance_checklist)
+    if pending_assets:
+        checklist["it_assets"] = False
+
     exit_record = {
         "exit_type": body.exit_type,
         "last_working_day": body.last_working_day,
         "exit_reason": body.exit_reason.strip(),
-        "clearance_checklist": body.clearance_checklist,
-        "cleared": all(body.clearance_checklist.values()),
+        "clearance_checklist": checklist,
+        "pending_assets_count": len(pending_assets),
+        "pending_assets": pending_assets,
+        "cleared": all(checklist.values()) and len(pending_assets) == 0,
         "processed_by": user["id"],
         "processed_at": now_utc().isoformat(),
     }

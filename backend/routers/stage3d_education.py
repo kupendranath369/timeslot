@@ -84,6 +84,28 @@ DEFAULT_ENABLED_MODULES: dict[str, bool] = {
     "shifts_rosters": True,
     "geofencing": True,
     "short_leave": True,
+    "assets": True,
+    "helpdesk": True,
+    "tasks": True,
+}
+
+SUBSCRIPTION_EDITIONS: dict[str, dict[str, Any]] = {
+    "essential": {
+        "name": "Clock-In Essential",
+        "included_modules": ["geofencing", "short_leave", "helpdesk", "tasks"],
+    },
+    "professional": {
+        "name": "Clock-In Professional",
+        "included_modules": ["geofencing", "short_leave", "helpdesk", "tasks", "payroll", "expenses", "shifts_rosters", "assets", "biometric_hardware"],
+    },
+    "education": {
+        "name": "Clock-In Education",
+        "included_modules": ["geofencing", "short_leave", "helpdesk", "tasks", "payroll", "expenses", "shifts_rosters", "assets", "biometric_hardware", "education"],
+    },
+    "enterprise": {
+        "name": "Clock-In Enterprise",
+        "included_modules": list(DEFAULT_ENABLED_MODULES.keys()),
+    },
 }
 
 
@@ -122,6 +144,8 @@ async def get_industry_config(user: dict = Depends(current_user)):
         "recommended_modules": RECOMMENDED_MODULES_BY_TYPE.get(org_type, ["geofencing", "payroll"]),
         "enabled_modules": mods,
         "education_mode": bool(mods.get("education", False)),
+        "subscription_edition": org.get("subscription_edition") or ("education" if mods.get("education") else "professional"),
+        "subscription_editions": SUBSCRIPTION_EDITIONS,
     }
 
 

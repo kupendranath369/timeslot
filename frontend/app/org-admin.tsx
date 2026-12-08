@@ -773,6 +773,34 @@ export default function OrgAdminPortal() {
                   );
                 })}
               </View>
+              <T variant="caption" color="muted">
+                Edition Entitlement Profile: {indCfgQ.data?.subscription_edition ?? "professional"} (configurable modules below)
+              </T>
+              {[
+                { key: "assets", label: "Employee Asset Management", desc: "Asset inventory, assignment, acknowledgement, maintenance & exit clearance check" },
+                { key: "helpdesk", label: "HR Helpdesk & Confidential Grievances", desc: "Employee tickets, SLA tracking, and HR-isolated confidential grievances" },
+                { key: "tasks", label: "Task & Work Management", desc: "Non-intrusive individual/team task tracking, subtasks & workload overview" },
+              ].map((mod) => {
+                const curMods = indCfgQ.data?.enabled_modules ?? {};
+                const isOn = curMods[mod.key] !== false;
+                return (
+                  <View key={mod.key} style={[styles.toggleRow, { borderBottomColor: colors.divider }]}>
+                    <View style={{ flex: 1 }}>
+                      <T variant="bodyMedium">{mod.label}</T>
+                      <T variant="caption" color="muted">{mod.desc}</T>
+                    </View>
+                    <Switch
+                      value={isOn}
+                      onValueChange={(val) =>
+                        updateIndCfg.mutate({
+                          org_type: indCfgQ.data?.org_type ?? "general_business",
+                          enabled_modules: { ...curMods, [mod.key]: val },
+                        })
+                      }
+                    />
+                  </View>
+                );
+              })}
             </Card>
 
             <Card style={{ gap: spacing.md }}>
