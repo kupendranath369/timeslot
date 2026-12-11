@@ -289,19 +289,31 @@ async def update_my_profile(body: ExtendedProfileUpdateIn, user: dict = Depends(
     # Block attempts to modify official HR-controlled fields
     attempted_official = [k for k in dumped.keys() if k in OFFICIAL_ONLY_FIELDS and dumped[k] is not None]
 
-    # Identity fields (name, date_of_birth) require HR approval if changed
+    # Directly self-editable personal fields
+    raw: dict = {}
+    is_hr_self = user.get("role") in ("hr_admin", "org_admin")
+
+    # Identity fields (name, date_of_birth):
+    # - HR/Org Admin can update directly
+    # - Initial empty Date of Birth can be set directly by employee
+    # - Modifying an already-set Name or Date of Birth by a regular employee requires HR approval
     identity_changes: dict = {}
     if "name" in dumped and dumped["name"] is not None:
         new_name = dumped["name"].strip()
-        if new_name and new_name != (user.get("name") or "").strip():
-            identity_changes["name"] = new_name
+        existing_name = (user.get("name") or "").strip()
+        if new_name and new_name != existing_name:
+            if is_hr_self or not existing_name:
+                raw["name"] = new_name
+            else:
+                identity_changes["name"] = new_name
     if "date_of_birth" in dumped and dumped["date_of_birth"] is not None:
         norm_dob = _normalize_date(dumped["date_of_birth"], "Date of Birth")
-        if norm_dob != (user.get("date_of_birth") or ""):
-            identity_changes["date_of_birth"] = norm_dob
-
-    # Directly self-editable personal fields
-    raw: dict = {}
+        existing_dob = (user.get("date_of_birth") or "").strip()
+        if norm_dob and norm_dob != existing_dob:
+            if is_hr_self or not existing_dob:
+                raw["date_of_birth"] = norm_dob
+            else:
+                identity_changes["date_of_birth"] = norm_dob
     if "prefix" in dumped and dumped["prefix"] is not None:
         p = dumped["prefix"].strip()
         if p and p not in VALID_PREFIXES:
@@ -357,6 +369,11 @@ async def update_my_profile(body: ExtendedProfileUpdateIn, user: dict = Depends(
     if raw:
         before = {k: user.get(k) for k in raw}
         await db.users.update_one(org_filter(user, {"id": user["id"]}), {"$set": raw})
+        if "date_of_birth" in raw and not identity_changes:
+            await db.profile_change_requests.update_many(
+                org_filter(user, {"user_id": user["id"], "status": "pending", "requested_values.date_of_birth": {"$exists": True}}),
+                {"$set": {"status": "superseded", "updated_at": now_utc().isoformat()}},
+            )
         await record_audit(oid, user["id"], "employee_self_profile_updated", "user", user["id"], before=before, after=raw)
 
     pending_req = None

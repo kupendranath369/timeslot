@@ -458,7 +458,15 @@ export default function Profile() {
                   <InfoRow icon="ribbon-outline" label="Prefix" value={pUser?.prefix || "—"} />
                   <InfoRow icon="person-outline" label="Full Name" value={pUser?.name || "—"} />
                   <InfoRow icon="male-female-outline" label="Gender" value={pUser?.gender || "—"} />
-                  <InfoRow icon="calendar-outline" label="Date of Birth" value={fmtDDMMYYYY(pUser?.date_of_birth)} />
+                  <InfoRow
+                    icon="calendar-outline"
+                    label="Date of Birth"
+                    value={
+                      pendingReqs[0]?.requested_values?.date_of_birth
+                        ? `${fmtDDMMYYYY(pUser?.date_of_birth)} (Pending HR: ${fmtDDMMYYYY(pendingReqs[0].requested_values.date_of_birth)})`
+                        : fmtDDMMYYYY(pUser?.date_of_birth)
+                    }
+                  />
                   <InfoRow icon="water-outline" label="Blood Group" value={pUser?.blood_group || "—"} />
                 </View>
               ) : (
