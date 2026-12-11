@@ -1,10 +1,11 @@
 import { Ionicons } from "@react-native-vector-icons/ionicons";
-import { router } from "expo-router";
+import { Redirect, router } from "expo-router";
 import { useState } from "react";
 import { Pressable, ScrollView, StyleSheet, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { api } from "@/src/api";
+import { useAuth } from "@/src/auth";
 import { StackHeader } from "@/src/components/StackHeader";
 import { Button, Card, Field, T } from "@/src/components/ui";
 import { radius, spacing, useTheme } from "@/src/theme";
@@ -22,6 +23,7 @@ const CATEGORIES = [
 ];
 
 export default function RegisterOrg() {
+  const { user, ready } = useAuth();
   const { colors } = useTheme();
   const insets = useSafeAreaInsets();
   const toast = useToast();
@@ -45,6 +47,9 @@ export default function RegisterOrg() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [created, setCreated] = useState<any>(null);
+
+  if (!ready) return null;
+  if (!user || user.role !== "super_admin") return <Redirect href="/login" />;
 
   const valid =
     name.trim().length >= 2 &&

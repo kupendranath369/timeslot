@@ -67,7 +67,7 @@ export default function OrgAdminPortal() {
   const allowed = user?.role === "hr_admin" || user?.role === "org_admin";
 
   const orgQ = useQuery({ queryKey: ["org-admin-org"], queryFn: () => api<any>("/org-admin/organisation"), enabled: allowed });
-  const empsQ = useQuery({ queryKey: ["org-admin-emps"], queryFn: () => api<any[]>("/admin/employees"), enabled: allowed && (section === "employees" || section === "biometric" || section === "hr_payroll" || section === "structure") });
+  const empsQ = useQuery({ queryKey: ["org-admin-emps"], queryFn: () => api<any[]>("/hr/accounts"), enabled: allowed && (section === "employees" || section === "biometric" || section === "hr_payroll" || section === "structure") });
   const branchesQ = useQuery({ queryKey: ["org-admin-branches"], queryFn: () => api<any[]>("/org-admin/branches"), enabled: allowed && (section === "structure" || section === "geofences") });
   const deptsQ = useQuery({ queryKey: ["org-admin-depts"], queryFn: () => api<any[]>("/org-admin/departments"), enabled: allowed && section === "structure" });
   const shiftsQ = useQuery({ queryKey: ["org-admin-shifts"], queryFn: () => api<any[]>("/org-admin/shifts"), enabled: allowed && section === "structure" });
@@ -95,14 +95,6 @@ export default function OrgAdminPortal() {
     onError: (e: any) => toast(e.message ?? "Invite failed", "error"),
   });
 
-  const toggleEmp = useMutation({
-    mutationFn: ({ id, active }: { id: string; active: boolean }) =>
-      api(`/org-admin/employees/${id}/status`, { method: "POST", body: { active, employment_status: active ? "Active" : "Inactive" } }),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["org-admin-emps"] });
-      toast("Employee status updated");
-    },
-  });
 
   const addBranch = useMutation({
     mutationFn: () =>
@@ -479,6 +471,19 @@ export default function OrgAdminPortal() {
       toast("Employee exit processed & sessions revoked");
     },
     onError: (e: any) => toast(e.message ?? "Could not process exit", "error"),
+  });
+
+  const hrAccountAction = useMutation({
+    mutationFn: ({ id, action, status }: { id: string; action: "status" | "resend-activation" | "initiate-reset" | "revoke-sessions"; status?: "active" | "suspended" | "deactivated" }) =>
+      api<any>(`/hr/accounts/${id}/${action}`, {
+        method: "POST",
+        ...(action === "status" ? { body: { status } } : {}),
+      }),
+    onSuccess: (res) => {
+      qc.invalidateQueries({ queryKey: ["org-admin-emps"] });
+      toast(res?.message ?? "Employee account updated");
+    },
+    onError: (e: any) => toast(e.message ?? "Action failed", "error"),
   });
 
   // --- Stage 3E.1 Part B: Single Employee Onboarding ---
@@ -1375,27 +1380,43 @@ export default function OrgAdminPortal() {
               )}
             </Card>
 
-            <Card style={{ gap: spacing.sm }}>
-              <T variant="h3">Organisation Directory ({(empsQ.data ?? []).length})</T>
-              {(empsQ.data ?? []).map((e) => (
-                <View key={e.id} style={[styles.toggleRow, { borderBottomColor: colors.divider }]}>
-                  <View style={{ flex: 1 }}>
-                    <T variant="bodyMedium">{e.name} ({e.employee_code})</T>
-                    <T variant="caption" color="muted">
-                      {e.email} · {e.department} · {e.designation}
-                    </T>
+            <Card style={{ gap: spacing.sm }} testID="hr-accounts-directory">
+              <T variant="h3">Organisation Directory &amp; Account Controls ({(empsQ.data ?? []).length})</T>
+              <T variant="caption" color="muted">
+                HR Admins manage registration status, activation invites, secure password resets, and session revocation without ever viewing employee passwords.
+              </T>
+              {(empsQ.data ?? []).map((e) => {
+                const stLabel = e.account_status_label ?? (e.active ? "Active" : "Deactivated");
+                return (
+                  <View key={e.id} style={[styles.toggleRow, { borderBottomColor: colors.divider, flexWrap: "wrap", gap: spacing.xs }]}>
+                    <View style={{ flex: 1, minWidth: 200 }}>
+                      <T variant="bodyMedium">{e.name} ({e.employee_code})</T>
+                      <T variant="caption" color="muted">
+                        {e.email} · {e.department} · {e.designation}
+                      </T>
+                    </View>
+                    <StatusBadge status={stLabel} />
+                    {e.id !== user.id && (
+                      <View style={{ flexDirection: "row", gap: 6, flexWrap: "wrap" }}>
+                        {stLabel === "Pending Registration" && (
+                          <Button small variant="secondary" title="Resend Invite" onPress={() => hrAccountAction.mutate({ id: e.id, action: "resend-activation" })} />
+                        )}
+                        <Button small variant="secondary" title="Reset Password" onPress={() => hrAccountAction.mutate({ id: e.id, action: "initiate-reset" })} />
+                        <Button small variant="secondary" title="Revoke Sessions" onPress={() => hrAccountAction.mutate({ id: e.id, action: "revoke-sessions" })} />
+                        {stLabel === "Active" && (
+                          <Button small variant="ghost" title="Suspend" onPress={() => hrAccountAction.mutate({ id: e.id, action: "status", status: "suspended" })} />
+                        )}
+                        <Button
+                          small
+                          variant={stLabel === "Deactivated" ? "secondary" : "danger"}
+                          title={stLabel === "Deactivated" ? "Activate" : "Deactivate"}
+                          onPress={() => hrAccountAction.mutate({ id: e.id, action: "status", status: stLabel === "Deactivated" ? "active" : "deactivated" })}
+                        />
+                      </View>
+                    )}
                   </View>
-                  <StatusBadge status={e.active ? "approved" : "rejected"} />
-                  {e.id !== user.id && (
-                    <Button
-                      small
-                      variant="ghost"
-                      title={e.active ? "Deactivate" : "Activate"}
-                      onPress={() => toggleEmp.mutate({ id: e.id, active: !e.active })}
-                    />
-                  )}
-                </View>
-              ))}
+                );
+              })}
             </Card>
           </View>
         )}

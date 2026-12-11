@@ -53,7 +53,7 @@ from core import (
     today_ist,
     verify_pw,
 )
-from routers import biometric_hw, employees_ext, organisations, phase_a_hrms, role_dashboards, smart_attendance, stage3_institutional, stage3c_hr_payroll, stage3d_education, super_admin
+from routers import biometric_hw, employee_auth, employees_ext, organisations, phase_a_hrms, role_dashboards, smart_attendance, stage3_institutional, stage3c_hr_payroll, stage3d_education, super_admin
 from services.attendance_service import DEFAULT_ATTENDANCE_CONFIG, enforce_attendance_channel, get_org_attendance_bundle
 from storage import build_org_key, get_storage, validate_safe_key
 
@@ -260,8 +260,9 @@ async def holiday_map(office_id: Optional[str], org_id: Optional[str] = None) ->
 
 
 class LoginIn(BaseModel):
-    email: str = Field(..., min_length=3, max_length=120)  # work email OR employee ID
+    email: str = Field(..., min_length=2, max_length=120)  # Employee ID (primary) or work email
     password: str
+    org_code: Optional[str] = Field(default=None, max_length=40)
 
 
 class ActivateIn(BaseModel):
@@ -451,13 +452,30 @@ async def login(body: LoginIn):
     ident = body.email.strip()
     key = f"login:{ident.lower()}"
     await check_lock(key)
-    q = {"email": ident.lower()} if "@" in ident else {"employee_code": ident.upper()}
-    user = await db.users.find_one(q, NO_ID)
+    if "@" in ident:
+        user = await db.users.find_one({"email": ident.lower()}, NO_ID)
+    else:
+        code_u = ident.upper()
+        if body.org_code and body.org_code.strip():
+            oc = body.org_code.strip().upper()
+            org_match = await db.organisations.find_one({"$or": [{"joining_code": oc}, {"code": oc}, {"slug": body.org_code.strip().lower()}]}, NO_ID)
+            user = await db.users.find_one({"org_id": org_match["id"], "employee_code": code_u}, NO_ID) if org_match else None
+        else:
+            matches = await db.users.find({"employee_code": code_u}, NO_ID).to_list(10)
+            if len(matches) > 1 and len({m.get("org_id") for m in matches if m.get("org_id")}) > 1:
+                raise HTTPException(409, {"message": "Multiple organisations match this Employee ID. Please enter your Organisation Code.", "require_org_code": True})
+            user = matches[0] if matches else None
     if user and user.get("active", True) and not user.get("password_hash"):
-        raise HTTPException(401, "Your account isn't set up yet. Tap 'Create account' to activate it with your employee ID, or continue with Google.")
+        raise HTTPException(401, "Your account is pending registration. Tap 'Register Employee' to verify your institutional email and create a password.")
+    if user and user.get("role") != "super_admin" and user.get("org_id"):
+        org_doc = await db.organisations.find_one({"id": user["org_id"]}, {"_id": 0, "status": 1, "active": 1})
+        if not org_doc or org_doc.get("status") != "active" or org_doc.get("active") is False:
+            raise HTTPException(403, "Your organisation account is inactive. Please contact your HR administrator.")
+    if user and str(user.get("account_status") or "").lower() in ("suspended", "deactivated"):
+        raise HTTPException(403, "Your account is suspended or deactivated. Please contact your HR administrator.")
     if not user or not verify_pw(body.password, user.get("password_hash")) or not user.get("active", True):
         await record_failure(key)
-        raise HTTPException(401, "Incorrect email/employee ID or password")
+        raise HTTPException(401, "Incorrect Employee ID or password")
     await clear_failures(key)
     return _auth_response(user)
 
@@ -1588,6 +1606,7 @@ api.include_router(biometric_hw.router)
 api.include_router(stage3c_hr_payroll.router)
 api.include_router(stage3d_education.router)
 api.include_router(phase_a_hrms.router)
+api.include_router(employee_auth.router)
 app.include_router(api)
 
 _cors_raw = os.environ.get("CORS_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000")

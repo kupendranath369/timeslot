@@ -54,7 +54,8 @@ type AuthState = {
   googleBusy: boolean;
   googleEnabled: boolean;
   clearAuthError: () => void;
-  login: (identifier: string, password: string) => Promise<User>;
+  login: (identifier: string, password: string, orgCode?: string) => Promise<User>;
+  applySession: (res: AuthResponse) => Promise<User>;
   activate: (employeeCode: string, email: string, activationCode: string, password: string) => Promise<User>;
   switchRole: (role: Role) => Promise<User>;
   refreshUser: () => Promise<void>;
@@ -189,7 +190,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [logout, exchange]);
 
   const login = useCallback(
-    async (identifier: string, password: string) => saveSession(await api<AuthResponse>("/auth/login", { body: { email: identifier, password } })),
+    async (identifier: string, password: string, orgCode?: string) =>
+      saveSession(
+        await api<AuthResponse>("/auth/login", {
+          body: { email: identifier, password, ...(orgCode?.trim() ? { org_code: orgCode.trim() } : {}) },
+        }),
+      ),
     [saveSession],
   );
 
@@ -248,8 +254,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const clearAuthError = useCallback(() => setAuthError(""), []);
 
   const value = useMemo(
-    () => ({ ready, user, authError, googleBusy, googleEnabled: !!GOOGLE_CLIENT_ID, clearAuthError, login, activate, switchRole, refreshUser, googleSignIn, logout }),
-    [ready, user, authError, googleBusy, clearAuthError, login, activate, switchRole, refreshUser, googleSignIn, logout],
+    () => ({ ready, user, authError, googleBusy, googleEnabled: !!GOOGLE_CLIENT_ID, clearAuthError, login, applySession: saveSession, activate, switchRole, refreshUser, googleSignIn, logout }),
+    [ready, user, authError, googleBusy, clearAuthError, login, saveSession, activate, switchRole, refreshUser, googleSignIn, logout],
   );
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }

@@ -21,6 +21,7 @@ from core import (
     public_user,
     record_audit,
     require_org_admin,
+    require_roles,
     today_ist,
 )
 
@@ -109,7 +110,7 @@ async def list_categories():
 
 
 @router.post("/organisations/register")
-async def register_organisation(body: OrgRegisterIn):
+async def register_organisation(body: OrgRegisterIn, sa: dict = Depends(require_roles("super_admin"))):
     admin_email = body.admin_email.lower()
     if await db.users.find_one({"email": admin_email}):
         raise HTTPException(400, "An account with this administrator email already exists")
@@ -280,19 +281,10 @@ async def lookup_org_by_code(joining_code: str):
 
 @router.post("/organisations/join")
 async def join_organisation(body: JoinByCodeIn):
-    code = body.joining_code.strip().upper()
-    org = await db.organisations.find_one({"joining_code": code}, NO_ID)
-    if not org:
-        raise HTTPException(404, "Invalid organisation joining code")
-    if org.get("status") != "active":
-        raise HTTPException(403, "This organisation is not active yet")
-    email = body.email.lower()
-    if await db.users.find_one({"email": email}):
-        raise HTTPException(400, "An account with this email already exists")
-
-    oid = org["id"]
-    count = await db.users.count_documents({"org_id": oid})
-    prefix = "".join(c for c in org["name"].upper() if c.isalnum())[:3] or "EMP"
+    raise HTTPException(
+        403,
+        "Public self-registration is disabled. Employees must be registered by HR and activate via Register Employee.",
+    )
     emp_code = f"{prefix}{1001 + count}"
     first_office = await db.offices.find_one({"org_id": oid}, NO_ID)
     branch_id = first_office["id"] if first_office else None
