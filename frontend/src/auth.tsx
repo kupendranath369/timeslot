@@ -32,8 +32,18 @@ export type User = {
   google_email?: string | null;
   google_linked?: boolean;
   has_password?: boolean;
+  prefix?: string;
   date_of_birth?: string;
   gender?: string;
+  blood_group?: string;
+  address?: {
+    house_flat?: string;
+    street_locality?: string;
+    city_town_village?: string;
+    district?: string;
+    state?: string;
+    pin_code?: string;
+  };
   residential_address?: string;
   emergency_contact?: { name?: string; relation?: string; phone?: string };
   employee_category?: string;

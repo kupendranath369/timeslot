@@ -142,14 +142,17 @@ export default function Home() {
 
           <View style={{ gap: 2, marginTop: spacing.xs }}>
             <T variant="caption" color="muted">
-              {d?.organisation?.name ?? "Sunrise Institute of Technology"}
+              {d?.organisation?.name ?? "Clock-In"}
             </T>
             <T variant="h2" numberOfLines={1} testID="screen-title" style={{ color: colors.onSurface }}>
-              {greeting()}, {d?.user?.name ? d.user.name.split(" ").slice(0, 2).join(" ") : "Welcome"}
+              {greeting()},{" "}
+              {(d?.user?.name ?? user?.name)
+                ? (d?.user?.name ?? user?.name)!.split(" ").slice(0, 2).join(" ")
+                : "Welcome"}
             </T>
             <T variant="caption" color="muted" numberOfLines={1}>
-              {d?.user?.designation ?? "Faculty"}
-              {d?.user?.department ? ` · ${d.user.department}` : ""}
+              {d?.user?.designation ?? user?.designation ?? "Employee"}
+              {(d?.user?.department ?? user?.department) ? ` · ${d?.user?.department ?? user?.department}` : ""}
             </T>
           </View>
         </View>

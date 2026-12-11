@@ -1,5 +1,9 @@
 import csv
+import hashlib
 import io
+import re
+import secrets
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import List, Literal, Optional
 
@@ -10,6 +14,7 @@ from pydantic import BaseModel, Field
 
 from core import (
     NO_ID,
+    create_notification,
     current_user,
     db,
     new_activation_code,
@@ -26,11 +31,84 @@ from core import (
 
 router = APIRouter()
 
+VALID_PREFIXES = {"Prof.", "Dr.", "Mr.", "Ms.", "Mrs."}
+VALID_GENDERS = {"Male", "Female", "Other", "Prefer not to disclose"}
+VALID_BLOOD_GROUPS = {
+    "A+", "A−", "A-", "B+", "B−", "B-", "AB+", "AB−", "AB-", "O+", "O−", "O-", "Unknown"
+}
+VALID_EMPLOYMENT_TYPES = {"Full-time", "Part-time", "Contract", "Intern", "Visiting"}
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+PIN_RE = re.compile(r"^[0-9A-Za-z\- ]{4,10}$")
+
+
+def _normalize_blood_group(val: Optional[str]) -> Optional[str]:
+    if val is None:
+        return None
+    s = val.strip()
+    if not s:
+        return ""
+    if s not in VALID_BLOOD_GROUPS:
+        raise HTTPException(400, "Invalid blood group selection")
+    # Standardize ASCII hyphen to Unicode minus for consistency
+    return s.replace("-", "−")
+
+
+def _normalize_date(val: Optional[str], field_label: str) -> Optional[str]:
+    if val is None:
+        return None
+    s = val.strip()
+    if not s:
+        return ""
+    for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y"):
+        try:
+            return datetime.strptime(s, fmt).strftime("%Y-%m-%d")
+        except ValueError:
+            continue
+    raise HTTPException(400, f"Invalid {field_label} format. Use DD/MM/YYYY or YYYY-MM-DD")
+
+
+def _validate_phone(val: str, field_label: str) -> str:
+    s = val.strip()
+    if not s:
+        return ""
+    digits = re.sub(r"[\s\-\+\(\)]", "", s)
+    if not digits.isdigit() or not (7 <= len(digits) <= 15):
+        raise HTTPException(400, f"Invalid {field_label}. Enter 7 to 15 digits")
+    return s
+
+
+def _format_address(addr: dict) -> str:
+    parts = [
+        (addr.get("house_flat") or "").strip(),
+        (addr.get("street_locality") or "").strip(),
+        (addr.get("city_town_village") or "").strip(),
+        (addr.get("district") or "").strip(),
+        (addr.get("state") or "").strip(),
+    ]
+    joined = ", ".join(p for p in parts if p)
+    pin = (addr.get("pin_code") or "").strip()
+    if pin:
+        joined = f"{joined} - {pin}" if joined else pin
+    return joined
+
+
+def _hash_token(raw: str) -> str:
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+class AddressIn(BaseModel):
+    house_flat: str = Field(default="", max_length=80)
+    street_locality: str = Field(default="", max_length=160)
+    city_town_village: str = Field(default="", max_length=100)
+    district: str = Field(default="", max_length=100)
+    state: str = Field(default="", max_length=100)
+    pin_code: str = Field(default="", max_length=12)
+
 
 class EmergencyContactIn(BaseModel):
-    name: str = ""
-    relation: str = ""
-    phone: str = ""
+    name: str = Field(default="", max_length=100)
+    relation: str = Field(default="", max_length=60)
+    phone: str = Field(default="", max_length=25)
 
 
 class EmployeeDocumentIn(BaseModel):
@@ -49,20 +127,26 @@ class EmployeeDocumentIn(BaseModel):
 
 class ExtendedProfileUpdateIn(BaseModel):
     # Personal
+    prefix: Optional[str] = None
     name: Optional[str] = Field(default=None, min_length=2, max_length=100)
     profile_photo_url: Optional[str] = None
     date_of_birth: Optional[str] = None
     gender: Optional[str] = None
+    blood_group: Optional[str] = None
     phone: Optional[str] = None
+    address: Optional[AddressIn] = None
     residential_address: Optional[str] = None
     emergency_contact: Optional[EmergencyContactIn] = None
-    # Professional (admin-only fields ignored when self-editing)
+    change_reason: Optional[str] = Field(default="", max_length=240)
+    # Official / HR-controlled (admin-only; blocked when self-editing)
+    email: Optional[str] = None
+    employee_code: Optional[str] = None
     branch_id: Optional[str] = None
     office_id: Optional[str] = None
     department: Optional[str] = None
     designation: Optional[str] = None
-    employee_category: Optional[str] = None  # Teaching, Non-Teaching, Staff, Faculty, Worker, Admin
-    employment_type: Optional[str] = None  # Full-time, Part-time, Contract, Intern, Visiting
+    employee_category: Optional[str] = None
+    employment_type: Optional[str] = None
     joining_date: Optional[str] = None
     manager_id: Optional[str] = None
     educational_qualifications: Optional[str] = None
@@ -70,6 +154,15 @@ class ExtendedProfileUpdateIn(BaseModel):
     shift_id: Optional[str] = None
     employment_status: Optional[Literal["Active", "Probation", "On Notice", "Suspended", "Inactive"]] = None
     monthly_gross: Optional[int] = None
+
+
+class ProfileChangeDecisionIn(BaseModel):
+    action: Literal["approve", "reject"]
+    remarks: str = Field(default="", max_length=300)
+
+
+class VerifyEmailChangeIn(BaseModel):
+    token: str = Field(..., min_length=10, max_length=200)
 
 
 class TransferEmployeeIn(BaseModel):
@@ -108,7 +201,17 @@ async def upload_my_photo(file: UploadFile = File(...), user: dict = Depends(cur
     dest.write_bytes(raw)
     photo_url = f"/me/photo/{user['id']}?v={int(now_utc().timestamp())}"
     await db.users.update_one({"id": user["id"]}, {"$set": {"profile_photo_url": photo_url}})
+    await record_audit(org_id_of(user), user["id"], "profile_photo_updated", "user", user["id"])
     return {"profile_photo_url": photo_url}
+
+
+@router.delete("/me/photo")
+async def delete_my_photo(user: dict = Depends(current_user)):
+    for old in AVATAR_DIR.glob(f"{user['id']}.*"):
+        old.unlink(missing_ok=True)
+    await db.users.update_one(org_filter(user, {"id": user["id"]}), {"$set": {"profile_photo_url": None}})
+    await record_audit(org_id_of(user), user["id"], "profile_photo_removed", "user", user["id"])
+    return {"ok": True, "profile_photo_url": None}
 
 
 @router.get("/me/photo/{uid}")
@@ -136,25 +239,180 @@ async def get_my_profile(user: dict = Depends(current_user)):
     if not shift:
         shift = await db.shifts.find_one(org_filter(user, {"is_default": True}), NO_ID)
     docs = await db.employee_documents.find(org_filter(user, {"user_id": user["id"]}), NO_ID).sort("created_at", -1).to_list(100)
+    pending_reqs = (
+        await db.profile_change_requests.find(
+            org_filter(user, {"user_id": user["id"], "status": "pending"}), NO_ID
+        )
+        .sort("created_at", -1)
+        .to_list(10)
+    )
+    u_pub = public_user(user)
+    if not u_pub.get("address"):
+        u_pub["address"] = {
+            "house_flat": "",
+            "street_locality": u_pub.get("residential_address") or "",
+            "city_town_village": "",
+            "district": "",
+            "state": "",
+            "pin_code": "",
+        }
     return {
-        "user": public_user(user),
+        "user": u_pub,
         "organisation": org,
         "branch": branch,
         "shift": shift,
         "documents": docs,
+        "pending_change_requests": pending_reqs,
     }
+
+
+OFFICIAL_ONLY_FIELDS = {
+    "email",
+    "employee_code",
+    "branch_id",
+    "office_id",
+    "department",
+    "designation",
+    "employee_category",
+    "employment_type",
+    "joining_date",
+    "manager_id",
+    "shift_id",
+    "employment_status",
+    "monthly_gross",
+}
 
 
 @router.patch("/me/profile")
 async def update_my_profile(body: ExtendedProfileUpdateIn, user: dict = Depends(current_user)):
-    # Self-service only allows personal & qualification fields
-    allowed = {"name", "profile_photo_url", "date_of_birth", "gender", "phone", "residential_address", "emergency_contact", "educational_qualifications", "professional_experience"}
-    raw = {k: v for k, v in body.model_dump().items() if v is not None and k in allowed}
-    if not raw:
+    dumped = body.model_dump(exclude_unset=True)
+    # Block attempts to modify official HR-controlled fields
+    attempted_official = [k for k in dumped.keys() if k in OFFICIAL_ONLY_FIELDS and dumped[k] is not None]
+
+    # Identity fields (name, date_of_birth) require HR approval if changed
+    identity_changes: dict = {}
+    if "name" in dumped and dumped["name"] is not None:
+        new_name = dumped["name"].strip()
+        if new_name and new_name != (user.get("name") or "").strip():
+            identity_changes["name"] = new_name
+    if "date_of_birth" in dumped and dumped["date_of_birth"] is not None:
+        norm_dob = _normalize_date(dumped["date_of_birth"], "Date of Birth")
+        if norm_dob != (user.get("date_of_birth") or ""):
+            identity_changes["date_of_birth"] = norm_dob
+
+    # Directly self-editable personal fields
+    raw: dict = {}
+    if "prefix" in dumped and dumped["prefix"] is not None:
+        p = dumped["prefix"].strip()
+        if p and p not in VALID_PREFIXES:
+            raise HTTPException(400, "Invalid prefix selection")
+        raw["prefix"] = p
+    if "gender" in dumped and dumped["gender"] is not None:
+        g = dumped["gender"].strip()
+        if g and g not in VALID_GENDERS:
+            raise HTTPException(400, "Invalid gender selection")
+        raw["gender"] = g
+    if "blood_group" in dumped and dumped["blood_group"] is not None:
+        raw["blood_group"] = _normalize_blood_group(dumped["blood_group"])
+    if "phone" in dumped and dumped["phone"] is not None:
+        raw["phone"] = _validate_phone(dumped["phone"], "mobile number")
+    if "emergency_contact" in dumped and dumped["emergency_contact"] is not None:
+        ec = dumped["emergency_contact"]
+        ec_phone = _validate_phone(ec.get("phone") or "", "emergency contact mobile number")
+        raw["emergency_contact"] = {
+            "name": (ec.get("name") or "").strip(),
+            "relation": (ec.get("relation") or "").strip(),
+            "phone": ec_phone,
+        }
+    if "address" in dumped and dumped["address"] is not None:
+        ad = dumped["address"]
+        pin = (ad.get("pin_code") or "").strip()
+        if pin and not PIN_RE.match(pin):
+            raise HTTPException(400, "Invalid PIN code format")
+        clean_addr = {
+            "house_flat": (ad.get("house_flat") or "").strip(),
+            "street_locality": (ad.get("street_locality") or "").strip(),
+            "city_town_village": (ad.get("city_town_village") or "").strip(),
+            "district": (ad.get("district") or "").strip(),
+            "state": (ad.get("state") or "").strip(),
+            "pin_code": pin,
+        }
+        raw["address"] = clean_addr
+        raw["residential_address"] = _format_address(clean_addr)
+    elif "residential_address" in dumped and dumped["residential_address"] is not None:
+        raw["residential_address"] = dumped["residential_address"].strip()
+    if "educational_qualifications" in dumped and dumped["educational_qualifications"] is not None:
+        raw["educational_qualifications"] = dumped["educational_qualifications"].strip()
+    if "professional_experience" in dumped and dumped["professional_experience"] is not None:
+        raw["professional_experience"] = dumped["professional_experience"].strip()
+    if "profile_photo_url" in dumped and dumped["profile_photo_url"] is not None:
+        raw["profile_photo_url"] = dumped["profile_photo_url"]
+
+    if attempted_official and not raw and not identity_changes:
+        raise HTTPException(403, "Official information is read-only and can only be modified by an HR Administrator")
+    if not raw and not identity_changes:
         raise HTTPException(400, "No editable personal fields provided")
-    await db.users.update_one(org_filter(user, {"id": user["id"]}), {"$set": raw})
+
+    oid = org_id_of(user)
+    if raw:
+        before = {k: user.get(k) for k in raw}
+        await db.users.update_one(org_filter(user, {"id": user["id"]}), {"$set": raw})
+        await record_audit(oid, user["id"], "employee_self_profile_updated", "user", user["id"], before=before, after=raw)
+
+    pending_req = None
+    if identity_changes:
+        now_iso = now_utc().isoformat()
+        # Supersede any older pending identity request for this user
+        await db.profile_change_requests.update_many(
+            org_filter(user, {"user_id": user["id"], "status": "pending"}),
+            {"$set": {"status": "superseded", "updated_at": now_iso}},
+        )
+        pending_req = {
+            "id": new_id(),
+            "org_id": oid,
+            "user_id": user["id"],
+            "employee_code": user.get("employee_code") or "",
+            "employee_name": user.get("name") or "",
+            "department": user.get("department") or "",
+            "current_values": {k: user.get(k) for k in identity_changes},
+            "requested_values": identity_changes,
+            "reason": (body.change_reason or "").strip(),
+            "status": "pending",
+            "created_at": now_iso,
+            "updated_at": now_iso,
+        }
+        await db.profile_change_requests.insert_one(dict(pending_req))
+        pending_req.pop("_id", None)
+        await record_audit(
+            oid,
+            user["id"],
+            "profile_identity_change_requested",
+            "profile_change_request",
+            pending_req["id"],
+            before=pending_req["current_values"],
+            after=identity_changes,
+        )
+        # Notify HR / Org Admins
+        hrs = await db.users.find(
+            {"org_id": oid, "active": True, "role": {"$in": ["hr_admin", "org_admin"]}},
+            {"_id": 0, "id": 1},
+        ).to_list(20)
+        fields_str = ", ".join(k.replace("_", " ").title() for k in identity_changes.keys())
+        for hr in hrs:
+            await create_notification(
+                oid,
+                hr["id"],
+                "Profile Change Request",
+                f"{user.get('name')} requested an update to {fields_str}.",
+                kind="profile_change",
+                ref_id=pending_req["id"],
+            )
+
     updated = await db.users.find_one({"id": user["id"]}, NO_ID)
-    return public_user(updated)
+    out = public_user(updated)
+    if pending_req:
+        out["pending_change_request"] = pending_req
+    return out
 
 
 @router.get("/org-admin/employees/{eid}/profile")
@@ -163,7 +421,17 @@ async def admin_get_employee_profile(eid: str, user: dict = Depends(require_org_
     if not emp:
         raise HTTPException(404, "Employee not found")
     docs = await db.employee_documents.find(org_filter(user, {"user_id": eid}), NO_ID).sort("created_at", -1).to_list(100)
-    return {"user": public_user(emp, admin=True), "documents": docs}
+    u_pub = public_user(emp, admin=True)
+    if not u_pub.get("address"):
+        u_pub["address"] = {
+            "house_flat": "",
+            "street_locality": u_pub.get("residential_address") or "",
+            "city_town_village": "",
+            "district": "",
+            "state": "",
+            "pin_code": "",
+        }
+    return {"user": u_pub, "documents": docs}
 
 
 @router.patch("/org-admin/employees/{eid}/profile")
@@ -171,15 +439,266 @@ async def admin_update_employee_profile(eid: str, body: ExtendedProfileUpdateIn,
     emp = await db.users.find_one(org_filter(user, {"id": eid}), NO_ID)
     if not emp:
         raise HTTPException(404, "Employee not found")
-    upd = {k: v for k, v in body.model_dump().items() if v is not None}
+    oid = org_id_of(user)
+    dumped = body.model_dump(exclude_unset=True)
+    dumped.pop("change_reason", None)
+    upd: dict = {}
+
+    if "prefix" in dumped and dumped["prefix"] is not None:
+        p = dumped["prefix"].strip()
+        if p and p not in VALID_PREFIXES:
+            raise HTTPException(400, "Invalid prefix selection")
+        upd["prefix"] = p
+    if "name" in dumped and dumped["name"] is not None:
+        upd["name"] = dumped["name"].strip()
+    if "gender" in dumped and dumped["gender"] is not None:
+        g = dumped["gender"].strip()
+        if g and g not in VALID_GENDERS:
+            raise HTTPException(400, "Invalid gender selection")
+        upd["gender"] = g
+    if "date_of_birth" in dumped and dumped["date_of_birth"] is not None:
+        upd["date_of_birth"] = _normalize_date(dumped["date_of_birth"], "Date of Birth")
+    if "joining_date" in dumped and dumped["joining_date"] is not None:
+        upd["joining_date"] = _normalize_date(dumped["joining_date"], "Joining Date")
+    if "blood_group" in dumped and dumped["blood_group"] is not None:
+        upd["blood_group"] = _normalize_blood_group(dumped["blood_group"])
+    if "phone" in dumped and dumped["phone"] is not None:
+        upd["phone"] = _validate_phone(dumped["phone"], "mobile number")
+    if "emergency_contact" in dumped and dumped["emergency_contact"] is not None:
+        ec = dumped["emergency_contact"]
+        ec_phone = _validate_phone(ec.get("phone") or "", "emergency contact mobile number")
+        upd["emergency_contact"] = {
+            "name": (ec.get("name") or "").strip(),
+            "relation": (ec.get("relation") or "").strip(),
+            "phone": ec_phone,
+        }
+    if "address" in dumped and dumped["address"] is not None:
+        ad = dumped["address"]
+        pin = (ad.get("pin_code") or "").strip()
+        if pin and not PIN_RE.match(pin):
+            raise HTTPException(400, "Invalid PIN code format")
+        clean_addr = {
+            "house_flat": (ad.get("house_flat") or "").strip(),
+            "street_locality": (ad.get("street_locality") or "").strip(),
+            "city_town_village": (ad.get("city_town_village") or "").strip(),
+            "district": (ad.get("district") or "").strip(),
+            "state": (ad.get("state") or "").strip(),
+            "pin_code": pin,
+        }
+        upd["address"] = clean_addr
+        upd["residential_address"] = _format_address(clean_addr)
+    elif "residential_address" in dumped and dumped["residential_address"] is not None:
+        upd["residential_address"] = dumped["residential_address"].strip()
+
+    if "employment_type" in dumped and dumped["employment_type"] is not None:
+        et = dumped["employment_type"].strip()
+        if et and et not in VALID_EMPLOYMENT_TYPES:
+            raise HTTPException(400, "Invalid employment type")
+        upd["employment_type"] = et
+
+    if "employee_code" in dumped and dumped["employee_code"] is not None:
+        new_code = dumped["employee_code"].strip().upper()
+        if new_code and new_code != (emp.get("employee_code") or "").upper():
+            dup = await db.users.find_one({"org_id": oid, "employee_code": new_code, "id": {"$ne": eid}}, {"_id": 0, "id": 1})
+            if dup:
+                raise HTTPException(409, "Employee ID already exists in this organisation")
+            upd["employee_code"] = new_code
+
+    for passthrough in (
+        "profile_photo_url",
+        "branch_id",
+        "office_id",
+        "department",
+        "designation",
+        "employee_category",
+        "manager_id",
+        "educational_qualifications",
+        "professional_experience",
+        "shift_id",
+        "employment_status",
+        "monthly_gross",
+    ):
+        if passthrough in dumped and dumped[passthrough] is not None:
+            upd[passthrough] = dumped[passthrough]
+
     if "branch_id" in upd and "office_id" not in upd:
         upd["office_id"] = upd["branch_id"]
-    if not upd:
+
+    # Institutional email change requires secure verification token
+    email_verification = None
+    if "email" in dumped and dumped["email"] is not None:
+        new_email = dumped["email"].strip().lower()
+        if new_email and new_email != (emp.get("email") or "").lower():
+            if not EMAIL_RE.match(new_email):
+                raise HTTPException(400, "Invalid institutional email address")
+            dup_em = await db.users.find_one({"org_id": oid, "email": new_email, "id": {"$ne": eid}}, {"_id": 0, "id": 1})
+            if dup_em:
+                raise HTTPException(409, "An employee with this email already exists in this organisation")
+            raw_token = secrets.token_urlsafe(24)
+            now = now_utc()
+            exp = now + timedelta(minutes=15)
+            await db.auth_tokens.update_many(
+                {"user_id": eid, "org_id": oid, "kind": "email_change", "used": False},
+                {"$set": {"used": True}},
+            )
+            await db.auth_tokens.insert_one(
+                {
+                    "id": new_id(),
+                    "kind": "email_change",
+                    "org_id": oid,
+                    "user_id": eid,
+                    "old_email": emp.get("email"),
+                    "new_email": new_email,
+                    "token_hash": _hash_token(raw_token),
+                    "initiated_by": user["id"],
+                    "used": False,
+                    "expires_at": exp.isoformat(),
+                    "created_at": now.isoformat(),
+                }
+            )
+            await db.email_outbox.insert_one(
+                {
+                    "id": new_id(),
+                    "org_id": oid,
+                    "user_id": eid,
+                    "to_email": new_email,
+                    "kind": "email_change_verification",
+                    "subject": "Verify your new Clock-In institutional email",
+                    "body": f"Use verification token to confirm email change to {new_email}. Expires in 15 minutes.",
+                    "created_at": now.isoformat(),
+                }
+            )
+            await record_audit(
+                oid,
+                user["id"],
+                "employee_email_change_initiated",
+                "user",
+                eid,
+                before={"email": emp.get("email")},
+                after={"pending_email": new_email},
+            )
+            email_verification = {
+                "pending_email": new_email,
+                "expires_in_minutes": 15,
+                "verification_token": raw_token,
+            }
+
+    if not upd and not email_verification:
         raise HTTPException(400, "Nothing to update")
-    await db.users.update_one(org_filter(user, {"id": eid}), {"$set": upd})
+
+    if upd:
+        before = {k: emp.get(k) for k in upd}
+        await db.users.update_one(org_filter(user, {"id": eid}), {"$set": upd})
+        await record_audit(oid, user["id"], "employee_profile_updated", "user", eid, before=before, after=upd)
+
     after = await db.users.find_one({"id": eid}, NO_ID)
-    await record_audit(org_id_of(user), user["id"], "employee_profile_updated", "user", eid, after=upd)
-    return public_user(after, admin=True)
+    out = public_user(after, admin=True)
+    if email_verification:
+        out["email_verification"] = email_verification
+    return out
+
+
+@router.post("/org-admin/employees/{eid}/verify-email-change")
+async def verify_employee_email_change(eid: str, body: VerifyEmailChangeIn, user: dict = Depends(require_org_admin())):
+    oid = org_id_of(user)
+    emp = await db.users.find_one(org_filter(user, {"id": eid}), NO_ID)
+    if not emp:
+        raise HTTPException(404, "Employee not found")
+    tok_hash = _hash_token(body.token.strip())
+    rec = await db.auth_tokens.find_one(
+        {"org_id": oid, "user_id": eid, "kind": "email_change", "token_hash": tok_hash}
+    )
+    if not rec:
+        raise HTTPException(400, "Invalid email verification token")
+    if rec.get("used"):
+        raise HTTPException(400, "This email verification token has already been used")
+    if rec.get("expires_at", "") < now_utc().isoformat():
+        raise HTTPException(400, "Email verification token has expired")
+    new_email = rec["new_email"]
+    dup = await db.users.find_one({"org_id": oid, "email": new_email, "id": {"$ne": eid}}, {"_id": 0, "id": 1})
+    if dup:
+        raise HTTPException(409, "Email is already in use by another employee")
+    await db.auth_tokens.update_one({"id": rec["id"]}, {"$set": {"used": True, "used_at": now_utc().isoformat()}})
+    await db.users.update_one(org_filter(user, {"id": eid}), {"$set": {"email": new_email}})
+    await record_audit(
+        oid,
+        user["id"],
+        "employee_email_change_verified",
+        "user",
+        eid,
+        before={"email": emp.get("email")},
+        after={"email": new_email},
+    )
+    updated = await db.users.find_one({"id": eid}, NO_ID)
+    return public_user(updated, admin=True)
+
+
+@router.get("/org-admin/profile-change-requests")
+async def list_profile_change_requests(status: Optional[str] = "pending", user: dict = Depends(require_org_admin())):
+    q: dict = {}
+    if status and status != "all":
+        q["status"] = status
+    items = await db.profile_change_requests.find(org_filter(user, q), NO_ID).sort("created_at", -1).to_list(100)
+    return items
+
+
+@router.post("/org-admin/profile-change-requests/{req_id}/decide")
+async def decide_profile_change_request(req_id: str, body: ProfileChangeDecisionIn, user: dict = Depends(require_org_admin())):
+    oid = org_id_of(user)
+    req = await db.profile_change_requests.find_one(org_filter(user, {"id": req_id}), NO_ID)
+    if not req:
+        raise HTTPException(404, "Profile change request not found")
+    if req.get("status") != "pending":
+        raise HTTPException(400, f"Request is already {req.get('status')}")
+    now_iso = now_utc().isoformat()
+    if body.action == "approve":
+        changes = req.get("requested_values") or {}
+        if changes:
+            await db.users.update_one(org_filter(user, {"id": req["user_id"]}), {"$set": changes})
+        await db.profile_change_requests.update_one(
+            org_filter(user, {"id": req_id}),
+            {"$set": {"status": "approved", "decided_by": user["id"], "remarks": body.remarks.strip(), "updated_at": now_iso}},
+        )
+        await record_audit(
+            oid,
+            user["id"],
+            "profile_identity_change_approved",
+            "user",
+            req["user_id"],
+            before=req.get("current_values"),
+            after=changes,
+            meta={"request_id": req_id, "remarks": body.remarks.strip()},
+        )
+        await create_notification(
+            oid,
+            req["user_id"],
+            "Profile Change Approved",
+            "HR has approved and updated your requested profile identity changes.",
+            kind="profile_change",
+            ref_id=req_id,
+        )
+    else:
+        await db.profile_change_requests.update_one(
+            org_filter(user, {"id": req_id}),
+            {"$set": {"status": "rejected", "decided_by": user["id"], "remarks": body.remarks.strip(), "updated_at": now_iso}},
+        )
+        await record_audit(
+            oid,
+            user["id"],
+            "profile_identity_change_rejected",
+            "profile_change_request",
+            req_id,
+            meta={"remarks": body.remarks.strip()},
+        )
+        await create_notification(
+            oid,
+            req["user_id"],
+            "Profile Change Rejected",
+            f"HR declined your profile change request.{f' Reason: {body.remarks.strip()}' if body.remarks.strip() else ''}",
+            kind="profile_change",
+            ref_id=req_id,
+        )
+    return await db.profile_change_requests.find_one(org_filter(user, {"id": req_id}), NO_ID)
 
 
 @router.post("/org-admin/employees/{eid}/documents")

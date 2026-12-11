@@ -486,6 +486,145 @@ export default function OrgAdminPortal() {
     onError: (e: any) => toast(e.message ?? "Action failed", "error"),
   });
 
+  // --- Employee Master Profile Editing & Identity Change Approvals ---
+  const profileReqsQ = useQuery({
+    queryKey: ["profile-change-requests"],
+    queryFn: () => api<any[]>("/org-admin/profile-change-requests?status=pending"),
+    enabled: allowed && section === "employees",
+  });
+
+  const decideProfileReq = useMutation({
+    mutationFn: ({ id, action }: { id: string; action: "approve" | "reject" }) =>
+      api(`/org-admin/profile-change-requests/${id}/decide`, {
+        method: "POST",
+        body: { action, remarks: "" },
+      }),
+    onSuccess: (_, vars) => {
+      qc.invalidateQueries({ queryKey: ["profile-change-requests"] });
+      qc.invalidateQueries({ queryKey: ["org-admin-emps"] });
+      toast(vars.action === "approve" ? "Profile change approved & synced" : "Profile change rejected", "info");
+    },
+    onError: (e: any) => toast(e.message ?? "Could not process request", "error"),
+  });
+
+  const [editEmpId, setEditEmpId] = useState<string | null>(null);
+  const [epLoading, setEpLoading] = useState(false);
+  const [epPrefix, setEpPrefix] = useState("");
+  const [epName, setEpName] = useState("");
+  const [epGender, setEpGender] = useState("");
+  const [epDob, setEpDob] = useState("");
+  const [epBlood, setEpBlood] = useState("");
+  const [epEcName, setEpEcName] = useState("");
+  const [epEcRel, setEpEcRel] = useState("");
+  const [epEcPhone, setEpEcPhone] = useState("");
+  const [epHouse, setEpHouse] = useState("");
+  const [epStreet, setEpStreet] = useState("");
+  const [epCity, setEpCity] = useState("");
+  const [epDistrict, setEpDistrict] = useState("");
+  const [epState, setEpState] = useState("");
+  const [epPin, setEpPin] = useState("");
+  const [epCode, setEpCode] = useState("");
+  const [epEmail, setEpEmail] = useState("");
+  const [epDept, setEpDept] = useState("");
+  const [epDesig, setEpDesig] = useState("");
+  const [epJoin, setEpJoin] = useState("");
+  const [epEmpType, setEpEmpType] = useState("Full-time");
+  const [epPendingEmail, setEpPendingEmail] = useState("");
+  const [epEmailToken, setEpEmailToken] = useState("");
+
+  const openEditEmployeeProfile = async (eid: string) => {
+    try {
+      setEpLoading(true);
+      const res = await api<any>(`/org-admin/employees/${eid}/profile`);
+      const u = res.user ?? {};
+      const ad = u.address ?? {};
+      setEditEmpId(eid);
+      setEpPrefix(u.prefix ?? "");
+      setEpName(u.name ?? "");
+      setEpGender(u.gender ?? "");
+      setEpDob(u.date_of_birth ?? "");
+      setEpBlood(u.blood_group ?? "");
+      setEpEcName(u.emergency_contact?.name ?? "");
+      setEpEcRel(u.emergency_contact?.relation ?? "");
+      setEpEcPhone(u.emergency_contact?.phone ?? "");
+      setEpHouse(ad.house_flat ?? "");
+      setEpStreet(ad.street_locality ?? u.residential_address ?? "");
+      setEpCity(ad.city_town_village ?? "");
+      setEpDistrict(ad.district ?? "");
+      setEpState(ad.state ?? "");
+      setEpPin(ad.pin_code ?? "");
+      setEpCode(u.employee_code ?? "");
+      setEpEmail(u.email ?? "");
+      setEpDept(u.department ?? "");
+      setEpDesig(u.designation ?? "");
+      setEpJoin(u.joining_date ?? "");
+      setEpEmpType(u.employment_type ?? "Full-time");
+      setEpPendingEmail("");
+      setEpEmailToken("");
+    } catch (e: any) {
+      toast(e.message ?? "Could not load employee profile", "error");
+    } finally {
+      setEpLoading(false);
+    }
+  };
+
+  const saveEmpMasterProfile = useMutation({
+    mutationFn: () =>
+      api<any>(`/org-admin/employees/${editEmpId}/profile`, {
+        method: "PATCH",
+        body: {
+          prefix: epPrefix.trim(),
+          name: epName.trim(),
+          gender: epGender.trim(),
+          date_of_birth: epDob.trim(),
+          blood_group: epBlood.trim(),
+          emergency_contact: { name: epEcName.trim(), relation: epEcRel.trim(), phone: epEcPhone.trim() },
+          address: {
+            house_flat: epHouse.trim(),
+            street_locality: epStreet.trim(),
+            city_town_village: epCity.trim(),
+            district: epDistrict.trim(),
+            state: epState.trim(),
+            pin_code: epPin.trim(),
+          },
+          employee_code: epCode.trim(),
+          email: epEmail.trim(),
+          department: epDept.trim(),
+          designation: epDesig.trim(),
+          joining_date: epJoin.trim(),
+          employment_type: epEmpType.trim() || "Full-time",
+        },
+      }),
+    onSuccess: (res) => {
+      qc.invalidateQueries({ queryKey: ["org-admin-emps"] });
+      if (res?.email_verification?.pending_email) {
+        setEpPendingEmail(res.email_verification.pending_email);
+        setEpEmailToken(res.email_verification.verification_token ?? "");
+        toast("Profile synced. Verify the token below to complete institutional email change.", "info");
+      } else {
+        setEditEmpId(null);
+        toast("Employee master profile updated & synced");
+      }
+    },
+    onError: (e: any) => toast(e.message ?? "Could not save employee profile", "error"),
+  });
+
+  const verifyEmpEmailChange = useMutation({
+    mutationFn: () =>
+      api<any>(`/org-admin/employees/${editEmpId}/verify-email-change`, {
+        method: "POST",
+        body: { token: epEmailToken.trim() },
+      }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["org-admin-emps"] });
+      setEpPendingEmail("");
+      setEpEmailToken("");
+      setEditEmpId(null);
+      toast("Institutional email verified & updated");
+    },
+    onError: (e: any) => toast(e.message ?? "Email verification failed", "error"),
+  });
+
   // --- Stage 3E.1 Part B: Single Employee Onboarding ---
   const [obName, setObName] = useState("");
   const [obEmail, setObEmail] = useState("");
@@ -1326,6 +1465,116 @@ export default function OrgAdminPortal() {
         {/* SECTION 2: EMPLOYEES & BULK IMPORT */}
         {section === "employees" && (
           <View style={{ gap: spacing.lg }}>
+            {(profileReqsQ.data ?? []).length > 0 && (
+              <Card
+                style={{ gap: spacing.sm, borderWidth: 1.5, borderColor: colors.brandPrimary }}
+                testID="hr-profile-change-requests"
+              >
+                <T variant="h3">Pending Profile Identity Change Requests ({(profileReqsQ.data ?? []).length})</T>
+                {(profileReqsQ.data ?? []).map((req: any) => (
+                  <View key={req.id} style={[styles.toggleRow, { borderBottomColor: colors.divider, flexWrap: "wrap", gap: spacing.xs }]}>
+                    <View style={{ flex: 1, minWidth: 200 }}>
+                      <T variant="bodyMedium">{req.employee_name} ({req.employee_code})</T>
+                      <T variant="caption" color="muted">
+                        {Object.entries(req.requested_values ?? {})
+                          .map(([k, v]) => `${k === "date_of_birth" ? "DOB" : "Name"}: ${req.current_values?.[k] || "—"} → ${v}`)
+                          .join(" · ")}
+                      </T>
+                    </View>
+                    <View style={{ flexDirection: "row", gap: 6 }}>
+                      <Button
+                        small
+                        title="Approve"
+                        icon="checkmark-outline"
+                        loading={decideProfileReq.isPending}
+                        onPress={() => decideProfileReq.mutate({ id: req.id, action: "approve" })}
+                      />
+                      <Button
+                        small
+                        variant="danger"
+                        title="Reject"
+                        icon="close-outline"
+                        loading={decideProfileReq.isPending}
+                        onPress={() => decideProfileReq.mutate({ id: req.id, action: "reject" })}
+                      />
+                    </View>
+                  </View>
+                ))}
+              </Card>
+            )}
+
+            {editEmpId && (
+              <Card style={{ gap: spacing.md, borderWidth: 1.5, borderColor: colors.brandPrimary }} testID="hr-edit-employee-profile-card">
+                <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
+                  <T variant="h3">Edit Employee Master Profile</T>
+                  <Button small variant="secondary" title="Close" onPress={() => setEditEmpId(null)} />
+                </View>
+                <T variant="caption" color="muted">
+                  Official Information (single master record; changes sync automatically to employee profile)
+                </T>
+                <View style={styles.navRow}>
+                  <View style={{ flex: 1, minWidth: 110 }}><Field label="Employee ID" value={epCode} onChangeText={setEpCode} /></View>
+                  <View style={{ flex: 1, minWidth: 180 }}><Field label="Institutional Email" value={epEmail} onChangeText={setEpEmail} /></View>
+                  <View style={{ flex: 1, minWidth: 130 }}><Field label="Department" value={epDept} onChangeText={setEpDept} /></View>
+                </View>
+                <View style={styles.navRow}>
+                  <View style={{ flex: 1, minWidth: 130 }}><Field label="Designation" value={epDesig} onChangeText={setEpDesig} /></View>
+                  <View style={{ flex: 1, minWidth: 130 }}><Field label="Joining Date (YYYY-MM-DD)" value={epJoin} onChangeText={setEpJoin} /></View>
+                  <View style={{ flex: 1, minWidth: 130 }}><Field label="Employment Type (Full-time / Part-time)" value={epEmpType} onChangeText={setEpEmpType} /></View>
+                </View>
+                <T variant="caption" color="muted">Personal Information</T>
+                <View style={styles.navRow}>
+                  <View style={{ flex: 1, minWidth: 90 }}><Field label="Prefix" value={epPrefix} onChangeText={setEpPrefix} placeholder="Dr. / Mr. / Ms." /></View>
+                  <View style={{ flex: 2, minWidth: 160 }}><Field label="Full Name" value={epName} onChangeText={setEpName} /></View>
+                  <View style={{ flex: 1, minWidth: 120 }}><Field label="Gender" value={epGender} onChangeText={setEpGender} placeholder="Male / Female / Other" /></View>
+                </View>
+                <View style={styles.navRow}>
+                  <View style={{ flex: 1, minWidth: 130 }}><Field label="Date of Birth (YYYY-MM-DD)" value={epDob} onChangeText={setEpDob} /></View>
+                  <View style={{ flex: 1, minWidth: 110 }}><Field label="Blood Group" value={epBlood} onChangeText={setEpBlood} placeholder="O+ / A− / Unknown" /></View>
+                </View>
+                <View style={styles.navRow}>
+                  <View style={{ flex: 1, minWidth: 130 }}><Field label="Emergency Contact Name" value={epEcName} onChangeText={setEpEcName} /></View>
+                  <View style={{ flex: 1, minWidth: 120 }}><Field label="Relationship" value={epEcRel} onChangeText={setEpEcRel} /></View>
+                  <View style={{ flex: 1, minWidth: 130 }}><Field label="Emergency Mobile" value={epEcPhone} onChangeText={setEpEcPhone} /></View>
+                </View>
+                <View style={styles.navRow}>
+                  <View style={{ flex: 1, minWidth: 120 }}><Field label="House / Flat No." value={epHouse} onChangeText={setEpHouse} /></View>
+                  <View style={{ flex: 2, minWidth: 160 }}><Field label="Street / Locality" value={epStreet} onChangeText={setEpStreet} /></View>
+                  <View style={{ flex: 1, minWidth: 120 }}><Field label="City / Town / Village" value={epCity} onChangeText={setEpCity} /></View>
+                </View>
+                <View style={styles.navRow}>
+                  <View style={{ flex: 1, minWidth: 120 }}><Field label="District" value={epDistrict} onChangeText={setEpDistrict} /></View>
+                  <View style={{ flex: 1, minWidth: 120 }}><Field label="State" value={epState} onChangeText={setEpState} /></View>
+                  <View style={{ flex: 1, minWidth: 100 }}><Field label="PIN Code" value={epPin} onChangeText={setEpPin} /></View>
+                </View>
+                <Button
+                  small
+                  title="Save Master Profile"
+                  icon="checkmark-circle-outline"
+                  loading={saveEmpMasterProfile.isPending}
+                  onPress={() => saveEmpMasterProfile.mutate()}
+                />
+                {!!epPendingEmail && (
+                  <View style={[styles.infoBox, { backgroundColor: colors.surfaceSecondary, gap: spacing.xs }]}>
+                    <T variant="bodyMedium">Verify Institutional Email Change → {epPendingEmail}</T>
+                    <Field
+                      label="Verification Token"
+                      value={epEmailToken}
+                      onChangeText={setEpEmailToken}
+                      placeholder="Paste verification token"
+                    />
+                    <Button
+                      small
+                      title="Verify & Apply New Email"
+                      icon="shield-checkmark-outline"
+                      loading={verifyEmpEmailChange.isPending}
+                      onPress={() => verifyEmpEmailChange.mutate()}
+                    />
+                  </View>
+                )}
+              </Card>
+            )}
+
             <Card style={{ gap: spacing.md }} testID="employee-onboard-card">
               <T variant="h3">Onboard New Employee</T>
               <View style={styles.navRow}>
@@ -1396,24 +1645,34 @@ export default function OrgAdminPortal() {
                       </T>
                     </View>
                     <StatusBadge status={stLabel} />
-                    {e.id !== user.id && (
-                      <View style={{ flexDirection: "row", gap: 6, flexWrap: "wrap" }}>
-                        {stLabel === "Pending Registration" && (
-                          <Button small variant="secondary" title="Resend Invite" onPress={() => hrAccountAction.mutate({ id: e.id, action: "resend-activation" })} />
-                        )}
-                        <Button small variant="secondary" title="Reset Password" onPress={() => hrAccountAction.mutate({ id: e.id, action: "initiate-reset" })} />
-                        <Button small variant="secondary" title="Revoke Sessions" onPress={() => hrAccountAction.mutate({ id: e.id, action: "revoke-sessions" })} />
-                        {stLabel === "Active" && (
-                          <Button small variant="ghost" title="Suspend" onPress={() => hrAccountAction.mutate({ id: e.id, action: "status", status: "suspended" })} />
-                        )}
-                        <Button
-                          small
-                          variant={stLabel === "Deactivated" ? "secondary" : "danger"}
-                          title={stLabel === "Deactivated" ? "Activate" : "Deactivate"}
-                          onPress={() => hrAccountAction.mutate({ id: e.id, action: "status", status: stLabel === "Deactivated" ? "active" : "deactivated" })}
-                        />
-                      </View>
-                    )}
+                    <View style={{ flexDirection: "row", gap: 6, flexWrap: "wrap" }}>
+                      <Button
+                        small
+                        variant="secondary"
+                        title="Edit Profile"
+                        icon="create-outline"
+                        loading={epLoading && editEmpId === e.id}
+                        onPress={() => openEditEmployeeProfile(e.id)}
+                      />
+                      {e.id !== user.id && (
+                        <>
+                          {stLabel === "Pending Registration" && (
+                            <Button small variant="secondary" title="Resend Invite" onPress={() => hrAccountAction.mutate({ id: e.id, action: "resend-activation" })} />
+                          )}
+                          <Button small variant="secondary" title="Reset Password" onPress={() => hrAccountAction.mutate({ id: e.id, action: "initiate-reset" })} />
+                          <Button small variant="secondary" title="Revoke Sessions" onPress={() => hrAccountAction.mutate({ id: e.id, action: "revoke-sessions" })} />
+                          {stLabel === "Active" && (
+                            <Button small variant="ghost" title="Suspend" onPress={() => hrAccountAction.mutate({ id: e.id, action: "status", status: "suspended" })} />
+                          )}
+                          <Button
+                            small
+                            variant={stLabel === "Deactivated" ? "secondary" : "danger"}
+                            title={stLabel === "Deactivated" ? "Activate" : "Deactivate"}
+                            onPress={() => hrAccountAction.mutate({ id: e.id, action: "status", status: stLabel === "Deactivated" ? "active" : "deactivated" })}
+                          />
+                        </>
+                      )}
+                    </View>
                   </View>
                 );
               })}

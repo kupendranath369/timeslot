@@ -52,7 +52,7 @@ export default function RootLayout() {
     "Geist-Medium": require("../assets/fonts/Geist-Medium.ttf"),
     "Geist-SemiBold": require("../assets/fonts/Geist-SemiBold.ttf"),
     "Geist-Bold": require("../assets/fonts/Geist-Bold.ttf"),
-    Ionicons: require("@react-native-vector-icons/ionicons/fonts/Ionicons.ttf"),
+    Ionicons: require("../assets/fonts/Ionicons.ttf"),
   });
   const [prefLoaded, setPrefLoaded] = useState(false);
 
