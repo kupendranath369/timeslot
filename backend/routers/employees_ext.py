@@ -289,31 +289,14 @@ async def update_my_profile(body: ExtendedProfileUpdateIn, user: dict = Depends(
     # Block attempts to modify official HR-controlled fields
     attempted_official = [k for k in dumped.keys() if k in OFFICIAL_ONLY_FIELDS and dumped[k] is not None]
 
-    # Directly self-editable personal fields
+    # Directly self-editable personal fields (all Personal Information saves directly; Official Information remains HR-only)
     raw: dict = {}
-    is_hr_self = user.get("role") in ("hr_admin", "org_admin")
-
-    # Identity fields (name, date_of_birth):
-    # - HR/Org Admin can update directly
-    # - Initial empty Date of Birth can be set directly by employee
-    # - Modifying an already-set Name or Date of Birth by a regular employee requires HR approval
-    identity_changes: dict = {}
     if "name" in dumped and dumped["name"] is not None:
         new_name = dumped["name"].strip()
-        existing_name = (user.get("name") or "").strip()
-        if new_name and new_name != existing_name:
-            if is_hr_self or not existing_name:
-                raw["name"] = new_name
-            else:
-                identity_changes["name"] = new_name
+        if new_name:
+            raw["name"] = new_name
     if "date_of_birth" in dumped and dumped["date_of_birth"] is not None:
-        norm_dob = _normalize_date(dumped["date_of_birth"], "Date of Birth")
-        existing_dob = (user.get("date_of_birth") or "").strip()
-        if norm_dob and norm_dob != existing_dob:
-            if is_hr_self or not existing_dob:
-                raw["date_of_birth"] = norm_dob
-            else:
-                identity_changes["date_of_birth"] = norm_dob
+        raw["date_of_birth"] = _normalize_date(dumped["date_of_birth"], "Date of Birth")
     if "prefix" in dumped and dumped["prefix"] is not None:
         p = dumped["prefix"].strip()
         if p and p not in VALID_PREFIXES:
@@ -360,76 +343,18 @@ async def update_my_profile(body: ExtendedProfileUpdateIn, user: dict = Depends(
     if "profile_photo_url" in dumped and dumped["profile_photo_url"] is not None:
         raw["profile_photo_url"] = dumped["profile_photo_url"]
 
-    if attempted_official and not raw and not identity_changes:
+    if attempted_official and not raw:
         raise HTTPException(403, "Official information is read-only and can only be modified by an HR Administrator")
-    if not raw and not identity_changes:
+    if not raw:
         raise HTTPException(400, "No editable personal fields provided")
 
     oid = org_id_of(user)
-    if raw:
-        before = {k: user.get(k) for k in raw}
-        await db.users.update_one(org_filter(user, {"id": user["id"]}), {"$set": raw})
-        if "date_of_birth" in raw and not identity_changes:
-            await db.profile_change_requests.update_many(
-                org_filter(user, {"user_id": user["id"], "status": "pending", "requested_values.date_of_birth": {"$exists": True}}),
-                {"$set": {"status": "superseded", "updated_at": now_utc().isoformat()}},
-            )
-        await record_audit(oid, user["id"], "employee_self_profile_updated", "user", user["id"], before=before, after=raw)
-
-    pending_req = None
-    if identity_changes:
-        now_iso = now_utc().isoformat()
-        # Supersede any older pending identity request for this user
-        await db.profile_change_requests.update_many(
-            org_filter(user, {"user_id": user["id"], "status": "pending"}),
-            {"$set": {"status": "superseded", "updated_at": now_iso}},
-        )
-        pending_req = {
-            "id": new_id(),
-            "org_id": oid,
-            "user_id": user["id"],
-            "employee_code": user.get("employee_code") or "",
-            "employee_name": user.get("name") or "",
-            "department": user.get("department") or "",
-            "current_values": {k: user.get(k) for k in identity_changes},
-            "requested_values": identity_changes,
-            "reason": (body.change_reason or "").strip(),
-            "status": "pending",
-            "created_at": now_iso,
-            "updated_at": now_iso,
-        }
-        await db.profile_change_requests.insert_one(dict(pending_req))
-        pending_req.pop("_id", None)
-        await record_audit(
-            oid,
-            user["id"],
-            "profile_identity_change_requested",
-            "profile_change_request",
-            pending_req["id"],
-            before=pending_req["current_values"],
-            after=identity_changes,
-        )
-        # Notify HR / Org Admins
-        hrs = await db.users.find(
-            {"org_id": oid, "active": True, "role": {"$in": ["hr_admin", "org_admin"]}},
-            {"_id": 0, "id": 1},
-        ).to_list(20)
-        fields_str = ", ".join(k.replace("_", " ").title() for k in identity_changes.keys())
-        for hr in hrs:
-            await create_notification(
-                oid,
-                hr["id"],
-                "Profile Change Request",
-                f"{user.get('name')} requested an update to {fields_str}.",
-                kind="profile_change",
-                ref_id=pending_req["id"],
-            )
+    before = {k: user.get(k) for k in raw}
+    await db.users.update_one(org_filter(user, {"id": user["id"]}), {"$set": raw})
+    await record_audit(oid, user["id"], "employee_self_profile_updated", "user", user["id"], before=before, after=raw)
 
     updated = await db.users.find_one({"id": user["id"]}, NO_ID)
-    out = public_user(updated)
-    if pending_req:
-        out["pending_change_request"] = pending_req
-    return out
+    return public_user(updated)
 
 
 @router.get("/org-admin/employees/{eid}/profile")

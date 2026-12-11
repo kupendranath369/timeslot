@@ -135,7 +135,6 @@ export default function Profile() {
 
   const pUser = profileQ.data?.user ?? user;
   const org = profileQ.data?.organisation;
-  const pendingReqs: any[] = profileQ.data?.pending_change_requests ?? [];
 
   const startEdit = () => {
     const addr = pUser?.address ?? {};
@@ -181,16 +180,12 @@ export default function Profile() {
           },
         },
       }),
-    onSuccess: async (res) => {
+    onSuccess: async () => {
       setEditing(false);
       await refreshUser();
       qc.invalidateQueries({ queryKey: ["my-profile"] });
       qc.invalidateQueries({ queryKey: ["dashboard"] });
-      if (res?.pending_change_request) {
-        toast("Personal info saved. Name / Date of Birth change sent for HR approval.", "info");
-      } else {
-        toast("Personal information updated");
-      }
+      toast("Personal information updated");
     },
     onError: (e: any) => toast(e.message ?? "Could not update profile", "error"),
   });
@@ -361,32 +356,6 @@ export default function Profile() {
         {/* TAB 1: PERSONAL INFORMATION */}
         {activeTab === "personal" && (
           <View style={{ gap: spacing.md }} testID="personal-info-tab">
-            {/* Pending HR Approval Banner */}
-            {pendingReqs.length > 0 && (
-              <Card
-                style={{
-                  backgroundColor: colors.brandTertiary,
-                  borderColor: colors.brandPrimary,
-                  borderWidth: 1,
-                  gap: 4,
-                }}
-                testID="pending-profile-change-banner"
-              >
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                  <Ionicons name="time-outline" size={16} color={colors.brandPrimary} />
-                  <T variant="bodyMedium" color="brandPrimary">
-                    Pending HR Approval
-                  </T>
-                </View>
-                <T variant="caption" color="muted">
-                  Requested update:{" "}
-                  {Object.entries(pendingReqs[0].requested_values ?? {})
-                    .map(([k, v]) => `${k === "date_of_birth" ? "Date of Birth" : "Full Name"} → ${k === "date_of_birth" ? fmtDDMMYYYY(String(v)) : String(v)}`)
-                    .join(" · ")}
-                </T>
-              </Card>
-            )}
-
             {/* Photo Controls Card */}
             <Card style={{ gap: spacing.sm }}>
               <View style={styles.sectionHeader}>
@@ -458,15 +427,7 @@ export default function Profile() {
                   <InfoRow icon="ribbon-outline" label="Prefix" value={pUser?.prefix || "—"} />
                   <InfoRow icon="person-outline" label="Full Name" value={pUser?.name || "—"} />
                   <InfoRow icon="male-female-outline" label="Gender" value={pUser?.gender || "—"} />
-                  <InfoRow
-                    icon="calendar-outline"
-                    label="Date of Birth"
-                    value={
-                      pendingReqs[0]?.requested_values?.date_of_birth
-                        ? `${fmtDDMMYYYY(pUser?.date_of_birth)} (Pending HR: ${fmtDDMMYYYY(pendingReqs[0].requested_values.date_of_birth)})`
-                        : fmtDDMMYYYY(pUser?.date_of_birth)
-                    }
-                  />
+                  <InfoRow icon="calendar-outline" label="Date of Birth" value={fmtDDMMYYYY(pUser?.date_of_birth)} />
                   <InfoRow icon="water-outline" label="Blood Group" value={pUser?.blood_group || "—"} />
                 </View>
               ) : (
@@ -480,7 +441,7 @@ export default function Profile() {
                   />
                   <View style={{ gap: 4 }}>
                     <Field
-                      label="Full Name (changes require HR approval)"
+                      label="Full Name"
                       value={fullName}
                       onChangeText={setFullName}
                       placeholder="Full Name"
@@ -496,7 +457,7 @@ export default function Profile() {
                   />
                   <View style={{ gap: 6 }}>
                     <T variant="caption" color="muted">
-                      Date of Birth (DD/MM/YYYY · changes require HR approval)
+                      Date of Birth (DD/MM/YYYY)
                     </T>
                     {Platform.OS === "web" ? (
                       createElement("input", {
