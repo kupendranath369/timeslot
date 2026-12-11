@@ -5,6 +5,7 @@ import { Platform, View } from "react-native";
 
 import { useAuth } from "@/src/auth";
 import { OfflineBanner } from "@/src/components/OfflineBanner";
+import { TopNotificationBar } from "@/src/components/TopNotificationBar";
 import { font, useTheme } from "@/src/theme";
 
 export default function TabsLayout() {
@@ -18,6 +19,7 @@ export default function TabsLayout() {
 
   return (
     <View style={{ flex: 1 }}>
+      <TopNotificationBar />
       <OfflineBanner />
       <Tabs
         screenListeners={{
