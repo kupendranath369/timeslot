@@ -303,6 +303,13 @@ export default function Profile() {
               <T variant="caption" color="muted" testID="profile-emp-code" numberOfLines={1}>
                 {pUser?.employee_code}{pUser?.department ? ` · ${pUser.department}` : ""}
               </T>
+              {!!currentPhoto && (
+                <Pressable onPress={removePhoto} disabled={photoBusy} testID="remove-photo-button" style={{ alignSelf: "flex-start", marginTop: 2 }}>
+                  <T variant="caption" color="error">
+                    Remove photo
+                  </T>
+                </Pressable>
+              )}
             </View>
           </View>
         </Card>
@@ -356,38 +363,6 @@ export default function Profile() {
         {/* TAB 1: PERSONAL INFORMATION */}
         {activeTab === "personal" && (
           <View style={{ gap: spacing.md }} testID="personal-info-tab">
-            {/* Photo Controls Card */}
-            <Card style={{ gap: spacing.sm }}>
-              <View style={styles.sectionHeader}>
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                  <Ionicons name="image-outline" size={16} color={colors.brandPrimary} />
-                  <T variant="bodyMedium">Profile Photograph</T>
-                </View>
-                <View style={{ flexDirection: "row", gap: spacing.xs }}>
-                  <Button
-                    small
-                    variant="secondary"
-                    icon="cloud-upload-outline"
-                    title={currentPhoto ? "Change" : "Upload"}
-                    loading={photoBusy}
-                    onPress={pickAndUploadPhoto}
-                    testID="upload-photo-button"
-                  />
-                  {!!currentPhoto && (
-                    <Button
-                      small
-                      variant="danger"
-                      icon="trash-outline"
-                      title="Remove"
-                      loading={photoBusy}
-                      onPress={removePhoto}
-                      testID="remove-photo-button"
-                    />
-                  )}
-                </View>
-              </View>
-            </Card>
-
             {/* Personal Details Card */}
             <Card style={{ gap: spacing.md }}>
               <View style={styles.sectionHeader}>

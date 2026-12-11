@@ -3,7 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import dayjs from "dayjs";
 import { router } from "expo-router";
 import { useEffect, useState } from "react";
-import { Modal, Pressable, RefreshControl, ScrollView, StyleSheet, View } from "react-native";
+import { Image, Modal, Pressable, RefreshControl, ScrollView, StyleSheet, View } from "react-native";
 import Animated, { FadeInDown } from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
@@ -88,9 +88,10 @@ export default function Home() {
   const missedCheckout = (monthQ.data?.logs ?? []).find(
     (l: any) => l.date < todayIso && l.punch_in && !l.punch_out,
   );
-  const TILES: { label: string; icon: string; color: string; onPress: () => void }[] = [
+  const LEAVE_ICON = require("../../assets/images/leave-icon.png");
+  const TILES: { label: string; icon?: string; image?: any; color: string; onPress: () => void }[] = [
     { label: "Attendance", icon: "calendar-outline", color: "#1D8A56", onPress: () => router.push("/(tabs)/attendance") },
-    { label: "Leave", icon: "leaf-outline", color: "#1D8A56", onPress: () => router.push("/(tabs)/leaves") },
+    { label: "Leave", image: LEAVE_ICON, color: "#1D8A56", onPress: () => router.push("/(tabs)/leaves") },
     { label: "On Duty", icon: "briefcase-outline", color: "#E88C43", onPress: () => router.push(d?.organisation?.education_mode ? "/academic" : "/(tabs)/attendance") },
     { label: "Performance", icon: "trending-up-outline", color: "#1D8A56", onPress: () => router.push("/(tabs)/performance") },
     { label: "Regularise", icon: "clipboard-outline", color: "#E88C43", onPress: () => { setRegDate(undefined); setRegOpen(true); } },
@@ -340,7 +341,11 @@ export default function Home() {
                     },
                   ]}
                 >
-                  <Ionicons name={t.icon as any} size={24} color={t.color} />
+                  {t.image ? (
+                    <Image source={t.image} style={{ width: 28, height: 28 }} resizeMode="contain" />
+                  ) : (
+                    <Ionicons name={t.icon as any} size={24} color={t.color} />
+                  )}
                   <T variant="caption" color="onSurface" style={{ fontFamily: font.semibold }}>
                     {t.label}
                   </T>

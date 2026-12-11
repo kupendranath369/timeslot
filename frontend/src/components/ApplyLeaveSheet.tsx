@@ -1,11 +1,11 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import dayjs from "dayjs";
 import { useState } from "react";
-import { Pressable, StyleSheet, View } from "react-native";
+import { Pressable, ScrollView, StyleSheet, View } from "react-native";
 
 import { api } from "@/src/api";
 import { useAuth } from "@/src/auth";
-import { DateField, TimeField } from "@/src/components/calendar";
+import { DateField } from "@/src/components/calendar";
 import { Button, ChipRow, Field, Segmented, Sheet, T } from "@/src/components/ui";
 import { useToast } from "@/src/toast";
 import { radius, spacing, useTheme } from "@/src/theme";
@@ -25,6 +25,16 @@ function parseMinutes(hhmm: string): number | null {
   if (h < 0 || h > 23 || m < 0 || m > 59) return null;
   return h * 60 + m;
 }
+
+const ALL_TIME_SLOTS: { value: string; label: string }[] = Array.from({ length: 48 }, (_, i) => {
+  const h = Math.floor(i / 2);
+  const m = (i % 2) * 30;
+  const value = `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
+  const period = h >= 12 ? "PM" : "AM";
+  const h12 = h % 12 === 0 ? 12 : h % 12;
+  const label = `${String(h12).padStart(2, "0")}:${String(m).padStart(2, "0")} ${period}`;
+  return { value, label };
+});
 
 function addHours(hhmm: string, hrs: number): string {
   const mins = parseMinutes(hhmm);
@@ -168,14 +178,93 @@ export function ApplyLeaveSheet({ visible, onClose, balance }: { visible: boolea
 
       {isShort && (
         <View style={{ gap: spacing.sm }}>
-          <View style={styles.timeRow}>
-            <View style={{ flex: 1 }}>
-              <TimeField label="From (HH:MM)" value={startTime} onChange={setStartTime} testID="short-leave-start-time" />
+          <View style={{ gap: 6 }}>
+            <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
+              <T variant="caption" color="muted">
+                From Time
+              </T>
+              <T variant="caption" color="brandPrimary">
+                {startTime}
+              </T>
             </View>
-            <View style={{ flex: 1 }}>
-              <TimeField label="To (HH:MM)" value={endTime} onChange={setEndTime} testID="short-leave-end-time" />
-            </View>
+            <ScrollView
+              nestedScrollEnabled
+              style={[styles.timeGridBox, { backgroundColor: colors.surfaceSecondary, borderColor: colors.border }]}
+              contentContainerStyle={styles.timeGridContent}
+              testID="short-leave-start-time"
+            >
+              {ALL_TIME_SLOTS.map((slot) => {
+                const active = startTime === slot.value;
+                return (
+                  <Pressable
+                    key={`from-${slot.value}`}
+                    onPress={() => {
+                      setStartTime(slot.value);
+                      const sMin = parseMinutes(slot.value);
+                      const eMin = parseMinutes(endTime);
+                      if (sMin !== null && (eMin === null || eMin <= sMin || eMin - sMin > 240)) {
+                        setEndTime(addHours(slot.value, 1));
+                      }
+                    }}
+                    style={[
+                      styles.timeChip,
+                      {
+                        backgroundColor: active ? colors.brandPrimary : colors.surface,
+                        borderColor: active ? colors.brandPrimary : colors.border,
+                      },
+                    ]}
+                  >
+                    <T variant="caption" color={active ? "#FFFFFF" : "onSurface"} style={{ fontSize: 11 }}>
+                      {slot.label}
+                    </T>
+                  </Pressable>
+                );
+              })}
+            </ScrollView>
           </View>
+
+          <View style={{ gap: 6 }}>
+            <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
+              <T variant="caption" color="muted">
+                To Time
+              </T>
+              <T variant="caption" color="brandPrimary">
+                {endTime}
+              </T>
+            </View>
+            <ScrollView
+              nestedScrollEnabled
+              style={[styles.timeGridBox, { backgroundColor: colors.surfaceSecondary, borderColor: colors.border }]}
+              contentContainerStyle={styles.timeGridContent}
+              testID="short-leave-end-time"
+            >
+              {ALL_TIME_SLOTS.map((slot) => {
+                const active = endTime === slot.value;
+                const slotMin = parseMinutes(slot.value) ?? 0;
+                const disabled = startMin !== null && slotMin <= startMin;
+                return (
+                  <Pressable
+                    key={`to-${slot.value}`}
+                    disabled={disabled}
+                    onPress={() => setEndTime(slot.value)}
+                    style={[
+                      styles.timeChip,
+                      {
+                        backgroundColor: active ? colors.brandPrimary : colors.surface,
+                        borderColor: active ? colors.brandPrimary : colors.border,
+                        opacity: disabled ? 0.35 : 1,
+                      },
+                    ]}
+                  >
+                    <T variant="caption" color={active ? "#FFFFFF" : "onSurface"} style={{ fontSize: 11 }}>
+                      {slot.label}
+                    </T>
+                  </Pressable>
+                );
+              })}
+            </ScrollView>
+          </View>
+
           <View style={styles.presetRow}>
             {[
               { hrs: 1, label: "1 hr" },
@@ -230,7 +319,9 @@ export function ApplyLeaveSheet({ visible, onClose, balance }: { visible: boolea
 }
 
 const styles = StyleSheet.create({
-  timeRow: { flexDirection: "row", gap: spacing.md },
+  timeGridBox: { maxHeight: 132, borderRadius: radius.md, borderWidth: 1 },
+  timeGridContent: { flexDirection: "row", flexWrap: "wrap", gap: 6, padding: spacing.xs },
+  timeChip: { paddingHorizontal: 8, paddingVertical: 6, borderRadius: radius.sm, borderWidth: 1, minWidth: 74, alignItems: "center" },
   presetRow: { flexDirection: "row", flexWrap: "wrap", gap: spacing.xs },
   presetPill: { paddingHorizontal: spacing.sm + 2, paddingVertical: 6, borderRadius: radius.pill, borderWidth: 1 },
   summary: { padding: spacing.lg, borderRadius: radius.md, gap: 2 },
