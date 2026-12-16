@@ -18,7 +18,20 @@ type ProfileTab = "personal" | "official";
 
 const PREFIX_OPTIONS = ["Prof.", "Dr.", "Mr.", "Ms.", "Mrs."] as const;
 const GENDER_OPTIONS = ["Male", "Female", "Other", "Prefer not to disclose"] as const;
-const BLOOD_GROUP_OPTIONS = ["A+", "A−", "B+", "B−", "AB+", "AB−", "O+", "O−", "Unknown"] as const;
+const BLOOD_GROUP_OPTIONS = ["A+", "A-", "B+", "B-", "AB+", "AB-", "O+", "O-", "Unknown"] as const;
+
+function normalizeBloodGroup(val?: string | null): string {
+  if (!val) return "";
+  const cleaned = val.trim().replace(/[\u2212\u2013\u2014]/g, "-");
+  if (!cleaned) return "";
+  if (/^(unknown|n\/a|na|none)$/i.test(cleaned)) return "Unknown";
+  const compact = cleaned
+    .replace(/\s+/g, "")
+    .replace(/positive|\+ve/gi, "+")
+    .replace(/negative|-ve/gi, "-")
+    .toUpperCase();
+  return (BLOOD_GROUP_OPTIONS as readonly string[]).includes(compact) ? compact : cleaned;
+}
 
 function fmtDDMMYYYY(iso?: string | null): string {
   if (!iso) return "—";
@@ -142,7 +155,7 @@ export default function Profile() {
     setFullName(pUser?.name ?? "");
     setGender(pUser?.gender ?? "");
     setDob(pUser?.date_of_birth ?? "");
-    setBloodGroup(pUser?.blood_group ?? "");
+    setBloodGroup(normalizeBloodGroup(pUser?.blood_group));
     setEcName(pUser?.emergency_contact?.name ?? "");
     setEcRelation(pUser?.emergency_contact?.relation ?? "");
     setEcPhone(pUser?.emergency_contact?.phone ?? "");
@@ -164,7 +177,7 @@ export default function Profile() {
           name: fullName.trim() || undefined,
           gender,
           date_of_birth: toIsoDate(dob),
-          blood_group: bloodGroup,
+          blood_group: normalizeBloodGroup(bloodGroup),
           emergency_contact: {
             name: ecName.trim(),
             relation: ecRelation.trim(),
@@ -403,7 +416,7 @@ export default function Profile() {
                   <InfoRow icon="person-outline" label="Full Name" value={pUser?.name || "—"} />
                   <InfoRow icon="male-female-outline" label="Gender" value={pUser?.gender || "—"} />
                   <InfoRow icon="calendar-outline" label="Date of Birth" value={fmtDDMMYYYY(pUser?.date_of_birth)} />
-                  <InfoRow icon="water-outline" label="Blood Group" value={pUser?.blood_group || "—"} />
+                  <InfoRow icon="water-outline" label="Blood Group" value={normalizeBloodGroup(pUser?.blood_group) || "—"} />
                 </View>
               ) : (
                 <View style={{ gap: spacing.md }}>

@@ -34,7 +34,7 @@ router = APIRouter()
 VALID_PREFIXES = {"Prof.", "Dr.", "Mr.", "Ms.", "Mrs."}
 VALID_GENDERS = {"Male", "Female", "Other", "Prefer not to disclose"}
 VALID_BLOOD_GROUPS = {
-    "A+", "A−", "A-", "B+", "B−", "B-", "AB+", "AB−", "AB-", "O+", "O−", "O-", "Unknown"
+    "A+", "A-", "B+", "B-", "AB+", "AB-", "O+", "O-", "Unknown"
 }
 VALID_EMPLOYMENT_TYPES = {"Full-time", "Part-time", "Contract", "Intern", "Visiting"}
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
@@ -47,10 +47,19 @@ def _normalize_blood_group(val: Optional[str]) -> Optional[str]:
     s = val.strip()
     if not s:
         return ""
-    if s not in VALID_BLOOD_GROUPS:
+    # Normalize Unicode minus/dashes (U+2212, en-dash, em-dash) to ASCII hyphen
+    norm = re.sub(r"[\u2212\u2013\u2014]", "-", s)
+    low = re.sub(r"\s+", " ", norm).lower()
+    if low in ("unknown", "n/a", "na", "none", "not known", "-"):
+        return "Unknown"
+    # Accept variants like "o+", "O +ve", "A positive", "ab -ve", "B negative"
+    compact = re.sub(r"\s+", "", low)
+    compact = compact.replace("positive", "+").replace("+ve", "+")
+    compact = compact.replace("negative", "-").replace("-ve", "-")
+    canonical = compact.upper()
+    if canonical not in VALID_BLOOD_GROUPS:
         raise HTTPException(400, "Invalid blood group selection")
-    # Standardize ASCII hyphen to Unicode minus for consistency
-    return s.replace("-", "−")
+    return canonical
 
 
 def _normalize_date(val: Optional[str], field_label: str) -> Optional[str]:

@@ -1,7 +1,8 @@
+import { Ionicons } from "@react-native-vector-icons/ionicons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import dayjs from "dayjs";
 import { useState } from "react";
-import { Pressable, ScrollView, StyleSheet, View } from "react-native";
+import { Modal, Pressable, ScrollView, StyleSheet, View } from "react-native";
 
 import { api } from "@/src/api";
 import { useAuth } from "@/src/auth";
@@ -36,6 +37,43 @@ const ALL_TIME_SLOTS: { value: string; label: string }[] = Array.from({ length: 
   return { value, label };
 });
 
+function formatTime12h(hhmm: string): string {
+  const mins = parseMinutes(hhmm);
+  if (mins === null) return hhmm;
+  const h = Math.floor(mins / 60);
+  const m = mins % 60;
+  const period = h >= 12 ? "PM" : "AM";
+  const h12 = h % 12 === 0 ? 12 : h % 12;
+  return `${String(h12).padStart(2, "0")}:${String(m).padStart(2, "0")} ${period}`;
+}
+
+const TIME_CHART_GROUPS: { title: string; icon: "sunny-outline" | "partly-sunny-outline" | "moon-outline"; slots: { value: string; label: string }[] }[] = [
+  {
+    title: "Morning (06:00 AM – 11:30 AM)",
+    icon: "sunny-outline",
+    slots: ALL_TIME_SLOTS.filter((s) => {
+      const m = parseMinutes(s.value) ?? 0;
+      return m >= 360 && m < 720;
+    }),
+  },
+  {
+    title: "Afternoon (12:00 PM – 05:30 PM)",
+    icon: "partly-sunny-outline",
+    slots: ALL_TIME_SLOTS.filter((s) => {
+      const m = parseMinutes(s.value) ?? 0;
+      return m >= 720 && m < 1080;
+    }),
+  },
+  {
+    title: "Evening & Night (06:00 PM – 05:30 AM)",
+    icon: "moon-outline",
+    slots: [
+      ...ALL_TIME_SLOTS.filter((s) => (parseMinutes(s.value) ?? 0) >= 1080),
+      ...ALL_TIME_SLOTS.filter((s) => (parseMinutes(s.value) ?? 0) < 360),
+    ],
+  },
+];
+
 function addHours(hhmm: string, hrs: number): string {
   const mins = parseMinutes(hhmm);
   if (mins === null) return "11:00";
@@ -56,6 +94,8 @@ export function ApplyLeaveSheet({ visible, onClose, balance }: { visible: boolea
   const [to, setTo] = useState(nextWorkday());
   const [startTime, setStartTime] = useState("10:00");
   const [endTime, setEndTime] = useState("11:00");
+  const [timeChartOpen, setTimeChartOpen] = useState(false);
+  const [timePickerTarget, setTimePickerTarget] = useState<"start" | "end">("start");
   const [reason, setReason] = useState("");
   const [error, setError] = useState("");
 
@@ -70,6 +110,8 @@ export function ApplyLeaveSheet({ visible, onClose, balance }: { visible: boolea
       setTo(nextWorkday());
       setStartTime("10:00");
       setEndTime("11:00");
+      setTimeChartOpen(false);
+      setTimePickerTarget("start");
     }
   }
 
@@ -178,91 +220,54 @@ export function ApplyLeaveSheet({ visible, onClose, balance }: { visible: boolea
 
       {isShort && (
         <View style={{ gap: spacing.sm }}>
-          <View style={{ gap: 6 }}>
-            <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
-              <T variant="caption" color="muted">
-                From Time
-              </T>
-              <T variant="caption" color="brandPrimary">
-                {startTime}
-              </T>
-            </View>
-            <ScrollView
-              nestedScrollEnabled
-              style={[styles.timeGridBox, { backgroundColor: colors.surfaceSecondary, borderColor: colors.border }]}
-              contentContainerStyle={styles.timeGridContent}
+          <View style={styles.timeTriggerRow}>
+            <Pressable
               testID="short-leave-start-time"
+              onPress={() => {
+                setTimePickerTarget("start");
+                setTimeChartOpen(true);
+              }}
+              style={[styles.timeTriggerCard, { backgroundColor: colors.surfaceSecondary, borderColor: colors.border }]}
             >
-              {ALL_TIME_SLOTS.map((slot) => {
-                const active = startTime === slot.value;
-                return (
-                  <Pressable
-                    key={`from-${slot.value}`}
-                    onPress={() => {
-                      setStartTime(slot.value);
-                      const sMin = parseMinutes(slot.value);
-                      const eMin = parseMinutes(endTime);
-                      if (sMin !== null && (eMin === null || eMin <= sMin || eMin - sMin > 240)) {
-                        setEndTime(addHours(slot.value, 1));
-                      }
-                    }}
-                    style={[
-                      styles.timeChip,
-                      {
-                        backgroundColor: active ? colors.brandPrimary : colors.surface,
-                        borderColor: active ? colors.brandPrimary : colors.border,
-                      },
-                    ]}
-                  >
-                    <T variant="caption" color={active ? "#FFFFFF" : "onSurface"} style={{ fontSize: 11 }}>
-                      {slot.label}
-                    </T>
-                  </Pressable>
-                );
-              })}
-            </ScrollView>
-          </View>
+              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+                <T variant="caption" color="muted">
+                  From Time
+                </T>
+                <Ionicons name="time-outline" size={14} color={colors.brandPrimary} />
+              </View>
+              <T variant="h3" color="brandPrimary">
+                {formatTime12h(startTime)}
+              </T>
+              <T variant="caption" color="muted" style={{ fontSize: 10 }}>
+                Tap to pick
+              </T>
+            </Pressable>
 
-          <View style={{ gap: 6 }}>
-            <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
-              <T variant="caption" color="muted">
-                To Time
-              </T>
-              <T variant="caption" color="brandPrimary">
-                {endTime}
-              </T>
+            <View style={styles.timeArrowWrap}>
+              <Ionicons name="arrow-forward" size={16} color={colors.muted} />
             </View>
-            <ScrollView
-              nestedScrollEnabled
-              style={[styles.timeGridBox, { backgroundColor: colors.surfaceSecondary, borderColor: colors.border }]}
-              contentContainerStyle={styles.timeGridContent}
+
+            <Pressable
               testID="short-leave-end-time"
+              onPress={() => {
+                setTimePickerTarget("end");
+                setTimeChartOpen(true);
+              }}
+              style={[styles.timeTriggerCard, { backgroundColor: colors.surfaceSecondary, borderColor: colors.border }]}
             >
-              {ALL_TIME_SLOTS.map((slot) => {
-                const active = endTime === slot.value;
-                const slotMin = parseMinutes(slot.value) ?? 0;
-                const disabled = startMin !== null && slotMin <= startMin;
-                return (
-                  <Pressable
-                    key={`to-${slot.value}`}
-                    disabled={disabled}
-                    onPress={() => setEndTime(slot.value)}
-                    style={[
-                      styles.timeChip,
-                      {
-                        backgroundColor: active ? colors.brandPrimary : colors.surface,
-                        borderColor: active ? colors.brandPrimary : colors.border,
-                        opacity: disabled ? 0.35 : 1,
-                      },
-                    ]}
-                  >
-                    <T variant="caption" color={active ? "#FFFFFF" : "onSurface"} style={{ fontSize: 11 }}>
-                      {slot.label}
-                    </T>
-                  </Pressable>
-                );
-              })}
-            </ScrollView>
+              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+                <T variant="caption" color="muted">
+                  To Time
+                </T>
+                <Ionicons name="time-outline" size={14} color={colors.brandPrimary} />
+              </View>
+              <T variant="h3" color="brandPrimary">
+                {formatTime12h(endTime)}
+              </T>
+              <T variant="caption" color="muted" style={{ fontSize: 10 }}>
+                Tap to pick
+              </T>
+            </Pressable>
           </View>
 
           <View style={styles.presetRow}>
@@ -271,23 +276,187 @@ export function ApplyLeaveSheet({ visible, onClose, balance }: { visible: boolea
               { hrs: 2, label: "2 hrs" },
               { hrs: 3, label: "3 hrs" },
               { hrs: 4, label: "4 hrs (Half day)" },
-            ].map((p) => (
-              <Pressable
-                key={p.hrs}
-                onPress={() => setEndTime(addHours(startTime, p.hrs))}
-                style={[styles.presetPill, { backgroundColor: colors.surfaceSecondary, borderColor: colors.border }]}
-              >
-                <T variant="caption" color="onSurface">
-                  {p.label}
-                </T>
-              </Pressable>
-            ))}
+            ].map((p) => {
+              const activePreset = diffMin === p.hrs * 60;
+              return (
+                <Pressable
+                  key={p.hrs}
+                  onPress={() => setEndTime(addHours(startTime, p.hrs))}
+                  style={[
+                    styles.presetPill,
+                    {
+                      backgroundColor: activePreset ? colors.brandPrimary : colors.surfaceSecondary,
+                      borderColor: activePreset ? colors.brandPrimary : colors.border,
+                    },
+                  ]}
+                >
+                  <T variant="caption" color={activePreset ? "#FFFFFF" : "onSurface"}>
+                    {p.label}
+                  </T>
+                </Pressable>
+              );
+            })}
           </View>
           {!!shortTimeError && (
             <T variant="caption" color="error" testID="short-leave-time-error">
               {shortTimeError}
             </T>
           )}
+
+          <Modal
+            visible={timeChartOpen}
+            transparent
+            animationType="fade"
+            onRequestClose={() => setTimeChartOpen(false)}
+          >
+            <View style={styles.floatingBackdrop}>
+              <Pressable style={StyleSheet.absoluteFill} onPress={() => setTimeChartOpen(false)} />
+              <View style={[styles.floatingCard, { backgroundColor: colors.surface, borderColor: colors.border }]} testID="short-leave-time-chart-modal">
+                <View style={[styles.floatingHeader, { borderBottomColor: colors.divider }]}>
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                    <Ionicons name="time" size={18} color={colors.brandPrimary} />
+                    <T variant="h3">Select Short Leave Timings</T>
+                  </View>
+                  <Pressable onPress={() => setTimeChartOpen(false)} hitSlop={8} style={styles.closeBtn}>
+                    <Ionicons name="close" size={20} color={colors.muted} />
+                  </Pressable>
+                </View>
+
+                <View style={[styles.targetBar, { backgroundColor: colors.surfaceSecondary, borderColor: colors.border }]}>
+                  <Pressable
+                    onPress={() => setTimePickerTarget("start")}
+                    style={[
+                      styles.targetTab,
+                      timePickerTarget === "start" && { backgroundColor: colors.brandPrimary },
+                    ]}
+                  >
+                    <T variant="caption" color={timePickerTarget === "start" ? "#FFFFFF" : "muted"} style={{ fontSize: 10 }}>
+                      FROM
+                    </T>
+                    <T variant="bodyMedium" color={timePickerTarget === "start" ? "#FFFFFF" : "onSurface"}>
+                      {formatTime12h(startTime)}
+                    </T>
+                  </Pressable>
+
+                  <Ionicons name="arrow-forward" size={16} color={colors.muted} />
+
+                  <Pressable
+                    onPress={() => setTimePickerTarget("end")}
+                    style={[
+                      styles.targetTab,
+                      timePickerTarget === "end" && { backgroundColor: colors.brandPrimary },
+                    ]}
+                  >
+                    <T variant="caption" color={timePickerTarget === "end" ? "#FFFFFF" : "muted"} style={{ fontSize: 10 }}>
+                      TO
+                    </T>
+                    <T variant="bodyMedium" color={timePickerTarget === "end" ? "#FFFFFF" : "onSurface"}>
+                      {formatTime12h(endTime)}
+                    </T>
+                  </Pressable>
+                </View>
+
+                <T variant="caption" color="muted" style={{ paddingHorizontal: spacing.md, paddingTop: spacing.xs }}>
+                  {timePickerTarget === "start"
+                    ? "Step 1: Tap a start time on the chart"
+                    : "Step 2: Tap an end time (30 min – 4 hrs after start)"}
+                </T>
+
+                <ScrollView
+                  style={styles.floatingScroll}
+                  contentContainerStyle={styles.floatingScrollContent}
+                  showsVerticalScrollIndicator
+                >
+                  {TIME_CHART_GROUPS.map((group) => (
+                    <View key={group.title} style={{ gap: 6 }}>
+                      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                        <Ionicons name={group.icon} size={14} color={colors.brandPrimary} />
+                        <T variant="caption" color="muted" style={{ fontWeight: "600" }}>
+                          {group.title}
+                        </T>
+                      </View>
+                      <View style={styles.chartGrid}>
+                        {group.slots.map((slot) => {
+                          const slotMin = parseMinutes(slot.value) ?? 0;
+                          const isStart = startTime === slot.value;
+                          const isEnd = endTime === slot.value;
+                          const inRange =
+                            startMin !== null &&
+                            endMin !== null &&
+                            endMin > startMin &&
+                            slotMin > startMin &&
+                            slotMin < endMin;
+                          const disabled =
+                            timePickerTarget === "end" &&
+                            startMin !== null &&
+                            (slotMin <= startMin || slotMin - startMin > 240);
+
+                          return (
+                            <Pressable
+                              key={`chart-${slot.value}`}
+                              disabled={disabled}
+                              onPress={() => {
+                                if (timePickerTarget === "start") {
+                                  setStartTime(slot.value);
+                                  const sMin = parseMinutes(slot.value);
+                                  const eMin = parseMinutes(endTime);
+                                  if (sMin !== null && (eMin === null || eMin <= sMin || eMin - sMin > 240)) {
+                                    setEndTime(addHours(slot.value, 1));
+                                  }
+                                  setTimePickerTarget("end");
+                                } else {
+                                  setEndTime(slot.value);
+                                }
+                              }}
+                              style={[
+                                styles.chartCell,
+                                {
+                                  backgroundColor:
+                                    isStart || isEnd
+                                      ? colors.brandPrimary
+                                      : inRange
+                                        ? colors.brandTertiary
+                                        : colors.surfaceSecondary,
+                                  borderColor:
+                                    isStart || isEnd || inRange ? colors.brandPrimary : colors.border,
+                                  opacity: disabled ? 0.3 : 1,
+                                },
+                              ]}
+                            >
+                              <T
+                                variant="caption"
+                                color={isStart || isEnd ? "#FFFFFF" : inRange ? "onBrandTertiary" : "onSurface"}
+                                style={{ fontSize: 11, fontWeight: isStart || isEnd ? "700" : "500" }}
+                              >
+                                {slot.label}
+                              </T>
+                            </Pressable>
+                          );
+                        })}
+                      </View>
+                    </View>
+                  ))}
+                </ScrollView>
+
+                <View style={[styles.floatingFooter, { borderTopColor: colors.divider }]}>
+                  <View style={{ flex: 1 }}>
+                    <T variant="bodyMedium" color={shortTimeError ? "error" : "onSurface"}>
+                      {shortHours > 0
+                        ? `${formatTime12h(startTime)} – ${formatTime12h(endTime)} (${shortHours} hr${shortHours === 1 ? "" : "s"})`
+                        : shortTimeError || "Select valid range"}
+                    </T>
+                  </View>
+                  <Button
+                    small
+                    title="Done"
+                    icon="checkmark"
+                    disabled={!!shortTimeError}
+                    onPress={() => setTimeChartOpen(false)}
+                  />
+                </View>
+              </View>
+            </View>
+          </Modal>
         </View>
       )}
 
@@ -319,10 +488,76 @@ export function ApplyLeaveSheet({ visible, onClose, balance }: { visible: boolea
 }
 
 const styles = StyleSheet.create({
-  timeGridBox: { maxHeight: 132, borderRadius: radius.md, borderWidth: 1 },
-  timeGridContent: { flexDirection: "row", flexWrap: "wrap", gap: 6, padding: spacing.xs },
-  timeChip: { paddingHorizontal: 8, paddingVertical: 6, borderRadius: radius.sm, borderWidth: 1, minWidth: 74, alignItems: "center" },
+  timeTriggerRow: { flexDirection: "row", alignItems: "center", gap: spacing.xs },
+  timeTriggerCard: { flex: 1, padding: spacing.sm + 2, borderRadius: radius.md, borderWidth: 1, gap: 2 },
+  timeArrowWrap: { paddingHorizontal: 2, alignItems: "center", justifyContent: "center" },
   presetRow: { flexDirection: "row", flexWrap: "wrap", gap: spacing.xs },
   presetPill: { paddingHorizontal: spacing.sm + 2, paddingVertical: 6, borderRadius: radius.pill, borderWidth: 1 },
+  floatingBackdrop: {
+    flex: 1,
+    backgroundColor: "rgba(0,0,0,0.5)",
+    justifyContent: "center",
+    alignItems: "center",
+    padding: spacing.md,
+  },
+  floatingCard: {
+    width: "100%",
+    maxWidth: 440,
+    maxHeight: "82%",
+    borderRadius: radius.lg,
+    borderWidth: 1,
+    overflow: "hidden",
+    shadowColor: "#000",
+    shadowOffset: { width: 0, height: 10 },
+    shadowOpacity: 0.25,
+    shadowRadius: 20,
+    elevation: 12,
+  },
+  floatingHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.sm + 2,
+    borderBottomWidth: 1,
+  },
+  closeBtn: { padding: 4 },
+  targetBar: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.xs,
+    marginHorizontal: spacing.md,
+    marginTop: spacing.sm,
+    padding: 4,
+    borderRadius: radius.md,
+    borderWidth: 1,
+  },
+  targetTab: {
+    flex: 1,
+    alignItems: "center",
+    paddingVertical: 6,
+    paddingHorizontal: spacing.sm,
+    borderRadius: radius.sm,
+  },
+  floatingScroll: { flexGrow: 0 },
+  floatingScrollContent: { padding: spacing.md, gap: spacing.md },
+  chartGrid: { flexDirection: "row", flexWrap: "wrap", gap: 6 },
+  chartCell: {
+    paddingHorizontal: 8,
+    paddingVertical: 8,
+    borderRadius: radius.sm,
+    borderWidth: 1,
+    minWidth: 78,
+    flexGrow: 1,
+    alignItems: "center",
+  },
+  floatingFooter: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.sm,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.sm + 2,
+    borderTopWidth: 1,
+  },
   summary: { padding: spacing.lg, borderRadius: radius.md, gap: 2 },
 });

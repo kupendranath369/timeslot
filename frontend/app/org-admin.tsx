@@ -1530,7 +1530,7 @@ export default function OrgAdminPortal() {
                 </View>
                 <View style={styles.navRow}>
                   <View style={{ flex: 1, minWidth: 130 }}><Field label="Date of Birth (YYYY-MM-DD)" value={epDob} onChangeText={setEpDob} /></View>
-                  <View style={{ flex: 1, minWidth: 110 }}><Field label="Blood Group" value={epBlood} onChangeText={setEpBlood} placeholder="O+ / A− / Unknown" /></View>
+                  <View style={{ flex: 1, minWidth: 110 }}><Field label="Blood Group" value={epBlood} onChangeText={setEpBlood} placeholder="O+ / A- / Unknown" /></View>
                 </View>
                 <View style={styles.navRow}>
                   <View style={{ flex: 1, minWidth: 130 }}><Field label="Emergency Contact Name" value={epEcName} onChangeText={setEpEcName} /></View>
