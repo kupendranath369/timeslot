@@ -210,7 +210,8 @@ async def upload_my_photo(file: UploadFile = File(...), user: dict = Depends(cur
     dest.write_bytes(raw)
     photo_url = f"/me/photo/{user['id']}?v={int(now_utc().timestamp())}"
     await db.users.update_one({"id": user["id"]}, {"$set": {"profile_photo_url": photo_url}})
-    await record_audit(org_id_of(user), user["id"], "profile_photo_updated", "user", user["id"])
+    oid = user.get("org_id") if user.get("role") == "super_admin" else org_id_of(user)
+    await record_audit(oid, user["id"], "profile_photo_updated", "user", user["id"])
     return {"profile_photo_url": photo_url}
 
 
@@ -218,8 +219,11 @@ async def upload_my_photo(file: UploadFile = File(...), user: dict = Depends(cur
 async def delete_my_photo(user: dict = Depends(current_user)):
     for old in AVATAR_DIR.glob(f"{user['id']}.*"):
         old.unlink(missing_ok=True)
-    await db.users.update_one(org_filter(user, {"id": user["id"]}), {"$set": {"profile_photo_url": None}})
-    await record_audit(org_id_of(user), user["id"], "profile_photo_removed", "user", user["id"])
+    is_sa = user.get("role") == "super_admin" and not user.get("org_id")
+    user_q = {"id": user["id"]} if is_sa else org_filter(user, {"id": user["id"]})
+    oid = None if is_sa else org_id_of(user)
+    await db.users.update_one(user_q, {"$set": {"profile_photo_url": None}})
+    await record_audit(oid, user["id"], "profile_photo_removed", "user", user["id"])
     return {"ok": True, "profile_photo_url": None}
 
 
@@ -240,21 +244,29 @@ async def get_user_photo(uid: str, request: Request):
 
 @router.get("/me/profile")
 async def get_my_profile(user: dict = Depends(current_user)):
-    org = await db.organisations.find_one({"id": org_id_of(user)}, {"_id": 0, "id": 1, "name": 1, "category": 1, "timezone": 1})
-    branch = await db.offices.find_one(org_filter(user, {"id": user.get("branch_id") or user.get("office_id")}), NO_ID)
-    shift = None
-    if user.get("shift_id"):
-        shift = await db.shifts.find_one(org_filter(user, {"id": user["shift_id"]}), NO_ID)
-    if not shift:
-        shift = await db.shifts.find_one(org_filter(user, {"is_default": True}), NO_ID)
-    docs = await db.employee_documents.find(org_filter(user, {"user_id": user["id"]}), NO_ID).sort("created_at", -1).to_list(100)
-    pending_reqs = (
-        await db.profile_change_requests.find(
-            org_filter(user, {"user_id": user["id"], "status": "pending"}), NO_ID
+    is_sa = user.get("role") == "super_admin" and not user.get("org_id")
+    if is_sa:
+        org = None
+        branch = None
+        shift = None
+        docs = []
+        pending_reqs = []
+    else:
+        org = await db.organisations.find_one({"id": org_id_of(user)}, {"_id": 0, "id": 1, "name": 1, "category": 1, "timezone": 1})
+        branch = await db.offices.find_one(org_filter(user, {"id": user.get("branch_id") or user.get("office_id")}), NO_ID)
+        shift = None
+        if user.get("shift_id"):
+            shift = await db.shifts.find_one(org_filter(user, {"id": user["shift_id"]}), NO_ID)
+        if not shift:
+            shift = await db.shifts.find_one(org_filter(user, {"is_default": True}), NO_ID)
+        docs = await db.employee_documents.find(org_filter(user, {"user_id": user["id"]}), NO_ID).sort("created_at", -1).to_list(100)
+        pending_reqs = (
+            await db.profile_change_requests.find(
+                org_filter(user, {"user_id": user["id"], "status": "pending"}), NO_ID
+            )
+            .sort("created_at", -1)
+            .to_list(10)
         )
-        .sort("created_at", -1)
-        .to_list(10)
-    )
     u_pub = public_user(user)
     if not u_pub.get("address"):
         u_pub["address"] = {
@@ -357,9 +369,11 @@ async def update_my_profile(body: ExtendedProfileUpdateIn, user: dict = Depends(
     if not raw:
         raise HTTPException(400, "No editable personal fields provided")
 
-    oid = org_id_of(user)
+    is_sa = user.get("role") == "super_admin" and not user.get("org_id")
+    oid = None if is_sa else org_id_of(user)
+    user_q = {"id": user["id"]} if is_sa else org_filter(user, {"id": user["id"]})
     before = {k: user.get(k) for k in raw}
-    await db.users.update_one(org_filter(user, {"id": user["id"]}), {"$set": raw})
+    await db.users.update_one(user_q, {"$set": raw})
     await record_audit(oid, user["id"], "employee_self_profile_updated", "user", user["id"], before=before, after=raw)
 
     updated = await db.users.find_one({"id": user["id"]}, NO_ID)
