@@ -71,13 +71,31 @@ async def platform_health(user: dict = Depends(require_roles("super_admin"))):
     db_stats = await db.command("dbStats")
     meta_backup = await db.meta.find_one({"id": "latest_backup"}, NO_ID)
     latest_backup = None
-    if meta_backup and meta_backup.get("backup_id"):
-        latest_backup = f"{meta_backup['backup_id']} ({meta_backup.get('created_at', '')})"
+    backup_status = "not_run"
+    backup_bucket = None
+    last_backup_error = None
+    if meta_backup:
+        if meta_backup.get("status") == "failed":
+            backup_status = "failed"
+            last_backup_error = meta_backup.get("last_error")
+        elif meta_backup.get("backup_id"):
+            latest_backup = f"{meta_backup['backup_id']} ({meta_backup.get('created_at', '')})"
+            backup_bucket = meta_backup.get("backup_bucket")
+            backup_status = "ok"
+            try:
+                from datetime import datetime, timedelta
+                created_dt = datetime.fromisoformat(meta_backup["created_at"])
+                if now_utc() - created_dt > timedelta(hours=36):
+                    backup_status = "stale"
+            except Exception:
+                pass
     else:
         backup_dir = os.environ.get("BACKUP_DIR")
         if backup_dir and Path(backup_dir).exists():
             files = sorted([p.name for p in Path(backup_dir).glob("*.bson.gz.enc")], reverse=True)
-            latest_backup = files[0] if files else None
+            if files:
+                latest_backup = files[0]
+                backup_status = "ok"
     return {
         "api_status": "healthy",
         "database_status": "connected",
@@ -85,7 +103,10 @@ async def platform_health(user: dict = Depends(require_roles("super_admin"))):
         "objects": db_stats.get("objects", 0),
         "data_size_kb": round(db_stats.get("dataSize", 0) / 1024, 1),
         "storage_size_kb": round(db_stats.get("storageSize", 0) / 1024, 1),
-        "latest_backup": latest_backup or "Managed externally (Atlas) or not run yet",
+        "backup_status": backup_status,
+        "latest_backup": latest_backup or "Not run yet",
+        "backup_bucket": backup_bucket,
+        "last_backup_error": last_backup_error,
         "checked_at": now_utc().isoformat(),
     }
 

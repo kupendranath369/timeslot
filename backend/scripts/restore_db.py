@@ -1,11 +1,13 @@
 """
-Clock-In — Encrypted MongoDB Restore & Integrity Verification Utility (P0-5).
+Clock-In — Encrypted MongoDB Restore & Integrity Verification Utility (Phase 1C).
+- Supports restoring from local `.bson.gz.enc` OR directly from dedicated BACKUP_S3_BUCKET (`--r2-key`).
 - Verifies SHA-256 digest against manifest before decrypting.
 - Decrypts (Fernet) and decompresses (gzip) with full BSON type fidelity.
-- Restores into an isolated target database by default; refuses to overwrite DB_NAME unless --allow-overwrite-primary is set.
+- Restores into an isolated target database by default; NEVER overwrites DB_NAME unless --allow-overwrite-primary is set.
 
 Usage:
-  python scripts/restore_db.py --backup-file backups/timeslot_20261217T000000Z.bson.gz.enc --target-db timeslot_restore_verify
+  python scripts/restore_db.py --backup-file backups/timeslot_20261217T203000Z.bson.gz.enc --target-db timeslot_restore_verify
+  python scripts/restore_db.py --r2-key backups/timeslot_20261217T203000Z.bson.gz.enc --target-db timeslot_restore_verify
 """
 from __future__ import annotations
 
@@ -15,6 +17,7 @@ import hashlib
 import json
 import os
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -63,7 +66,7 @@ def run_restore(
     encrypted = backup_file.read_bytes()
     snapshot = decrypt_and_verify_snapshot(encrypted, expected_sha256=manifest.get("sha256"), key_str=key_str)
 
-    client = MongoClient(mongo_url, serverSelectionTimeoutMS=10000)
+    client = MongoClient(mongo_url, serverSelectionTimeoutMS=15000)
     try:
         db = client[target_db]
         restored_counts: dict[str, int] = {}
@@ -80,6 +83,7 @@ def run_restore(
         return {
             "target_db": target_db,
             "verified": verified,
+            "checksum_verified": bool(manifest.get("sha256")),
             "restored_counts": restored_counts,
             "total_documents": sum(restored_counts.values()),
         }
@@ -88,22 +92,46 @@ def run_restore(
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="Clock-In encrypted MongoDB restore & verify")
+    p = argparse.ArgumentParser(description="Clock-In encrypted MongoDB restore & verify (Phase 1C)")
     p.add_argument("--mongo-url", default=os.environ.get("MONGO_URL", ""))
-    p.add_argument("--backup-file", required=True, help="Path to .bson.gz.enc backup file")
+    p.add_argument("--backup-file", default="", help="Local path to .bson.gz.enc backup file")
+    p.add_argument("--r2-key", default="", help="Remote key inside BACKUP_S3_BUCKET (e.g. backups/db_ts.bson.gz.enc)")
     p.add_argument("--target-db", required=True, help="Isolated target database name")
     p.add_argument("--allow-overwrite-primary", action="store_true")
     args = p.parse_args()
 
     if not args.mongo_url:
         raise SystemExit("ERROR: MONGO_URL must be configured.")
+    if not args.backup_file and not args.r2_key:
+        raise SystemExit("ERROR: Provide either --backup-file or --r2-key.")
 
-    res = run_restore(
-        mongo_url=args.mongo_url,
-        backup_file=Path(args.backup_file),
-        target_db=args.target_db,
-        allow_overwrite_primary=args.allow_overwrite_primary,
-    )
+    if args.r2_key:
+        from scripts.backup_db import BackupR2Client
+
+        store = BackupR2Client()
+        with tempfile.TemporaryDirectory() as td:
+            fname = Path(args.r2_key).name
+            local_enc = Path(td) / fname
+            local_enc.write_bytes(store.get_bytes(args.r2_key))
+            manifest_key = args.r2_key.replace(".bson.gz.enc", ".manifest.json")
+            try:
+                local_manifest = Path(td) / fname.replace(".bson.gz.enc", ".manifest.json")
+                local_manifest.write_bytes(store.get_bytes(manifest_key))
+            except Exception:
+                pass
+            res = run_restore(
+                mongo_url=args.mongo_url,
+                backup_file=local_enc,
+                target_db=args.target_db,
+                allow_overwrite_primary=args.allow_overwrite_primary,
+            )
+    else:
+        res = run_restore(
+            mongo_url=args.mongo_url,
+            backup_file=Path(args.backup_file),
+            target_db=args.target_db,
+            allow_overwrite_primary=args.allow_overwrite_primary,
+        )
     print(json.dumps(res, indent=2))
 
 
