@@ -13,6 +13,7 @@ from datetime import datetime, timedelta
 from email.message import EmailMessage
 from typing import Any, Literal, Optional
 
+import requests
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, EmailStr, Field
 
@@ -114,15 +115,40 @@ async def _dispatch_institutional_email(
     token_id: str,
     raw_secret_for_dev_outbox: str = "",
 ) -> None:
-    """Send via SMTP in production (fail-closed if unconfigured/failed); never persist plaintext secrets in prod."""
+    """
+    Deliver transactional email via HTTPS API (Resend, port 443 — compatible with Render Free & Paid)
+    or SMTP (TLS/SSL — requires paid Render tier where outbound SMTP ports are open).
+    In production, fails closed (HTTP 503) if unconfigured/failed and never persists plaintext secrets.
+    """
+    provider = (os.environ.get("EMAIL_PROVIDER") or "").strip().lower()
+    resend_key = (os.environ.get("RESEND_API_KEY") or "").strip()
     smtp_host = (os.environ.get("SMTP_HOST") or "").strip()
+    from_addr = (os.environ.get("SMTP_FROM") or os.environ.get("EMAIL_FROM") or "noreply@clockin.app").strip()
     is_prod = (os.environ.get("APP_ENV") or "development").strip().lower() == "production" or IS_PROD
     delivered_via = "outbox_log"
-    if smtp_host:
+
+    use_resend = provider == "resend" or (bool(resend_key) and provider != "smtp")
+    if use_resend and resend_key:
+        try:
+            resp = requests.post(
+                "https://api.resend.com/emails",
+                headers={"Authorization": f"Bearer {resend_key}", "Content-Type": "application/json"},
+                json={"from": from_addr, "to": [to_email], "subject": subject, "text": body_text},
+                timeout=15,
+            )
+            if resp.status_code not in (200, 201, 202):
+                raise RuntimeError(f"Resend HTTP {resp.status_code}: {resp.text[:200]}")
+            delivered_via = "https_resend"
+        except Exception as exc:
+            logger.error("HTTPS Resend dispatch failed for %s: %s", _mask_email(to_email), exc)
+            if is_prod:
+                raise HTTPException(503, "Email delivery service is temporarily unavailable. Please try again shortly.")
+            delivered_via = "https_fallback_outbox"
+    elif smtp_host:
         try:
             msg = EmailMessage()
             msg["Subject"] = subject
-            msg["From"] = os.environ.get("SMTP_FROM", "noreply@clockin.app")
+            msg["From"] = from_addr
             msg["To"] = to_email
             msg.set_content(body_text)
             port = int(os.environ.get("SMTP_PORT", "587"))
@@ -149,11 +175,11 @@ async def _dispatch_institutional_email(
                 raise HTTPException(503, "Email delivery service is temporarily unavailable. Please try again shortly.")
             delivered_via = "smtp_fallback_outbox"
     elif is_prod:
-        logger.error("SMTP_HOST is not configured in production; refusing insecure outbox fallback for %s", kind)
+        logger.error("Neither RESEND_API_KEY nor SMTP_HOST is configured in production; refusing outbox fallback for %s", kind)
         raise HTTPException(503, "Email delivery is not configured for production. Please contact your administrator.")
 
     now = now_utc()
-    allow_dev_secret = (not is_prod) and (delivered_via != "smtp") and bool(raw_secret_for_dev_outbox)
+    allow_dev_secret = (not is_prod) and (delivered_via not in ("smtp", "https_resend")) and bool(raw_secret_for_dev_outbox)
     await db.email_outbox.insert_one({
         "id": new_id(),
         "org_id": oid,

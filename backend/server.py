@@ -486,7 +486,7 @@ async def login(body: LoginIn):
             user = await db.users.find_one({"org_id": org_match["id"], "employee_code": code_u}, NO_ID) if org_match else None
         else:
             matches = await db.users.find({"employee_code": code_u}, NO_ID).to_list(10)
-            if len(matches) > 1 and len({m.get("org_id") for m in matches if m.get("org_id")}) > 1:
+            if len(matches) > 1 and len({m.get("org_id") or DEFAULT_ORG_ID for m in matches}) > 1:
                 raise HTTPException(409, {"message": "Multiple organisations match this Employee ID. Please enter your Organisation Code.", "require_org_code": True})
             user = matches[0] if matches else None
     if user and user.get("active", True) and not user.get("password_hash"):
@@ -520,7 +520,7 @@ async def activate(body: ActivateIn):
             user = await db.users.find_one({"org_id": org_match["id"], "employee_code": code}, NO_ID)
     else:
         matches = await db.users.find({"employee_code": code}, NO_ID).to_list(10)
-        if len(matches) > 1 and len({m.get("org_id") for m in matches if m.get("org_id")}) > 1:
+        if len(matches) > 1 and len({m.get("org_id") or DEFAULT_ORG_ID for m in matches}) > 1:
             raise HTTPException(
                 409,
                 {
