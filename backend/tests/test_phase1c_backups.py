@@ -46,7 +46,7 @@ class TestPhase1CBackups(unittest.TestCase):
             {
                 "S3_BUCKET": "clockin-prod-private",
                 "BACKUP_S3_BUCKET": "clockin-prod-private",
-                "BACKUP_S3_ENDPOINT_URL": "https://acct.r2.cloudflarestorage.com",
+                "BACKUP_S3_ENDPOINT_URL": "https://acct123456.r2.cloudflarestorage.com",
                 "BACKUP_S3_ACCESS_KEY_ID": "ak",
                 "BACKUP_S3_SECRET_ACCESS_KEY": "sk",
             },
@@ -54,6 +54,89 @@ class TestPhase1CBackups(unittest.TestCase):
         ):
             with self.assertRaisesRegex(RuntimeError, "must be separate"):
                 backup_db.BackupR2Client()
+
+    def test_validate_r2_endpoint_rejects_appended_bucket_and_subdomain(self):
+        # Root cause of ListObjectsV2 NoSuchKey: bucket path appended to endpoint URL
+        with self.assertRaisesRegex(RuntimeError, "must NOT include a bucket name or path"):
+            backup_db.validate_r2_endpoint(
+                "https://abc123456789.r2.cloudflarestorage.com/clockin-db-backups",
+                "clockin-db-backups",
+            )
+        with self.assertRaisesRegex(RuntimeError, "do not prepend bucket name"):
+            backup_db.validate_r2_endpoint(
+                "https://clockin-db-backups.abc123456789.r2.cloudflarestorage.com",
+                "clockin-db-backups",
+            )
+        with self.assertRaisesRegex(RuntimeError, "https://"):
+            backup_db.validate_r2_endpoint("http://abc123456789.r2.cloudflarestorage.com", "clockin-db-backups")
+
+        norm, jur = backup_db.validate_r2_endpoint("https://abc123456789.r2.cloudflarestorage.com/", "clockin-db-backups")
+        self.assertEqual(norm, "https://abc123456789.r2.cloudflarestorage.com")
+        self.assertEqual(jur, "default")
+
+        norm_eu, jur_eu = backup_db.validate_r2_endpoint("https://abc123456789.eu.r2.cloudflarestorage.com", "clockin-db-backups")
+        self.assertEqual(norm_eu, "https://abc123456789.eu.r2.cloudflarestorage.com")
+        self.assertEqual(jur_eu, "eu")
+
+    def test_backup_r2_handles_empty_bucket_without_masking_errors(self):
+        fake_paginator = MagicMock()
+        fake_paginator.paginate.return_value = [{"KeyCount": 0}]  # Empty bucket has no 'Contents'
+        fake_s3 = MagicMock()
+        fake_s3.get_paginator.return_value = fake_paginator
+
+        r2 = backup_db.BackupR2Client.__new__(backup_db.BackupR2Client)
+        r2.bucket = "clockin-db-backups"
+        r2.endpoint = "https://abc123456789.r2.cloudflarestorage.com"
+        r2.jurisdiction = "default"
+        r2.client = fake_s3
+
+        self.assertEqual(r2.prune_older_than("backups/", retention_days=30), 0)
+        fake_paginator.paginate.assert_called_once_with(Bucket="clockin-db-backups", Prefix="backups/")
+
+        # Genuine errors (e.g. NoSuchKey / AccessDenied) MUST NOT be masked
+        fake_paginator.paginate.side_effect = RuntimeError("NoSuchKey: The specified key does not exist")
+        with self.assertRaisesRegex(RuntimeError, "NoSuchKey"):
+            r2.prune_older_than("backups/", retention_days=30)
+
+    def test_r2_integration_smoke_test_upload_verify_list_download_cleanup(self):
+        stored: dict[str, bytes] = {}
+        r2 = backup_db.BackupR2Client.__new__(backup_db.BackupR2Client)
+        r2.bucket = "clockin-db-backups"
+        r2.endpoint = "https://abc123456789.r2.cloudflarestorage.com"
+        r2.jurisdiction = "default"
+
+        def put_object(**kw):
+            stored[kw["Key"]] = kw["Body"]
+
+        def head_object(**kw):
+            if kw["Key"] not in stored:
+                raise KeyError("404")
+            return {"ContentLength": len(stored[kw["Key"]])}
+
+        def get_object(**kw):
+            body = MagicMock()
+            body.read.return_value = stored[kw["Key"]]
+            return {"Body": body}
+
+        def delete_object(**kw):
+            stored.pop(kw["Key"], None)
+
+        fake_paginator = MagicMock()
+        fake_paginator.paginate.side_effect = lambda **kw: [
+            {"Contents": [{"Key": k, "LastModified": datetime.now(timezone.utc)} for k in stored if k.startswith(kw["Prefix"])]}
+        ]
+        fake_s3 = MagicMock()
+        fake_s3.put_object.side_effect = put_object
+        fake_s3.head_object.side_effect = head_object
+        fake_s3.get_object.side_effect = get_object
+        fake_s3.delete_object.side_effect = delete_object
+        fake_s3.get_paginator.return_value = fake_paginator
+        r2.client = fake_s3
+
+        res = backup_db.run_r2_integration_test(r2_client=r2)
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["download_match"])
+        self.assertEqual(stored, {})  # Temporary test object cleaned up; zero leftovers
 
     def test_backup_r2_prunes_objects_older_than_30_days(self):
         old_dt = datetime.now(timezone.utc) - timedelta(days=35)

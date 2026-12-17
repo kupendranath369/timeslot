@@ -136,6 +136,7 @@ class S3CompatibleStorageBackend:
 
     def __init__(self):
         import boto3
+        from botocore.config import Config
 
         self.bucket = os.environ["S3_BUCKET"]
         endpoint = (os.environ.get("S3_ENDPOINT_URL") or "").strip() or None
@@ -148,6 +149,11 @@ class S3CompatibleStorageBackend:
             aws_access_key_id=os.environ["S3_ACCESS_KEY_ID"],
             aws_secret_access_key=os.environ["S3_SECRET_ACCESS_KEY"],
             region_name=os.environ.get("S3_REGION", "auto"),
+            config=Config(
+                signature_version="s3v4",
+                s3={"addressing_style": "path"},
+                retries={"max_attempts": 3, "mode": "standard"},
+            ),
         )
 
     def put_bytes(self, key: str, data: bytes, content_type: str) -> dict:

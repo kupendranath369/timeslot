@@ -5,12 +5,14 @@ Clock-In — Automated Encrypted MongoDB Backup Utility (Phase 1C).
 - Compresses (gzip) and encrypts (Fernet AES-128-CBC + HMAC-SHA256) via BACKUP_ENCRYPTION_KEY.
 - Uploads to a DEDICATED private backup R2 bucket using separate BACKUP_S3_* credentials
   (strictly isolated from app file storage S3_BUCKET / clockin-prod-private).
-- Enforces 30-day retention pruning on both local disk and remote R2 `backups/` prefix.
+- Validates Cloudflare R2 endpoint format (blocks appended bucket paths / invalid URLs) and enforces
+  SigV4 + path-style addressing for R2 compatibility (including EU/FedRAMP jurisdictions).
+- Verifies uploaded objects via HeadObject before running 30-day retention cleanup.
 - Sends failure alerts over HTTPS via Resend API (mail.redether.tech) when configured.
-- Records non-sensitive backup status metadata for Super Admin health monitoring.
 
 Usage (Render Daily Cron Job at 2:00 AM IST = `30 20 * * *` UTC):
-  python scripts/backup_db.py --upload-r2 --retention-days 30
+  python scripts/backup_db.py --upload-r2 --retention-days 30 --no-record-meta
+  python scripts/backup_db.py --test-r2
 """
 from __future__ import annotations
 
@@ -18,11 +20,14 @@ import argparse
 import gzip
 import hashlib
 import json
+import logging
 import os
+import re
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import requests
 from bson import json_util
@@ -34,21 +39,79 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT_DIR))
 load_dotenv(ROOT_DIR / ".env")
 
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [backup] %(levelname)s %(message)s")
+log = logging.getLogger("clockin.backup")
+
+_BUCKET_RE = re.compile(r"^[a-z0-9][a-z0-9\-]{1,61}[a-z0-9]$")
+
+
+def validate_r2_endpoint(endpoint: str, bucket: str) -> tuple[str, str]:
+    """
+    Validate and normalize a Cloudflare R2 / S3 endpoint URL.
+    Returns (normalized_endpoint, jurisdiction).
+    Rejects endpoints with appended bucket names/paths (the #1 cause of R2 ListObjectsV2 NoSuchKey).
+    """
+    raw = (endpoint or "").strip()
+    parsed = urlparse(raw)
+    if parsed.scheme != "https" or not parsed.netloc:
+        raise RuntimeError(
+            "Invalid BACKUP_S3_ENDPOINT_URL: must be a valid https:// account-level endpoint "
+            "(e.g. https://<CLOUDFLARE_ACCOUNT_ID>.r2.cloudflarestorage.com)."
+        )
+    if parsed.query or parsed.fragment:
+        raise RuntimeError(
+            "Invalid BACKUP_S3_ENDPOINT_URL: must not contain query parameters or URL fragments."
+        )
+    extra_path = parsed.path.strip("/")
+    if extra_path:
+        raise RuntimeError(
+            f"Invalid BACKUP_S3_ENDPOINT_URL: endpoint must NOT include a bucket name or path ('/{extra_path}'). "
+            f"Remove '/{extra_path}' and use only 'https://{parsed.netloc}' — "
+            f"the bucket name ('{bucket}') belongs exclusively in BACKUP_S3_BUCKET."
+        )
+    host = parsed.netloc.lower()
+    if host.startswith(f"{bucket.lower()}."):
+        raise RuntimeError(
+            f"Invalid BACKUP_S3_ENDPOINT_URL: do not prepend bucket name '{bucket}.' to the R2 endpoint host. "
+            "Use the account-level host 'https://<CLOUDFLARE_ACCOUNT_ID>.r2.cloudflarestorage.com'."
+        )
+    if ".eu.r2.cloudflarestorage.com" in host:
+        jurisdiction = "eu"
+    elif ".fedramp.r2.cloudflarestorage.com" in host:
+        jurisdiction = "fedramp"
+    elif ".r2.cloudflarestorage.com" in host:
+        jurisdiction = "default"
+    else:
+        jurisdiction = "custom_s3"
+    return f"https://{parsed.netloc}", jurisdiction
+
+
+def _mask_endpoint_host(endpoint: str) -> str:
+    host = urlparse(endpoint).netloc
+    parts = host.split(".")
+    if len(parts) >= 3 and len(parts[0]) > 6:
+        parts[0] = f"{parts[0][:4]}...{parts[0][-4:]}"
+    return ".".join(parts)
+
 
 class BackupR2Client:
     """Dedicated Cloudflare R2 / S3 client scoped exclusively to BACKUP_S3_* credentials & bucket."""
 
     def __init__(self) -> None:
         self.bucket = (os.environ.get("BACKUP_S3_BUCKET") or "").strip()
-        endpoint = (os.environ.get("BACKUP_S3_ENDPOINT_URL") or "").strip()
+        raw_endpoint = (os.environ.get("BACKUP_S3_ENDPOINT_URL") or "").strip()
         access_key = (os.environ.get("BACKUP_S3_ACCESS_KEY_ID") or "").strip()
         secret_key = (os.environ.get("BACKUP_S3_SECRET_ACCESS_KEY") or "").strip()
-        region = (os.environ.get("BACKUP_S3_REGION") or "auto").strip()
+        self.region = (os.environ.get("BACKUP_S3_REGION") or "auto").strip()
 
-        if not all([self.bucket, endpoint, access_key, secret_key]):
+        if not all([self.bucket, raw_endpoint, access_key, secret_key]):
             raise RuntimeError(
                 "Dedicated backup storage credentials are incomplete. Required: "
                 "BACKUP_S3_BUCKET, BACKUP_S3_ENDPOINT_URL, BACKUP_S3_ACCESS_KEY_ID, BACKUP_S3_SECRET_ACCESS_KEY."
+            )
+        if not _BUCKET_RE.match(self.bucket):
+            raise RuntimeError(
+                f"Invalid BACKUP_S3_BUCKET '{self.bucket}': must be 3-63 lowercase letters, digits, or hyphens (no slashes)."
             )
 
         app_bucket = (os.environ.get("S3_BUCKET") or "").strip()
@@ -57,36 +120,126 @@ class BackupR2Client:
                 f"BACKUP_S3_BUCKET ('{self.bucket}') must be separate from production file bucket S3_BUCKET ('{app_bucket}')."
             )
 
-        import boto3
+        self.endpoint, self.jurisdiction = validate_r2_endpoint(raw_endpoint, self.bucket)
 
+        import boto3
+        from botocore.config import Config
+
+        log.info(
+            "Initialized BackupR2Client bucket=%s host=%s jurisdiction=%s region=%s addressing_style=path",
+            self.bucket,
+            _mask_endpoint_host(self.endpoint),
+            self.jurisdiction,
+            self.region,
+        )
         self.client = boto3.client(
             "s3",
-            endpoint_url=endpoint,
+            endpoint_url=self.endpoint,
             aws_access_key_id=access_key,
             aws_secret_access_key=secret_key,
-            region_name=region,
+            region_name=self.region,
+            config=Config(
+                signature_version="s3v4",
+                s3={"addressing_style": "path"},
+                retries={"max_attempts": 3, "mode": "standard"},
+            ),
         )
 
     def put_bytes(self, key: str, data: bytes, content_type: str) -> None:
         self.client.put_object(Bucket=self.bucket, Key=key, Body=data, ContentType=content_type)
 
+    def verify_object(self, key: str, expected_size: int) -> int:
+        resp = self.client.head_object(Bucket=self.bucket, Key=key)
+        actual_size = int(resp.get("ContentLength", -1))
+        if actual_size != expected_size:
+            raise RuntimeError(
+                f"Uploaded object size mismatch for '{key}': expected={expected_size}, actual={actual_size}"
+            )
+        return actual_size
+
     def get_bytes(self, key: str) -> bytes:
         resp = self.client.get_object(Bucket=self.bucket, Key=key)
         return resp["Body"].read()
+
+    def list_keys(self, prefix: str) -> list[dict[str, Any]]:
+        items: list[dict[str, Any]] = []
+        paginator = self.client.get_paginator("list_objects_v2")
+        try:
+            for page in paginator.paginate(Bucket=self.bucket, Prefix=prefix):
+                contents = page.get("Contents") or []
+                items.extend(contents)
+        except Exception as exc:
+            log.error(
+                "ListObjectsV2 failed on bucket=%s prefix=%s host=%s jurisdiction=%s: %s",
+                self.bucket,
+                prefix,
+                _mask_endpoint_host(getattr(self, "endpoint", "")),
+                getattr(self, "jurisdiction", "unknown"),
+                exc,
+            )
+            raise
+        return items
+
+    def delete_object(self, key: str) -> None:
+        self.client.delete_object(Bucket=self.bucket, Key=key)
 
     def prune_older_than(self, prefix: str, retention_days: int) -> int:
         if retention_days <= 0:
             return 0
         cutoff = datetime.now(timezone.utc) - timedelta(days=retention_days)
+        objects = self.list_keys(prefix)
+        if not objects:
+            log.info("Retention cleanup: bucket=%s prefix=%s has 0 objects; nothing to prune.", self.bucket, prefix)
+            return 0
         deleted = 0
-        paginator = self.client.get_paginator("list_objects_v2")
-        for page in paginator.paginate(Bucket=self.bucket, Prefix=prefix):
-            for obj in page.get("Contents", []):
-                lm = obj.get("LastModified")
-                if lm and lm < cutoff:
-                    self.client.delete_object(Bucket=self.bucket, Key=obj["Key"])
-                    deleted += 1
+        for obj in objects:
+            lm = obj.get("LastModified")
+            if lm and lm < cutoff:
+                self.delete_object(obj["Key"])
+                deleted += 1
+        log.info(
+            "Retention cleanup complete: bucket=%s prefix=%s scanned=%d pruned=%d retention_days=%d",
+            self.bucket,
+            prefix,
+            len(objects),
+            deleted,
+            retention_days,
+        )
         return deleted
+
+
+def run_r2_integration_test(r2_client: BackupR2Client | None = None) -> dict[str, Any]:
+    """Non-destructive R2 smoke test: upload -> HeadObject -> ListObjectsV2 -> GetObject -> delete test object only."""
+    store = r2_client or BackupR2Client()
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    test_key = f"backups/_r2_healthcheck_{ts}.txt"
+    payload = f"clockin-r2-healthcheck-{ts}".encode("utf-8")
+    try:
+        log.info("R2 test: uploading %s (%d bytes)", test_key, len(payload))
+        store.put_bytes(test_key, payload, "text/plain")
+        verified_size = store.verify_object(test_key, len(payload))
+        listed = store.list_keys("backups/")
+        found_in_list = any(obj.get("Key") == test_key for obj in listed)
+        if not found_in_list:
+            raise RuntimeError(f"ListObjectsV2 did not return newly uploaded test key '{test_key}'")
+        downloaded = store.get_bytes(test_key)
+        if downloaded != payload:
+            raise RuntimeError("Downloaded test object bytes did not match uploaded payload")
+        log.info("R2 test: upload, HeadObject, ListObjectsV2 (%d objects), and GetObject all PASSED", len(listed))
+        return {
+            "ok": True,
+            "bucket": store.bucket,
+            "test_key": test_key,
+            "verified_size": verified_size,
+            "listed_objects": len(listed),
+            "download_match": True,
+        }
+    finally:
+        try:
+            store.delete_object(test_key)
+            log.info("R2 test: cleaned up temporary test object %s", test_key)
+        except Exception:
+            pass
 
 
 def _get_fernet(key_str: str | None = None) -> Fernet:
@@ -180,6 +333,14 @@ def run_backup(
         enc_path = output_dir / f"{db_name}_{ts}.bson.gz.enc"
         manifest_path = output_dir / f"{db_name}_{ts}.manifest.json"
         enc_path.write_bytes(encrypted)
+        log.info(
+            "Snapshot created: db=%s collections=%d docs=%d encrypted_bytes=%d sha256=%s...",
+            db_name,
+            len(counts),
+            sum(counts.values()),
+            len(encrypted),
+            sha256_hex[:16],
+        )
 
         manifest: dict[str, Any] = {
             "backup_id": f"{db_name}_{ts}",
@@ -192,6 +353,7 @@ def run_backup(
             "collection_counts": counts,
             "total_documents": sum(counts.values()),
             "uploaded_to_r2": False,
+            "verified_in_r2": False,
             "backup_bucket": None,
             "pruned_remote_objects": 0,
             "retention_days": retention_days,
@@ -199,15 +361,24 @@ def run_backup(
 
         if upload_r2:
             store = r2_client or BackupR2Client()
-            store.put_bytes(f"backups/{enc_path.name}", encrypted, "application/octet-stream")
+            enc_key = f"backups/{enc_path.name}"
+            manifest_key = f"backups/{manifest_path.name}"
+
+            log.info("Uploading encrypted backup to bucket=%s key=%s", store.bucket, enc_key)
+            store.put_bytes(enc_key, encrypted, "application/octet-stream")
+            store.verify_object(enc_key, len(encrypted))
+            log.info("Verified uploaded backup in R2: key=%s size=%d", enc_key, len(encrypted))
+
             manifest["uploaded_to_r2"] = True
+            manifest["verified_in_r2"] = True
             manifest["backup_bucket"] = store.bucket
+
             manifest["pruned_remote_objects"] = store.prune_older_than("backups/", retention_days)
-            store.put_bytes(
-                f"backups/{manifest_path.name}",
-                json.dumps(manifest, indent=2).encode("utf-8"),
-                "application/json",
-            )
+
+            manifest_bytes = json.dumps(manifest, indent=2).encode("utf-8")
+            store.put_bytes(manifest_key, manifest_bytes, "application/json")
+            store.verify_object(manifest_key, len(manifest_bytes))
+            log.info("Uploaded & verified manifest in R2: key=%s", manifest_key)
 
         manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
@@ -235,9 +406,18 @@ def main() -> None:
     p.add_argument("--db-name", default=os.environ.get("DB_NAME", ""), help="Source database name")
     p.add_argument("--output-dir", default=os.environ.get("BACKUP_DIR") or str(ROOT_DIR / "backups"), help="Local backup directory")
     p.add_argument("--upload-r2", action="store_true", help="Upload encrypted backup to dedicated BACKUP_S3_BUCKET")
+    p.add_argument("--test-r2", action="store_true", help="Run non-destructive R2 upload/list/download/cleanup smoke test")
     p.add_argument("--no-record-meta", action="store_true", help="Skip writing backup status into db.meta (strictly read-only DB mode)")
     p.add_argument("--retention-days", type=int, default=int(os.environ.get("BACKUP_RETENTION_DAYS", "30")))
     args = p.parse_args()
+
+    if args.test_r2:
+        try:
+            res = run_r2_integration_test()
+            print(json.dumps(res, indent=2))
+            return
+        except Exception as exc:
+            raise SystemExit(f"R2 INTEGRATION TEST FAILED: {type(exc).__name__}: {exc}")
 
     if not args.mongo_url or not args.db_name:
         msg = "BACKUP_MONGO_URL (or MONGO_URL) and DB_NAME must be configured."
