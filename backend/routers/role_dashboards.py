@@ -1,4 +1,5 @@
 import csv
+import html as html_lib
 import io
 from datetime import date, timedelta
 from typing import List, Literal, Optional
@@ -692,9 +693,27 @@ async def export_org_report(
             headers={"Content-Disposition": f'attachment; filename="clockin_{period}_report.xlsx"'},
         )
     if fmt == "html":
-        rows_html = "".join("<tr>" + "".join(f"<td>{c}</td>" for c in row) + "</tr>" for row in data_rows)
-        html = f"<html><head><title>Clock-In {period.title()} Report</title><style>body{{font-family:sans-serif;padding:24px}}table{{border-collapse:collapse;width:100%}}th,td{{border:1px solid #ddd;padding:8px;font-size:12px}}th{{background:#1D8A56;color:#fff}}</style></head><body><h2>Clock-In {period.title()} Attendance Report ({start} to {today})</h2><table><thead><tr>{''.join(f'<th>{h}</th>' for h in headers)}</tr></thead><tbody>{rows_html}</tbody></table></body></html>"
-        return Response(content=html, media_type="text/html")
+        esc = lambda v: html_lib.escape(str(v if v is not None else ""), quote=True)
+        rows_html = "".join("<tr>" + "".join(f"<td>{esc(c)}</td>" for c in row) + "</tr>" for row in data_rows)
+        header_html = "".join(f"<th>{esc(h)}</th>" for h in headers)
+        title_period = esc(period.title())
+        html_doc = (
+            f"<!doctype html><html><head><meta charset=\"utf-8\">"
+            f"<title>Clock-In {title_period} Report</title>"
+            f"<style>body{{font-family:sans-serif;padding:24px}}table{{border-collapse:collapse;width:100%}}"
+            f"th,td{{border:1px solid #ddd;padding:8px;font-size:12px}}th{{background:#1D8A56;color:#fff}}</style>"
+            f"</head><body><h2>Clock-In {title_period} Attendance Report ({esc(start)} to {esc(today)})</h2>"
+            f"<table><thead><tr>{header_html}</tr></thead><tbody>{rows_html}</tbody></table></body></html>"
+        )
+        return Response(
+            content=html_doc,
+            media_type="text/html; charset=utf-8",
+            headers={
+                "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'",
+                "X-Content-Type-Options": "nosniff",
+                "X-Frame-Options": "DENY",
+            },
+        )
 
     buf = io.StringIO()
     w = csv.writer(buf)

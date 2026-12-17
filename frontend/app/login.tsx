@@ -37,7 +37,7 @@ export default function Login() {
       router.replace(u.role === "super_admin" ? "/super-admin" : "/(tabs)");
     } catch (err: any) {
       const msg = String(err?.message ?? "Incorrect Employee ID or password");
-      if (msg.toLowerCase().includes("organisation code")) {
+      if (err?.data?.require_org_code || msg.toLowerCase().includes("organisation code")) {
         setNeedOrgCode(true);
       }
       setError(msg);

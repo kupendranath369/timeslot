@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 from typing import Literal, Optional
 
@@ -68,11 +69,15 @@ async def platform_overview(user: dict = Depends(require_roles("super_admin"))):
 @router.get("/super-admin/health")
 async def platform_health(user: dict = Depends(require_roles("super_admin"))):
     db_stats = await db.command("dbStats")
-    backups_root = Path("d:/2026/app/timeslot-4-12-2026/backups")
+    meta_backup = await db.meta.find_one({"id": "latest_backup"}, NO_ID)
     latest_backup = None
-    if backups_root.exists():
-        dirs = sorted([p.name for p in backups_root.iterdir() if p.is_dir()], reverse=True)
-        latest_backup = dirs[0] if dirs else None
+    if meta_backup and meta_backup.get("backup_id"):
+        latest_backup = f"{meta_backup['backup_id']} ({meta_backup.get('created_at', '')})"
+    else:
+        backup_dir = os.environ.get("BACKUP_DIR")
+        if backup_dir and Path(backup_dir).exists():
+            files = sorted([p.name for p in Path(backup_dir).glob("*.bson.gz.enc")], reverse=True)
+            latest_backup = files[0] if files else None
     return {
         "api_status": "healthy",
         "database_status": "connected",
@@ -80,7 +85,7 @@ async def platform_health(user: dict = Depends(require_roles("super_admin"))):
         "objects": db_stats.get("objects", 0),
         "data_size_kb": round(db_stats.get("dataSize", 0) / 1024, 1),
         "storage_size_kb": round(db_stats.get("storageSize", 0) / 1024, 1),
-        "latest_backup": latest_backup or "Not run yet",
+        "latest_backup": latest_backup or "Managed externally (Atlas) or not run yet",
         "checked_at": now_utc().isoformat(),
     }
 

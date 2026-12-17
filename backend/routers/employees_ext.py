@@ -11,6 +11,7 @@ import openpyxl
 from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
 
 from core import (
     NO_ID,
@@ -28,6 +29,8 @@ from core import (
     resolve_user_or_rt,
     today_ist,
 )
+from routers.employee_auth import _dispatch_institutional_email
+from storage import build_org_key, get_storage, read_bounded_upload, validate_file_signature, validate_safe_key
 
 router = APIRouter()
 
@@ -195,50 +198,104 @@ ALLOWED_IMG = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}
 
 @router.post("/me/photo")
 async def upload_my_photo(file: UploadFile = File(...), user: dict = Depends(current_user)):
-    ct = (file.content_type or "").lower()
+    ct = (file.content_type or "").lower().split(";")[0].strip()
     if ct not in ALLOWED_IMG:
         raise HTTPException(400, "Please upload a JPG, PNG, or WebP image")
-    raw = await file.read()
-    if not raw or len(raw) > 3 * 1024 * 1024:
-        raise HTTPException(400, "Photo must be under 3 MB")
-    AVATAR_DIR.mkdir(parents=True, exist_ok=True)
-    ext = ALLOWED_IMG[ct]
-    # Remove older avatar extensions for this user
-    for old in AVATAR_DIR.glob(f"{user['id']}.*"):
-        old.unlink(missing_ok=True)
-    dest = AVATAR_DIR / f"{user['id']}.{ext}"
-    dest.write_bytes(raw)
+    raw = await read_bounded_upload(file, 3 * 1024 * 1024)
+    verified_ct = validate_file_signature(raw, ct)
+
+    is_sa = user.get("role") == "super_admin" and not user.get("org_id")
+    oid = None if is_sa else org_id_of(user)
+    storage_scope_org = oid or "platform_superadmin"
+    key, ctype = build_org_key(storage_scope_org, "avatars", user["id"], verified_ct)
+    store = get_storage()
+    result = await run_in_threadpool(store.put_bytes, key, raw, ctype)
+
+    old_key = user.get("profile_photo_key")
+    if old_key and old_key != result["path"]:
+        try:
+            await run_in_threadpool(store.delete, old_key)
+        except Exception:
+            pass
+
     photo_url = f"/me/photo/{user['id']}?v={int(now_utc().timestamp())}"
-    await db.users.update_one({"id": user["id"]}, {"$set": {"profile_photo_url": photo_url}})
-    oid = user.get("org_id") if user.get("role") == "super_admin" else org_id_of(user)
+    user_q = {"id": user["id"]} if is_sa else org_filter(user, {"id": user["id"]})
+    await db.users.update_one(
+        user_q,
+        {
+            "$set": {
+                "profile_photo_url": photo_url,
+                "profile_photo_key": result["path"],
+                "profile_photo_mime": ctype,
+            }
+        },
+    )
     await record_audit(oid, user["id"], "profile_photo_updated", "user", user["id"])
     return {"profile_photo_url": photo_url}
 
 
 @router.delete("/me/photo")
 async def delete_my_photo(user: dict = Depends(current_user)):
+    store = get_storage()
+    old_key = user.get("profile_photo_key")
+    if old_key:
+        try:
+            await run_in_threadpool(store.delete, old_key)
+        except Exception:
+            pass
     for old in AVATAR_DIR.glob(f"{user['id']}.*"):
         old.unlink(missing_ok=True)
     is_sa = user.get("role") == "super_admin" and not user.get("org_id")
     user_q = {"id": user["id"]} if is_sa else org_filter(user, {"id": user["id"]})
     oid = None if is_sa else org_id_of(user)
-    await db.users.update_one(user_q, {"$set": {"profile_photo_url": None}})
+    await db.users.update_one(
+        user_q,
+        {"$set": {"profile_photo_url": None, "profile_photo_key": None, "profile_photo_mime": None}},
+    )
     await record_audit(oid, user["id"], "profile_photo_removed", "user", user["id"])
     return {"ok": True, "profile_photo_url": None}
 
 
 @router.get("/me/photo/{uid}")
 async def get_user_photo(uid: str, request: Request):
+    validate_safe_key(uid)
     user = await resolve_user_or_rt(request, scope="photo", resource_id=uid)
     # Enforce strict tenant isolation: caller must belong to the same org as uid (or be super_admin)
     if user.get("role") != "super_admin":
-        target = await db.users.find_one(org_filter(user, {"id": uid}), {"_id": 0, "id": 1})
+        target = await db.users.find_one(
+            org_filter(user, {"id": uid}),
+            {"_id": 0, "id": 1, "profile_photo_key": 1, "profile_photo_mime": 1},
+        )
         if not target:
             raise HTTPException(403, "You are not authorized to access this profile photo")
+    else:
+        target = await db.users.find_one(
+            {"id": uid},
+            {"_id": 0, "id": 1, "profile_photo_key": 1, "profile_photo_mime": 1},
+        )
+        if not target:
+            raise HTTPException(404, "Photo not found")
+
+    photo_key = target.get("profile_photo_key")
+    if photo_key:
+        store = get_storage()
+        data = await run_in_threadpool(store.get_bytes, photo_key)
+        mime = target.get("profile_photo_mime") or "image/jpeg"
+        return Response(
+            content=data,
+            media_type=mime,
+            headers={"Cache-Control": "private, no-cache", "X-Content-Type-Options": "nosniff"},
+        )
+
+    # Read-only legacy local fallback for pre-migration avatars
     for ext, mime in (("jpg", "image/jpeg"), ("png", "image/png"), ("webp", "image/webp")):
         p = AVATAR_DIR / f"{uid}.{ext}"
         if p.exists():
-            return Response(content=p.read_bytes(), media_type=mime, headers={"Cache-Control": "private, no-cache"})
+            return Response(
+                content=p.read_bytes(),
+                media_type=mime,
+                headers={"Cache-Control": "private, no-cache", "X-Content-Type-Options": "nosniff"},
+            )
     raise HTTPException(404, "Photo not found")
 
 
@@ -506,9 +563,10 @@ async def admin_update_employee_profile(eid: str, body: ExtendedProfileUpdateIn,
                 {"user_id": eid, "org_id": oid, "kind": "email_change", "used": False},
                 {"$set": {"used": True}},
             )
+            token_id = new_id()
             await db.auth_tokens.insert_one(
                 {
-                    "id": new_id(),
+                    "id": token_id,
                     "kind": "email_change",
                     "org_id": oid,
                     "user_id": eid,
@@ -518,20 +576,23 @@ async def admin_update_employee_profile(eid: str, body: ExtendedProfileUpdateIn,
                     "initiated_by": user["id"],
                     "used": False,
                     "expires_at": exp.isoformat(),
+                    "expires_at_dt": exp,
                     "created_at": now.isoformat(),
                 }
             )
-            await db.email_outbox.insert_one(
-                {
-                    "id": new_id(),
-                    "org_id": oid,
-                    "user_id": eid,
-                    "to_email": new_email,
-                    "kind": "email_change_verification",
-                    "subject": "Verify your new Clock-In institutional email",
-                    "body": f"Use verification token to confirm email change to {new_email}. Expires in 15 minutes.",
-                    "created_at": now.isoformat(),
-                }
+            await _dispatch_institutional_email(
+                oid=oid,
+                user_id=eid,
+                to_email=new_email,
+                subject="Verify your new Clock-In institutional email",
+                body_text=(
+                    f"Hello {emp.get('name', 'Employee')},\n\n"
+                    f"Use this single-use verification token to confirm your Clock-In email change to {new_email}:\n"
+                    f"{raw_token}\n\nThis token expires in 15 minutes."
+                ),
+                kind="email_change_verification",
+                token_id=token_id,
+                raw_secret_for_dev_outbox=raw_token,
             )
             await record_audit(
                 oid,
@@ -545,7 +606,7 @@ async def admin_update_employee_profile(eid: str, body: ExtendedProfileUpdateIn,
             email_verification = {
                 "pending_email": new_email,
                 "expires_in_minutes": 15,
-                "verification_token": raw_token,
+                "delivery": "institutional_email",
             }
 
     if not upd and not email_verification:
@@ -570,20 +631,20 @@ async def verify_employee_email_change(eid: str, body: VerifyEmailChangeIn, user
     if not emp:
         raise HTTPException(404, "Employee not found")
     tok_hash = _hash_token(body.token.strip())
-    rec = await db.auth_tokens.find_one(
-        {"org_id": oid, "user_id": eid, "kind": "email_change", "token_hash": tok_hash}
+    now = now_utc()
+    rec = await db.auth_tokens.find_one_and_update(
+        {"org_id": oid, "user_id": eid, "kind": "email_change", "token_hash": tok_hash, "used": False},
+        {"$set": {"used": True, "used_at": now.isoformat()}},
+        projection=NO_ID,
     )
     if not rec:
-        raise HTTPException(400, "Invalid email verification token")
-    if rec.get("used"):
-        raise HTTPException(400, "This email verification token has already been used")
-    if rec.get("expires_at", "") < now_utc().isoformat():
+        raise HTTPException(400, "Invalid or already used email verification token")
+    if rec.get("expires_at", "") < now.isoformat():
         raise HTTPException(400, "Email verification token has expired")
     new_email = rec["new_email"]
     dup = await db.users.find_one({"org_id": oid, "email": new_email, "id": {"$ne": eid}}, {"_id": 0, "id": 1})
     if dup:
         raise HTTPException(409, "Email is already in use by another employee")
-    await db.auth_tokens.update_one({"id": rec["id"]}, {"$set": {"used": True, "used_at": now_utc().isoformat()}})
     await db.users.update_one(org_filter(user, {"id": eid}), {"$set": {"email": new_email}})
     await record_audit(
         oid,

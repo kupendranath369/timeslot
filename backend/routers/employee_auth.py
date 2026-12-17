@@ -17,6 +17,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, EmailStr, Field
 
 from core import (
+    IS_PROD,
     NO_ID,
     current_user,
     db,
@@ -71,7 +72,7 @@ async def _enforce_auth_rate_limit(scope: str, ident: str, request: Request, max
         cnt = await db.auth_rate_limits.count_documents({"key": key, "at": {"$gte": cutoff}})
         if cnt >= max_attempts:
             raise HTTPException(429, f"Too many {scope.replace('_', ' ')} attempts. Please wait {window_min} minutes and try again.")
-        await db.auth_rate_limits.insert_one({"key": key, "at": now.isoformat()})
+        await db.auth_rate_limits.insert_one({"key": key, "at": now.isoformat(), "created_at_dt": now})
 
 
 async def _resolve_employee_by_id(employee_code: str, org_code: Optional[str]) -> tuple[Optional[dict], Optional[dict], bool]:
@@ -111,10 +112,11 @@ async def _dispatch_institutional_email(
     body_text: str,
     kind: str,
     token_id: str,
-    raw_secret_for_dev_outbox: str,
+    raw_secret_for_dev_outbox: str = "",
 ) -> None:
-    """Send via SMTP if configured; always record delivery audit in db.email_outbox (never returned in public API)."""
+    """Send via SMTP in production (fail-closed if unconfigured/failed); never persist plaintext secrets in prod."""
     smtp_host = (os.environ.get("SMTP_HOST") or "").strip()
+    is_prod = (os.environ.get("APP_ENV") or "development").strip().lower() == "production" or IS_PROD
     delivered_via = "outbox_log"
     if smtp_host:
         try:
@@ -124,30 +126,46 @@ async def _dispatch_institutional_email(
             msg["To"] = to_email
             msg.set_content(body_text)
             port = int(os.environ.get("SMTP_PORT", "587"))
-            with smtplib.SMTP(smtp_host, port, timeout=10) as s:
-                if os.environ.get("SMTP_TLS", "true").lower() == "true":
-                    s.starttls()
-                smtp_user = os.environ.get("SMTP_USER", "")
-                smtp_pass = os.environ.get("SMTP_PASS", "")
-                if smtp_user and smtp_pass:
-                    s.login(smtp_user, smtp_pass)
-                s.send_message(msg)
+            use_ssl = os.environ.get("SMTP_SSL", "false").strip().lower() == "true" or port == 465
+            use_tls = os.environ.get("SMTP_TLS", "true").strip().lower() == "true"
+            smtp_user = os.environ.get("SMTP_USER", "")
+            smtp_pass = os.environ.get("SMTP_PASS", "")
+            if use_ssl:
+                with smtplib.SMTP_SSL(smtp_host, port, timeout=15) as s:
+                    if smtp_user and smtp_pass:
+                        s.login(smtp_user, smtp_pass)
+                    s.send_message(msg)
+            else:
+                with smtplib.SMTP(smtp_host, port, timeout=15) as s:
+                    if use_tls:
+                        s.starttls()
+                    if smtp_user and smtp_pass:
+                        s.login(smtp_user, smtp_pass)
+                    s.send_message(msg)
             delivered_via = "smtp"
         except Exception as exc:
-            logger.warning("SMTP dispatch failed for %s: %s", _mask_email(to_email), exc)
+            logger.error("SMTP dispatch failed for %s: %s", _mask_email(to_email), exc)
+            if is_prod:
+                raise HTTPException(503, "Email delivery service is temporarily unavailable. Please try again shortly.")
             delivered_via = "smtp_fallback_outbox"
+    elif is_prod:
+        logger.error("SMTP_HOST is not configured in production; refusing insecure outbox fallback for %s", kind)
+        raise HTTPException(503, "Email delivery is not configured for production. Please contact your administrator.")
 
+    now = now_utc()
+    allow_dev_secret = (not is_prod) and (delivered_via != "smtp") and bool(raw_secret_for_dev_outbox)
     await db.email_outbox.insert_one({
         "id": new_id(),
         "org_id": oid,
         "user_id": user_id,
-        "to_email": to_email,
+        "to_email": _mask_email(to_email) if is_prod else to_email,
         "subject": subject,
         "kind": kind,
         "token_id": token_id,
         "delivered_via": delivered_via,
-        "dev_verification_code": raw_secret_for_dev_outbox if delivered_via != "smtp" else None,
-        "created_at": now_utc().isoformat(),
+        "dev_verification_code": raw_secret_for_dev_outbox if allow_dev_secret else None,
+        "created_at": now.isoformat(),
+        "expires_at_dt": now + timedelta(days=30),
     })
 
 
@@ -234,7 +252,8 @@ async def register_employee_initiate(body: RegisterInitiateIn, request: Request)
     raw_otp = f"{secrets.randbelow(1000000):06d}"
     token_id = new_id()
     now = now_utc()
-    expires_at = (now + timedelta(minutes=TOKEN_EXPIRY_MINUTES)).isoformat()
+    expires_dt = now + timedelta(minutes=TOKEN_EXPIRY_MINUTES)
+    expires_at = expires_dt.isoformat()
     await db.auth_tokens.insert_one({
         "id": token_id,
         "org_id": org["id"],
@@ -244,6 +263,7 @@ async def register_employee_initiate(body: RegisterInitiateIn, request: Request)
         "token_hash": _hash_token(raw_otp),
         "used": False,
         "expires_at": expires_at,
+        "expires_at_dt": expires_dt,
         "created_at": now.isoformat(),
     })
 
@@ -287,17 +307,18 @@ async def register_employee_complete(body: RegisterCompleteIn, request: Request)
         raise HTTPException(409, "This employee account is already activated. Please use Login or Forgot Password.")
 
     tok_hash = _hash_token(body.verification_code.strip())
-    tok_doc = await db.auth_tokens.find_one(
+    now = now_utc()
+    now_iso = now.isoformat()
+    # Atomic single-use consumption prevents concurrent replay of the same OTP
+    tok_doc = await db.auth_tokens.find_one_and_update(
         {"user_id": user["id"], "org_id": org["id"], "kind": "registration_verify", "token_hash": tok_hash, "used": False},
-        NO_ID,
+        {"$set": {"used": True, "used_at": now_iso}},
+        projection=NO_ID,
     )
     if not tok_doc:
         raise HTTPException(400, "Invalid or already used verification code")
-    if datetime.fromisoformat(tok_doc["expires_at"]) < now_utc():
+    if datetime.fromisoformat(tok_doc["expires_at"]) < now:
         raise HTTPException(400, "Verification code has expired. Please request a new code.")
-
-    now_iso = now_utc().isoformat()
-    await db.auth_tokens.update_one({"id": tok_doc["id"]}, {"$set": {"used": True, "used_at": now_iso}})
     await db.users.update_one(
         {"id": user["id"], "org_id": org["id"]},
         {
@@ -366,7 +387,8 @@ async def forgot_password(body: ForgotPasswordIn, request: Request):
         raw_token = secrets.token_urlsafe(32)
         token_id = new_id()
         now = now_utc()
-        expires_at = (now + timedelta(minutes=TOKEN_EXPIRY_MINUTES)).isoformat()
+        expires_dt = now + timedelta(minutes=TOKEN_EXPIRY_MINUTES)
+        expires_at = expires_dt.isoformat()
         await db.auth_tokens.insert_one({
             "id": token_id,
             "org_id": org["id"],
@@ -376,6 +398,7 @@ async def forgot_password(body: ForgotPasswordIn, request: Request):
             "token_hash": _hash_token(raw_token),
             "used": False,
             "expires_at": expires_at,
+            "expires_at_dt": expires_dt,
             "created_at": now.isoformat(),
         })
         app_url = (os.environ.get("PUBLIC_APP_URL") or "https://clock-in-a4d85.web.app").rstrip("/")
@@ -405,18 +428,23 @@ async def reset_password(body: ResetPasswordIn, request: Request):
         raise HTTPException(400, f"Password must be at least {MIN_PASSWORD_LEN} characters long")
 
     tok_hash = _hash_token(body.token.strip())
-    tok_doc = await db.auth_tokens.find_one({"kind": "password_reset", "token_hash": tok_hash}, NO_ID)
-    if not tok_doc or tok_doc.get("used"):
+    now = now_utc()
+    now_iso = now.isoformat()
+    # Atomic single-use consumption prevents concurrent replay of reset tokens
+    tok_doc = await db.auth_tokens.find_one_and_update(
+        {"kind": "password_reset", "token_hash": tok_hash, "used": False},
+        {"$set": {"used": True, "used_at": now_iso}},
+        projection=NO_ID,
+    )
+    if not tok_doc:
         raise HTTPException(400, "This password reset link is invalid or has already been used.")
-    if datetime.fromisoformat(tok_doc["expires_at"]) < now_utc():
+    if datetime.fromisoformat(tok_doc["expires_at"]) < now:
         raise HTTPException(400, "This password reset link has expired. Please request a new reset link.")
 
     user = await db.users.find_one({"id": tok_doc["user_id"], "org_id": tok_doc["org_id"]}, NO_ID)
     if not user or _compute_account_status(user) in ("Suspended", "Deactivated"):
         raise HTTPException(403, "Account is not eligible for password reset. Please contact HR.")
 
-    now_iso = now_utc().isoformat()
-    await db.auth_tokens.update_one({"id": tok_doc["id"]}, {"$set": {"used": True, "used_at": now_iso}})
     await db.users.update_one(
         {"id": user["id"], "org_id": tok_doc["org_id"]},
         {
@@ -620,11 +648,14 @@ async def hr_initiate_password_reset(
     await db.auth_tokens.update_many({"user_id": emp_id, "kind": "password_reset", "used": False}, {"$set": {"used": True}})
     raw_token = secrets.token_urlsafe(32)
     token_id = new_id()
+    now = now_utc()
+    expires_dt = now + timedelta(minutes=TOKEN_EXPIRY_MINUTES)
     await db.auth_tokens.insert_one({
         "id": token_id, "org_id": oid, "user_id": emp_id, "employee_code": emp["employee_code"],
         "kind": "password_reset", "token_hash": _hash_token(raw_token), "used": False,
-        "expires_at": (now_utc() + timedelta(minutes=TOKEN_EXPIRY_MINUTES)).isoformat(),
-        "created_at": now_utc().isoformat(),
+        "expires_at": expires_dt.isoformat(),
+        "expires_at_dt": expires_dt,
+        "created_at": now.isoformat(),
     })
     app_url = (os.environ.get("PUBLIC_APP_URL") or "https://clock-in-a4d85.web.app").rstrip("/")
     reset_link = f"{app_url}/reset-password?token={raw_token}"

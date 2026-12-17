@@ -49,7 +49,7 @@ export default function RegisterEmployeeScreen() {
       toast(res.message ?? "Verification code sent to your institutional email");
     } catch (err: any) {
       const msg = String(err?.message ?? "Unable to verify your employee details. Please contact your HR administrator.");
-      if (msg.toLowerCase().includes("organisation code")) setNeedOrgCode(true);
+      if (err?.data?.require_org_code || msg.toLowerCase().includes("organisation code")) setNeedOrgCode(true);
       if (msg.toLowerCase().includes("already activated")) setAlreadyActivated(true);
       setError(msg);
     } finally {

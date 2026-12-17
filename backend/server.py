@@ -28,6 +28,7 @@ from core import (
     DEFAULT_ATTENDANCE_METHODS,
     DEFAULT_ATTENDANCE_POLICY,
     DEFAULT_ORG_ID,
+    IS_PROD,
     IST,
     JWT_ALG,
     JWT_SECRET,
@@ -55,7 +56,7 @@ from core import (
 )
 from routers import biometric_hw, employee_auth, employees_ext, organisations, phase_a_hrms, role_dashboards, smart_attendance, stage3_institutional, stage3c_hr_payroll, stage3d_education, super_admin
 from services.attendance_service import DEFAULT_ATTENDANCE_CONFIG, enforce_attendance_channel, get_org_attendance_bundle
-from storage import build_org_key, get_storage, validate_safe_key
+from storage import build_org_key, get_storage, read_bounded_upload, validate_file_signature, validate_safe_key
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / ".env")
@@ -74,7 +75,23 @@ INDEXES: dict[str, list[IndexModel]] = {
     "claims": [IndexModel([("org_id", ASCENDING), ("user_id", ASCENDING), ("created_at", DESCENDING)], name="org_user_created"), IndexModel([("approver_id", ASCENDING), ("status", ASCENDING)], name="approver_status")],
     "payslips": [IndexModel([("user_id", ASCENDING), ("month", DESCENDING)], name="user_month", unique=True)],
     "announcements": [IndexModel([("org_id", ASCENDING), ("created_at", DESCENDING)], name="org_created_desc")],
-    "auth_attempts": [IndexModel([("key", ASCENDING)], name="key", unique=True)],
+    "auth_attempts": [
+        IndexModel([("key", ASCENDING)], name="key", unique=True),
+        IndexModel([("updated_at_dt", ASCENDING)], name="auth_attempts_ttl", expireAfterSeconds=86400),
+    ],
+    "auth_tokens": [
+        IndexModel([("kind", ASCENDING), ("token_hash", ASCENDING)], name="kind_token_hash"),
+        IndexModel([("user_id", ASCENDING), ("kind", ASCENDING)], name="user_kind"),
+        IndexModel([("expires_at_dt", ASCENDING)], name="auth_tokens_ttl", expireAfterSeconds=0),
+    ],
+    "auth_rate_limits": [
+        IndexModel([("key", ASCENDING), ("at", DESCENDING)], name="key_at"),
+        IndexModel([("created_at_dt", ASCENDING)], name="auth_rate_limits_ttl", expireAfterSeconds=3600),
+    ],
+    "email_outbox": [
+        IndexModel([("org_id", ASCENDING), ("created_at", DESCENDING)], name="org_created_desc"),
+        IndexModel([("expires_at_dt", ASCENDING)], name="email_outbox_ttl", expireAfterSeconds=0),
+    ],
     "holidays": [IndexModel([("org_id", ASCENDING), ("date", ASCENDING)], name="org_date"), IndexModel([("id", ASCENDING)], name="id", unique=True)],
     "geofences": [IndexModel([("org_id", ASCENDING), ("active", ASCENDING)], name="org_active")],
     "offline_attendance": [IndexModel([("org_id", ASCENDING), ("request_id", ASCENDING)], name="org_req", unique=True)],
@@ -269,7 +286,14 @@ class ActivateIn(BaseModel):
     employee_code: str = Field(..., min_length=3, max_length=20)
     email: EmailStr
     activation_code: str = Field(..., min_length=6, max_length=6)
-    password: str = Field(..., min_length=8, max_length=72)
+    password: str = Field(..., min_length=12, max_length=128)
+    org_code: Optional[str] = Field(default=None, max_length=40)
+
+
+class ChangePasswordIn(BaseModel):
+    current_password: str = Field(..., min_length=1, max_length=128)
+    new_password: str = Field(..., min_length=12, max_length=128)
+    confirm_password: str = Field(..., min_length=12, max_length=128)
 
 
 class GoogleSessionIn(BaseModel):
@@ -485,17 +509,104 @@ async def activate(body: ActivateIn):
     code = body.employee_code.strip().upper()
     key = f"activate:{code}"
     await check_lock(key)
-    user = await db.users.find_one({"employee_code": code}, NO_ID)
+    user = None
+    if body.org_code and body.org_code.strip():
+        oc = body.org_code.strip().upper()
+        org_match = await db.organisations.find_one(
+            {"$or": [{"joining_code": oc}, {"code": oc}, {"slug": body.org_code.strip().lower()}]},
+            NO_ID,
+        )
+        if org_match:
+            user = await db.users.find_one({"org_id": org_match["id"], "employee_code": code}, NO_ID)
+    else:
+        matches = await db.users.find({"employee_code": code}, NO_ID).to_list(10)
+        if len(matches) > 1 and len({m.get("org_id") for m in matches if m.get("org_id")}) > 1:
+            raise HTTPException(
+                409,
+                {
+                    "message": "Multiple organisations match this Employee ID. Please enter your Organisation Code.",
+                    "require_org_code": True,
+                },
+            )
+        user = matches[0] if matches else None
+
     if user and user.get("password_hash"):
         raise HTTPException(400, "This account is already active. Sign in with your password or Google.")
-    if (not user or user["email"] != body.email.lower() or not user.get("active", True)
-            or not user.get("activation_code") or user["activation_code"] != body.activation_code.strip()):
+    if (
+        not user
+        or not user.get("org_id")
+        or user["email"].lower() != body.email.lower()
+        or not user.get("active", True)
+        or not user.get("activation_code")
+        or user["activation_code"] != body.activation_code.strip()
+    ):
         await record_failure(key)
         raise HTTPException(400, "Employee ID, work email or activation code doesn't match. Please check with HR.")
+
+    org_doc = await db.organisations.find_one({"id": user["org_id"]}, {"_id": 0, "status": 1, "active": 1})
+    if not org_doc or org_doc.get("status") != "active" or org_doc.get("active") is False:
+        raise HTTPException(403, "Your organisation account is inactive. Please contact your HR administrator.")
+
     await clear_failures(key)
-    await db.users.update_one({"id": user["id"]}, {"$set": {"password_hash": hash_pw(body.password), "activated_at": now_utc().isoformat()}, "$unset": {"activation_code": ""}})
-    user = await db.users.find_one({"id": user["id"]}, NO_ID)
+    now_iso = now_utc().isoformat()
+    await db.users.update_one(
+        {"id": user["id"], "org_id": user["org_id"]},
+        {
+            "$set": {
+                "password_hash": hash_pw(body.password),
+                "account_status": "active",
+                "auth_activated": True,
+                "email_verified": True,
+                "activated_at": now_iso,
+            },
+            "$inc": {"token_version": 1},
+            "$unset": {"activation_code": ""},
+        },
+    )
+    user = await db.users.find_one({"id": user["id"], "org_id": user["org_id"]}, NO_ID)
+    await record_audit(user["org_id"], user["id"], "employee_activated", "user", user["id"])
     return _auth_response(user)
+
+
+@api.post("/auth/logout")
+async def logout_session(user: dict = Depends(current_user)):
+    """Invalidate all active JWT and resource tokens for the authenticated user by incrementing token_version."""
+    is_sa = user.get("role") == "super_admin" and not user.get("org_id")
+    user_q = {"id": user["id"]} if is_sa else org_filter(user, {"id": user["id"]})
+    oid = None if is_sa else org_id_of(user)
+    await db.users.update_one(user_q, {"$inc": {"token_version": 1}})
+    await record_audit(oid, user["id"], "user_logged_out", "user", user["id"])
+    return {"ok": True, "message": "Signed out and all active sessions invalidated."}
+
+
+@api.post("/auth/change-password")
+async def change_password(body: ChangePasswordIn, user: dict = Depends(current_user)):
+    """Rotate authenticated user's password and invalidate all prior sessions."""
+    if body.new_password != body.confirm_password:
+        raise HTTPException(400, "New password and confirm password do not match")
+    if body.current_password == body.new_password:
+        raise HTTPException(400, "New password must be different from your current password")
+    is_sa = user.get("role") == "super_admin" and not user.get("org_id")
+    user_q = {"id": user["id"]} if is_sa else org_filter(user, {"id": user["id"]})
+    oid = None if is_sa else org_id_of(user)
+    full_user = await db.users.find_one(user_q, NO_ID)
+    if not full_user or not verify_pw(body.current_password, full_user.get("password_hash")):
+        raise HTTPException(401, "Current password is incorrect")
+    now_iso = now_utc().isoformat()
+    await db.users.update_one(
+        user_q,
+        {
+            "$set": {
+                "password_hash": hash_pw(body.new_password),
+                "must_change_password": False,
+                "password_updated_at": now_iso,
+            },
+            "$inc": {"token_version": 1},
+        },
+    )
+    updated = await db.users.find_one(user_q, NO_ID)
+    await record_audit(oid, user["id"], "password_changed", "user", user["id"])
+    return _auth_response(updated)
 
 
 class GoogleIdTokenIn(BaseModel):
@@ -829,12 +940,21 @@ POLICIES = [
 
 @api.get("/documents")
 async def documents(user: dict = Depends(current_user)):
-    slips = await db.payslips.find({"user_id": user["id"], "published": True}, {"_id": 0, "gross": 1, "total_deductions": 1, "net_pay": 1, "deductions": 1}).to_list(36)
+    is_sa = user.get("role") == "super_admin" and not user.get("org_id")
+    if is_sa:
+        return [*POLICIES]
+    oid = org_id_of(user)
+    org_doc = await db.organisations.find_one({"id": oid}, {"_id": 0, "name": 1, "tan": 1})
+    employer_name = (org_doc or {}).get("name") or "Your Organisation"
+    slips = await db.payslips.find(
+        org_filter(user, {"user_id": user["id"], "published": True}),
+        {"_id": 0, "gross": 1, "total_deductions": 1, "net_pay": 1, "deductions": 1},
+    ).to_list(36)
     annual_gross = float(user.get("monthly_gross", 50000)) * 12
     tds = round(sum(sum(d["amount"] for d in s["deductions"] if "TDS" in d["label"]) for s in slips) * 2)
     form16 = {
         "id": "form16-fy2526", "title": "Form 16 · FY 2025-26", "category": "Tax",
-        "body": f"Certificate under Section 203 of the Income-tax Act, 1961 for tax deducted at source on salary.\n\nEmployer: Clock-iN Technologies Pvt. Ltd. (TAN BLRT01234E)\nEmployee: {user['name']} ({user.get('pan', 'ABCDE1234F')})\nAssessment Year: 2026-27\n\nGross salary: ₹{annual_gross:,.0f}\nStandard deduction: ₹75,000\nTaxable income: ₹{max(0, annual_gross - 75000):,.0f}\nTotal tax deducted (TDS): ₹{tds:,.0f}\n\nThis is a system-generated document.",
+        "body": f"Certificate under Section 203 of the Income-tax Act, 1961 for tax deducted at source on salary.\n\nEmployer: {employer_name}\nEmployee: {user['name']} ({user.get('pan', 'Not Provided')})\nAssessment Year: 2026-27\n\nGross salary: ₹{annual_gross:,.0f}\nStandard deduction: ₹75,000\nTaxable income: ₹{max(0, annual_gross - 75000):,.0f}\nTotal tax deducted (TDS): ₹{tds:,.0f}\n\nThis is a system-generated document.",
     }
     return [form16, *POLICIES]
 
@@ -845,10 +965,9 @@ async def documents(user: dict = Depends(current_user)):
 @api.post("/upload")
 async def upload(file: UploadFile = File(...), user: dict = Depends(current_user)):
     oid = org_id_of(user)
-    data = await file.read()
-    if not data or len(data) > 8 * 1024 * 1024:
-        raise HTTPException(400, "File must be non-empty and under 8 MB")
-    key, ctype = build_org_key(oid, "receipts", user["id"], file.content_type or "image/jpeg")
+    data = await read_bounded_upload(file, 8 * 1024 * 1024)
+    verified_ct = validate_file_signature(data, file.content_type or "image/jpeg")
+    key, ctype = build_org_key(oid, "receipts", user["id"], verified_ct)
     store = get_storage()
     result = await run_in_threadpool(store.put_bytes, key, data, ctype)
     await db.files.insert_one({
@@ -1411,21 +1530,8 @@ async def migrate_multitenant_v2():
     }
     await db.organisations.update_one({"id": DEFAULT_ORG_ID}, {"$setOnInsert": default_org}, upsert=True)
 
-    # Seed Clock-iN Super Admin account
-    if not await db.users.find_one({"email": "superadmin@clockin.app"}):
-        await db.users.insert_one({
-            "id": new_id(),
-            "org_id": None,
-            "email": "superadmin@clockin.app",
-            "name": "Clock-iN Platform Owner",
-            "role": "super_admin",
-            "designation": "Super Administrator",
-            "department": "Platform Operations",
-            "employee_code": "SA0001",
-            "password_hash": hash_pw("SuperAdmin@123"),
-            "active": True,
-            "created_at": now_utc().isoformat(),
-        })
+    # Secure Super Admin bootstrapping via environment variables only (never hardcode production credentials)
+    await bootstrap_superadmin_from_env()
 
     # Quarantine any legacy orphan records missing org_id (NEVER auto-assign unknown ownership)
     for coll_name in ("users", "attendance", "leaves", "regularizations", "claims", "payslips", "announcements", "holidays", "offices", "settings", "files"):
@@ -1636,14 +1742,54 @@ async def rate_limit_middleware(request: Request, call_next):
     return await call_next(request)
 
 
+_DISALLOWED_BOOTSTRAP_PASSWORDS = {"SuperAdmin@123", "Admin@123", "Password@123", "Welcome@123", "Sunrise@123"}
+
+
+async def bootstrap_superadmin_from_env() -> None:
+    """Create initial Super Admin strictly from environment variables if none exists; never uses hardcoded secrets."""
+    existing = await db.users.find_one({"role": "super_admin"}, {"_id": 0, "id": 1})
+    if existing:
+        return
+    sa_email = (os.environ.get("SUPERADMIN_EMAIL") or "").strip().lower()
+    sa_password = (os.environ.get("SUPERADMIN_INITIAL_PASSWORD") or "").strip()
+    if not sa_email or not sa_password:
+        logger.warning(
+            "No Super Admin exists and SUPERADMIN_EMAIL/SUPERADMIN_INITIAL_PASSWORD are not set. "
+            "Run `python scripts/bootstrap_superadmin.py --bootstrap` to initialize one securely."
+        )
+        return
+    if len(sa_password) < 12 or sa_password in _DISALLOWED_BOOTSTRAP_PASSWORDS:
+        logger.error("SUPERADMIN_INITIAL_PASSWORD rejected: must be at least 12 characters and not a default password.")
+        return
+    await db.users.insert_one({
+        "id": new_id(),
+        "org_id": None,
+        "email": sa_email,
+        "name": (os.environ.get("SUPERADMIN_NAME") or "Clock-iN Platform Owner").strip(),
+        "role": "super_admin",
+        "designation": "Super Administrator",
+        "department": "Platform Operations",
+        "employee_code": "SA0001",
+        "password_hash": hash_pw(sa_password),
+        "token_version": 1,
+        "must_change_password": True,
+        "active": True,
+        "created_at": now_utc().isoformat(),
+    })
+    logger.info("Bootstrapped initial Super Admin account for %s (must_change_password=True)", sa_email)
+
+
 @app.on_event("startup")
 async def startup():
     app.state.index_task = asyncio.create_task(ensure_indexes())
+    demo_enabled = (not IS_PROD) and (os.environ.get("ENABLE_DEMO_ACCOUNTS", "false").strip().lower() == "true")
     try:
-        await seed()
-        await seed_holidays()
+        if demo_enabled:
+            await seed()
+            await seed_holidays()
         await migrate_multitenant_v2()
-        await seed_sunrise_demo()
+        if demo_enabled:
+            await seed_sunrise_demo()
     except Exception as exc:
         logger.exception("seed/migration failed: %s", exc)
     get_storage()

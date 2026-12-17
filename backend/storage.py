@@ -12,7 +12,7 @@ from typing import Optional
 
 from fastapi import HTTPException
 
-BASE_UPLOAD_DIR = Path(__file__).resolve().parent / "uploads"
+BASE_UPLOAD_DIR = Path(os.environ.get("LOCAL_STORAGE_DIR") or (Path(__file__).resolve().parent / "uploads"))
 
 ALLOWED_MIME_EXT: dict[str, str] = {
     "image/jpeg": "jpg",
@@ -25,6 +25,58 @@ ALLOWED_MIME_EXT: dict[str, str] = {
 }
 
 _SAFE_SEGMENT = re.compile(r"^[A-Za-z0-9_\-\.]+$")
+
+
+def validate_file_signature(data: bytes, content_type: str) -> str:
+    """Verify actual magic bytes match the declared MIME type to block polyglot/spoofed uploads."""
+    ct = (content_type or "").lower().split(";")[0].strip()
+    if ct not in ALLOWED_MIME_EXT:
+        raise HTTPException(400, f"Unsupported file type: {ct}")
+    if not data:
+        raise HTTPException(400, "Uploaded file is empty")
+    if ct in ("image/jpeg", "image/jpg"):
+        if not data.startswith(b"\xff\xd8\xff"):
+            raise HTTPException(400, "File content does not match JPEG signature")
+        return "image/jpeg"
+    if ct == "image/png":
+        if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+            raise HTTPException(400, "File content does not match PNG signature")
+        return "image/png"
+    if ct == "image/webp":
+        if len(data) < 12 or data[:4] != b"RIFF" or data[8:12] != b"WEBP":
+            raise HTTPException(400, "File content does not match WebP signature")
+        return "image/webp"
+    if ct == "image/heic":
+        if len(data) < 12 or data[4:8] != b"ftyp" or data[8:12] not in (b"heic", b"heix", b"hevc", b"mif1", b"msf1"):
+            raise HTTPException(400, "File content does not match HEIC signature")
+        return "image/heic"
+    if ct == "application/pdf":
+        if not data.startswith(b"%PDF-"):
+            raise HTTPException(400, "File content does not match PDF signature")
+        return "application/pdf"
+    if ct == "text/csv":
+        if b"\x00" in data[:4096]:
+            raise HTTPException(400, "Invalid binary content in CSV file")
+        return "text/csv"
+    raise HTTPException(400, f"Unsupported file type: {ct}")
+
+
+async def read_bounded_upload(upload_file, max_bytes: int) -> bytes:
+    """Read an UploadFile in bounded chunks so oversized payloads fail fast without exhausting memory."""
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await upload_file.read(65536)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(400, f"File exceeds maximum allowed size of {max_bytes // (1024 * 1024)} MB")
+        chunks.append(chunk)
+    data = b"".join(chunks)
+    if not data:
+        raise HTTPException(400, "Uploaded file is empty")
+    return data
 
 
 def validate_safe_key(storage_key: str) -> str:
@@ -86,9 +138,13 @@ class S3CompatibleStorageBackend:
         import boto3
 
         self.bucket = os.environ["S3_BUCKET"]
+        endpoint = (os.environ.get("S3_ENDPOINT_URL") or "").strip() or None
+        self.is_r2 = (os.environ.get("STORAGE_BACKEND") or "").strip().lower() == "r2" or (
+            bool(endpoint) and "r2.cloudflarestorage.com" in endpoint.lower()
+        )
         self.client = boto3.client(
             "s3",
-            endpoint_url=os.environ.get("S3_ENDPOINT_URL") or None,
+            endpoint_url=endpoint,
             aws_access_key_id=os.environ["S3_ACCESS_KEY_ID"],
             aws_secret_access_key=os.environ["S3_SECRET_ACCESS_KEY"],
             region_name=os.environ.get("S3_REGION", "auto"),
@@ -96,14 +152,16 @@ class S3CompatibleStorageBackend:
 
     def put_bytes(self, key: str, data: bytes, content_type: str) -> dict:
         validate_safe_key(key)
-        self.client.put_object(
-            Bucket=self.bucket,
-            Key=key,
-            Body=data,
-            ContentType=content_type,
-            ACL="private",
-        )
-        return {"path": key, "size": len(data), "backend": "s3"}
+        kwargs = {
+            "Bucket": self.bucket,
+            "Key": key,
+            "Body": data,
+            "ContentType": content_type,
+        }
+        if not self.is_r2:
+            kwargs["ACL"] = "private"
+        self.client.put_object(**kwargs)
+        return {"path": key, "size": len(data), "backend": "r2" if self.is_r2 else "s3"}
 
     def get_bytes(self, key: str) -> bytes:
         validate_safe_key(key)
@@ -130,12 +188,23 @@ class S3CompatibleStorageBackend:
 _backend_instance: Optional[object] = None
 
 
+def reset_storage_cache() -> None:
+    global _backend_instance
+    _backend_instance = None
+
+
 def get_storage():
     global _backend_instance
     if _backend_instance is None:
         mode = (os.environ.get("STORAGE_BACKEND") or "local").strip().lower()
+        app_env = (os.environ.get("APP_ENV") or "development").strip().lower()
         if mode in ("s3", "r2"):
             _backend_instance = S3CompatibleStorageBackend()
+        elif app_env == "production" and os.environ.get("ALLOW_LOCAL_STORAGE_IN_PROD", "false").strip().lower() != "true":
+            raise RuntimeError(
+                "STORAGE_BACKEND must be set to 'r2' or 's3' in production (ephemeral local disk is blocked)."
+            )
         else:
-            _backend_instance = LocalStorageBackend()
+            root = Path(os.environ.get("LOCAL_STORAGE_DIR") or (Path(__file__).resolve().parent / "uploads"))
+            _backend_instance = LocalStorageBackend(root=root)
     return _backend_instance

@@ -120,6 +120,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const logout = useCallback(async () => {
+    try {
+      await api("/auth/logout", { method: "POST" });
+    } catch {}
     setApiToken(null);
     await storage.secureRemove(TOKEN_KEY);
     queryClient.clear();

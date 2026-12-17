@@ -30,7 +30,10 @@ db = client[os.environ["DB_NAME"]]
 
 JWT_SECRET = os.environ["JWT_SECRET"]
 JWT_ALG = "HS256"
-TOKEN_DAYS = 7
+APP_ENV = (os.environ.get("APP_ENV") or "development").strip().lower()
+IS_PROD = APP_ENV == "production"
+TOKEN_HOURS = max(1, int(os.environ.get("JWT_EXPIRY_HOURS") or (24 if IS_PROD else 168)))
+TOKEN_DAYS = TOKEN_HOURS / 24.0
 IST = ZoneInfo("Asia/Kolkata")
 APP_NAME = os.environ.get("APP_NAME", "clock-in-hrms")
 DEFAULT_ORG_ID = "org_default"
@@ -143,7 +146,7 @@ def make_token(user: dict, active_role: Optional[str] = None) -> str:
             "org_id": user.get("org_id", DEFAULT_ORG_ID),
             "tv": int(user.get("token_version", 1)),
             "iat": now_utc(),
-            "exp": now_utc() + timedelta(days=TOKEN_DAYS),
+            "exp": now_utc() + timedelta(hours=TOKEN_HOURS),
         },
         JWT_SECRET,
         algorithm=JWT_ALG,
@@ -151,10 +154,11 @@ def make_token(user: dict, active_role: Optional[str] = None) -> str:
 
 
 def make_resource_token(user: dict, scope: str, resource_id: str, ttl_sec: int = 120) -> str:
-    """Create a short-lived, resource-scoped signed token for file/report downloads (never a general session JWT)."""
+    """Create a short-lived, resource-scoped signed token bound to user's token_version (never a general session JWT)."""
     exp = int(now_utc().timestamp()) + ttl_sec
     oid = user.get("org_id") or ""
-    payload = f"{user['id']}|{oid}|{user['role']}|{scope}|{resource_id}|{exp}"
+    tv = int(user.get("token_version", 1))
+    payload = f"{user['id']}|{oid}|{user['role']}|{scope}|{resource_id}|{exp}|{tv}"
     sig = hmac.new(JWT_SECRET.encode(), payload.encode(), hashlib.sha256).hexdigest()[:24]
     raw = f"{payload}|{sig}".encode()
     return base64.urlsafe_b64encode(raw).decode()
@@ -164,20 +168,20 @@ def verify_resource_token(rt: str, expected_scope: str, expected_resource_id: Op
     try:
         decoded = base64.urlsafe_b64decode(rt.encode()).decode()
         parts = decoded.split("|")
-        if len(parts) != 7:
+        if len(parts) != 8:
             return None
-        uid, oid, role, scope, res_id, exp_str, sig = parts
+        uid, oid, role, scope, res_id, exp_str, tv_str, sig = parts
         if scope != expected_scope:
             return None
         if expected_resource_id is not None and res_id != expected_resource_id:
             return None
         if int(exp_str) < int(now_utc().timestamp()):
             return None
-        payload = f"{uid}|{oid}|{role}|{scope}|{res_id}|{exp_str}"
+        payload = f"{uid}|{oid}|{role}|{scope}|{res_id}|{exp_str}|{tv_str}"
         expected_sig = hmac.new(JWT_SECRET.encode(), payload.encode(), hashlib.sha256).hexdigest()[:24]
         if not hmac.compare_digest(sig, expected_sig):
             return None
-        return {"id": uid, "org_id": oid or None, "role": role, "scope": scope, "resource_id": res_id}
+        return {"id": uid, "org_id": oid or None, "role": role, "scope": scope, "resource_id": res_id, "tv": int(tv_str)}
     except Exception:
         return None
 
@@ -387,6 +391,8 @@ async def resolve_user_or_rt(request: Request, scope: str, resource_id: Optional
     user = await db.users.find_one({"id": claims["id"]}, NO_ID)
     if not user or not user.get("active", True):
         raise HTTPException(401, "Invalid or expired download token")
+    if int(claims.get("tv", -1)) != int(user.get("token_version", 1)):
+        raise HTTPException(401, "Download token revoked due to credential rotation")
     if user.get("role") != "super_admin":
         oid = org_id_of(user)
         if claims.get("org_id") != oid:

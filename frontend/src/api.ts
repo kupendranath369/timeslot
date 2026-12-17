@@ -16,9 +16,11 @@ export function setUnauthorizedHandler(fn: () => void) {
 
 export class ApiError extends Error {
   status: number;
-  constructor(message: string, status: number) {
+  data?: Record<string, any> | null;
+  constructor(message: string, status: number, data?: Record<string, any> | null) {
     super(message);
     this.status = status;
+    this.data = data ?? null;
   }
 }
 
@@ -54,8 +56,13 @@ export async function api<T = any>(path: string, opts: { method?: string; body?:
               const field = Array.isArray(first?.loc) ? first.loc[first.loc.length - 1] : null;
               return first?.msg ? (field ? `${field}: ${first.msg}` : first.msg) : "Please check the form";
             })()
-          : "Something went wrong";
-    throw new ApiError(msg, res.status);
+          : d && typeof d === "object" && typeof d.message === "string"
+            ? d.message
+            : typeof data?.message === "string"
+              ? data.message
+              : "Something went wrong";
+    const structured = d && typeof d === "object" && !Array.isArray(d) ? d : data;
+    throw new ApiError(msg, res.status, structured);
   }
   return data as T;
 }
@@ -78,11 +85,12 @@ export async function getResourceToken(scope: ResourceScope, resourceId = ""): P
   const cached = _rtCache.get(cacheKey);
   if (cached && cached.exp > Date.now() + 15_000) return cached.rt;
   try {
-    const res = await api<{ rt: string; expires_in: number }>("/auth/resource-token", {
+    const res = await api<{ rt: string; expires_in?: number; expires_in_sec?: number }>("/auth/resource-token", {
       method: "POST",
       body: { scope, resource_id: resourceId },
     });
-    _rtCache.set(cacheKey, { rt: res.rt, exp: Date.now() + (res.expires_in ?? 120) * 1000 });
+    const ttl = res.expires_in_sec ?? res.expires_in ?? 120;
+    _rtCache.set(cacheKey, { rt: res.rt, exp: Date.now() + ttl * 1000 });
     return res.rt;
   } catch {
     return null;
