@@ -15,7 +15,7 @@ import jwt
 import requests
 from dotenv import load_dotenv
 from fastapi import APIRouter, Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel, EmailStr, Field
 from pymongo import ASCENDING, DESCENDING, IndexModel
@@ -124,6 +124,14 @@ INDEXES: dict[str, list[IndexModel]] = {
     "edu_calendar": [IndexModel([("org_id", ASCENDING), ("from_date", ASCENDING)], name="org_edu_cal")],
     "academic_timetables": [IndexModel([("org_id", ASCENDING), ("department", ASCENDING), ("day_of_week", ASCENDING)], name="org_dept_day")],
     "extended_requests": [IndexModel([("org_id", ASCENDING), ("user_id", ASCENDING), ("created_at", DESCENDING)], name="org_ext_req")],
+    "assets": [IndexModel([("org_id", ASCENDING), ("status", ASCENDING)], name="org_asset_status"), IndexModel([("org_id", ASCENDING), ("assigned_to", ASCENDING)], name="org_asset_assignee")],
+    "asset_history": [IndexModel([("org_id", ASCENDING), ("asset_id", ASCENDING), ("created_at", DESCENDING)], name="org_asset_hist")],
+    "helpdesk_tickets": [IndexModel([("org_id", ASCENDING), ("status", ASCENDING), ("created_at", DESCENDING)], name="org_hd_status"), IndexModel([("org_id", ASCENDING), ("user_id", ASCENDING)], name="org_hd_user")],
+    "tasks": [IndexModel([("org_id", ASCENDING), ("assignee_id", ASCENDING), ("status", ASCENDING)], name="org_task_assignee")],
+    "support_tickets": [IndexModel([("org_id", ASCENDING), ("status", ASCENDING), ("created_at", DESCENDING)], name="org_support_status")],
+    "profile_change_requests": [IndexModel([("org_id", ASCENDING), ("status", ASCENDING), ("created_at", DESCENDING)], name="org_pcr_status")],
+    "employee_documents": [IndexModel([("org_id", ASCENDING), ("user_id", ASCENDING), ("created_at", DESCENDING)], name="org_emp_doc")],
+    "invites": [IndexModel([("org_id", ASCENDING), ("email", ASCENDING)], name="org_invite_email")],
 }
 
 
@@ -136,13 +144,38 @@ async def ensure_indexes() -> None:
                 logger.error("ensure_indexes(%s.%s): %s", collection, model.document["name"], exc)
 
 
-app = FastAPI()
+app = FastAPI(
+    docs_url=None if IS_PROD else "/docs",
+    redoc_url=None if IS_PROD else "/redoc",
+    openapi_url=None if IS_PROD else "/openapi.json",
+)
+
+
+@app.exception_handler(Exception)
+async def global_exception_handler(request: Request, exc: Exception):
+    req_id = uuid.uuid4().hex[:12]
+    logger.exception("Unhandled error req_id=%s method=%s path=%s", req_id, request.method, request.url.path)
+    return JSONResponse(
+        status_code=500,
+        content={"detail": "Internal server error", "request_id": req_id},
+    )
+
+
+async def _health_payload():
+    try:
+        await db.command("ping")
+        return {"status": "ok", "database": "connected", "env": "production" if IS_PROD else "non_production"}
+    except Exception:
+        logger.error("Health check failed: database unreachable")
+        return JSONResponse(status_code=503, content={"status": "degraded", "database": "unreachable"})
 
 
 @app.get("/health", include_in_schema=False)
 @app.head("/health", include_in_schema=False)
+@app.get("/api/health", include_in_schema=False)
+@app.head("/api/health", include_in_schema=False)
 async def health():
-    return {"status": "ok"}
+    return await _health_payload()
 
 
 api = APIRouter(prefix="/api")
@@ -625,8 +658,12 @@ async def google_id_token_login(body: GoogleIdTokenIn):
     if not cid:
         raise HTTPException(501, "Google sign-in is disabled until GOOGLE_CLIENT_ID is configured.")
     try:
-        async with httpx.AsyncClient(timeout=10.0) as client_http:
-            r = await client_http.get("https://oauth2.googleapis.com/tokeninfo", params={"id_token": body.id_token})
+        r = await run_in_threadpool(
+            requests.get,
+            "https://oauth2.googleapis.com/tokeninfo",
+            params={"id_token": body.id_token},
+            timeout=10,
+        )
     except Exception:
         raise HTTPException(502, "Unable to reach Google token verification service")
     if r.status_code != 200:
@@ -1081,12 +1118,23 @@ async def decide(kind: Literal["leave", "regularization", "claim"], item_id: str
     if item["user_id"] == user["id"]:
         raise HTTPException(403, "You can't approve your own request")
     status = "approved" if body.action == "approve" else "rejected"
+    now_iso = now_utc().isoformat()
+    # Atomically claim pending item first to prevent concurrent double-approval / double-deduction
+    claimed = await coll.find_one_and_update(
+        {"id": item_id, "org_id": oid, "status": "pending"},
+        {"$set": {"status": status, "comment": body.comment, "decided_by": user["id"], "decided_at": now_iso}},
+        projection=NO_ID,
+    )
+    if not claimed:
+        raise HTTPException(409, "Request was already processed")
     if status == "approved" and kind == "leave":
-        emp = await db.users.find_one({"id": item["user_id"]}, NO_ID)
-        bal = emp.get("leave_balance", {}).get(item["leave_type"], 0)
+        emp = await db.users.find_one({"id": item["user_id"], "org_id": oid}, NO_ID)
+        bal = (emp or {}).get("leave_balance", {}).get(item["leave_type"], 0)
         if bal < item["days"]:
+            await coll.update_one({"id": item_id, "org_id": oid}, {"$set": {"status": "pending"}, "$unset": {"decided_by": "", "decided_at": ""}})
             raise HTTPException(400, "Employee no longer has enough leave balance")
-        await db.users.update_one({"id": item["user_id"]}, {"$inc": {f"leave_balance.{item['leave_type']}": -item["days"]}})
+        await db.users.update_one({"id": item["user_id"], "org_id": oid}, {"$inc": {f"leave_balance.{item['leave_type']}": -item["days"]}})
+        await coll.update_one({"id": item_id, "org_id": oid}, {"$set": {"balance_deducted": True}})
     if status == "approved" and kind == "regularization":
         settings = await get_settings(oid)
         d = date.fromisoformat(item["date"])
@@ -1100,7 +1148,6 @@ async def decide(kind: Literal["leave", "regularization", "claim"], item_id: str
              "$setOnInsert": {"id": new_id(), "mode": "on_duty" if item.get("kind") == "official_external_duty" else "office"}},
             upsert=True,
         )
-    now_iso = now_utc().isoformat()
     update: dict = {"$set": {"status": status, "comment": body.comment, "decided_by": user["id"], "decided_at": now_iso}}
     if kind == "claim":
         update["$push"] = {"timeline": {"status": status, "at": now_iso}}
@@ -1729,17 +1776,35 @@ app.add_middleware(
 _rate_buckets: dict[str, list[float]] = {}
 
 
+def _client_ip(request: Request) -> str:
+    xff = (request.headers.get("x-forwarded-for") or "").strip()
+    if xff:
+        return xff.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
 @app.middleware("http")
 async def rate_limit_middleware(request: Request, call_next):
-    if request.url.path != "/health":
-        ip = request.client.host if request.client else "unknown"
+    if request.url.path not in ("/health", "/api/health"):
+        ip = _client_ip(request)
         now_ts = now_utc().timestamp()
+        # Bound in-memory rate-limit dict to prevent unbounded memory growth
+        if len(_rate_buckets) > 5000:
+            stale = [k for k, v in _rate_buckets.items() if not v or now_ts - v[-1] >= 60.0]
+            for k in stale:
+                _rate_buckets.pop(k, None)
         bucket = [t for t in _rate_buckets.get(ip, []) if now_ts - t < 60.0]
         if len(bucket) >= 240:
             return Response(content='{"detail":"Rate limit exceeded. Try again shortly."}', status_code=429, media_type="application/json")
         bucket.append(now_ts)
         _rate_buckets[ip] = bucket
-    return await call_next(request)
+    resp = await call_next(request)
+    resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+    resp.headers.setdefault("X-Frame-Options", "DENY")
+    resp.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    if IS_PROD:
+        resp.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+    return resp
 
 
 _DISALLOWED_BOOTSTRAP_PASSWORDS = {"SuperAdmin@123", "Admin@123", "Password@123", "Welcome@123", "Sunrise@123"}

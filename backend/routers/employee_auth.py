@@ -66,7 +66,8 @@ def _compute_account_status(u: dict) -> Literal["Pending Registration", "Active"
 
 
 async def _enforce_auth_rate_limit(scope: str, ident: str, request: Request, max_attempts: int = 8, window_min: int = 15) -> None:
-    ip = request.client.host if request.client else "unknown"
+    xff = (request.headers.get("x-forwarded-for") or "").strip()
+    ip = xff.split(",")[0].strip() if xff else (request.client.host if request.client else "unknown")
     now = now_utc()
     cutoff = (now - timedelta(minutes=window_min)).isoformat()
     for key in (f"{scope}:ip:{ip}", f"{scope}:id:{ident.lower()}"):
@@ -576,17 +577,16 @@ async def hr_create_employee_master(
 
 @router.get("/hr/accounts")
 async def hr_list_employee_accounts(user: dict = Depends(require_roles("hr_admin", "org_admin"))):
-    """List organisation employees with registration & account status (never exposes passwords)."""
+    """List organisation employees with registration & account status (single query, never exposes passwords)."""
     oid = org_id_of(user)
     rows = await db.users.find(
         {"org_id": oid, "role": {"$ne": "super_admin"}},
-        {"_id": 0, "password_hash": 0, "activation_code": 0},
+        {"_id": 0, "activation_code": 0},
     ).sort("name", 1).to_list(1000)
     out = []
     for r in rows:
-        # Check password_hash presence via auth_activated or separate flag without ever returning hash
-        full = await db.users.find_one({"id": r["id"], "org_id": oid}, {"_id": 0, "password_hash": 1})
-        has_pw = bool(full and full.get("password_hash"))
+        has_pw = bool(r.pop("password_hash", None))
+        r["has_password"] = has_pw
         r["account_status_label"] = _compute_account_status({**r, "password_hash": "set" if has_pw else None})
         out.append(r)
     return out

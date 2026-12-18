@@ -187,9 +187,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         setApiToken(saved);
         try {
           setUser(await api<User>("/auth/me"));
-        } catch {
-          setApiToken(null);
-          await storage.secureRemove(TOKEN_KEY);
+        } catch (err: any) {
+          // Only clear stored session on explicit auth rejection (401/403); preserve token on transient cold-start/offline errors
+          const st = err?.status ?? 0;
+          if (st === 401 || st === 403) {
+            setApiToken(null);
+            await storage.secureRemove(TOKEN_KEY);
+          }
         }
       }
       setReady(true);

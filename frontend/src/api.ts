@@ -24,8 +24,10 @@ export class ApiError extends Error {
   }
 }
 
-export async function api<T = any>(path: string, opts: { method?: string; body?: unknown } = {}): Promise<T> {
+export async function api<T = any>(path: string, opts: { method?: string; body?: unknown; timeoutMs?: number } = {}): Promise<T> {
   let res: Response;
+  const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), opts.timeoutMs ?? 45_000) : null;
   try {
     res = await fetch(`${API_BASE}${path}`, {
       method: opts.method ?? (opts.body ? "POST" : "GET"),
@@ -34,9 +36,15 @@ export async function api<T = any>(path: string, opts: { method?: string; body?:
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
       },
       body: opts.body ? JSON.stringify(opts.body) : undefined,
+      signal: controller?.signal,
     });
-  } catch {
+  } catch (err: any) {
+    if (err?.name === "AbortError") {
+      throw new ApiError("Server took too long to respond. Please try again in a moment.", 408);
+    }
     throw new ApiError("You're offline. Check your connection and try again.", 0);
+  } finally {
+    if (timer) clearTimeout(timer);
   }
   let data: any = null;
   try {
