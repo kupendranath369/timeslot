@@ -22,6 +22,7 @@ import {
   PayslipSheet,
 } from "@/src/components/DocSheets";
 import {
+  Button,
   Card,
   EmptyState,
   ErrorCard,
@@ -68,8 +69,6 @@ export default function Pay() {
     queryFn: () => api<Doc[]>("/documents"),
   });
   const active = seg === "payslips" ? slips : seg === "claims" ? claims : docs;
-
-  const ytd = (slips.data ?? []).reduce((s, p) => s + p.net_pay, 0);
 
   return (
     <View
@@ -123,65 +122,89 @@ export default function Pay() {
           />
         ) : seg === "payslips" ? (
           <>
-            <Card
-              style={[styles.hero, { backgroundColor: colors.brandPrimary }]}
-              testID="payslips-summary"
-            >
-              <T
-                variant="label"
-                color="onBrandPrimary"
-                style={{ opacity: 0.8 }}
-              >
-                Net pay · last {slips.data?.length ?? 0} months
-              </T>
-              <T variant="display" color="onBrandPrimary">
-                {inr(ytd)}
-              </T>
-            </Card>
             {slips.data?.length ? (
-              slips.data.map((p) => (
+              <>
+                {/* Aqua Mint Net Pay / Earnings / Deductions Hero Card matching 02-Attendance-Leave-Payslips.png */}
                 <Card
-                  key={p.id}
-                  onPress={() => setSlip(p)}
-                  style={styles.rowCard}
-                  testID={`payslip-${p.month}`}
+                  style={{ backgroundColor: colors.attendancePanel, gap: spacing.sm, borderColor: colors.border }}
+                  testID="payslips-summary"
                 >
-                  <View
-                    style={[
-                      styles.icon,
-                      { backgroundColor: colors.brandTertiary },
-                    ]}
-                  >
-                    <Ionicons
-                      name="document-text-outline"
-                      size={20}
-                      color={colors.onBrandTertiary}
-                    />
+                  <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+                    <T variant="bodyMedium" color="onSurface">
+                      Net pay
+                    </T>
+                    <T variant="caption" color="muted" style={{ fontFamily: font.semibold }}>
+                      {slips.data[0].month_label}
+                    </T>
                   </View>
-                  <View style={{ flex: 1 }}>
-                    <T variant="bodyMedium">{p.month_label}</T>
-                    <T variant="caption">Gross {inr(p.gross)}</T>
+                  <T variant="display" style={{ color: colors.brandPrimary, fontSize: 34, letterSpacing: -0.8 }}>
+                    {inr(slips.data[0].net_pay)}
+                  </T>
+                  <View style={{ height: 1, backgroundColor: colors.border, marginVertical: 2 }} />
+                  <View style={{ flexDirection: "row", alignItems: "center" }}>
+                    <View style={{ flex: 1 }}>
+                      <T variant="caption" color="muted">Earnings</T>
+                      <T variant="h3" color="onSurface">{inr(slips.data[0].gross)}</T>
+                    </View>
+                    <View style={{ width: 1, height: 32, backgroundColor: colors.border, marginHorizontal: spacing.md }} />
+                    <View style={{ flex: 1 }}>
+                      <T variant="caption" color="muted">Deductions</T>
+                      <T variant="h3" color="onSurface">{inr(slips.data[0].total_deductions)}</T>
+                    </View>
                   </View>
-                  <T variant="mono">{inr(p.net_pay)}</T>
-                  <Pressable
-                    hitSlop={8}
-                    testID={`payslip-pdf-${p.month}`}
-                    onPress={async (e) => {
-                      e.stopPropagation?.();
-                      const url = await buildAuthorizedUrl(`${API_BASE}/payroll/payslips/${p.id}/pdf`, "hr_report");
-                      if (url) Linking.openURL(url);
-                    }}
-                    style={{ padding: 6 }}
-                  >
-                    <Ionicons name="download-outline" size={18} color={colors.brandPrimary} />
-                  </Pressable>
-                  <Ionicons
-                    name="chevron-forward"
-                    size={18}
-                    color={colors.muted}
-                  />
                 </Card>
-              ))
+
+                <Button
+                  title="Download PDF"
+                  icon="download-outline"
+                  testID={`payslip-pdf-primary-${slips.data[0].month}`}
+                  onPress={async () => {
+                    const url = await buildAuthorizedUrl(`${API_BASE}/payroll/payslips/${slips.data[0].id}/pdf`, "hr_report");
+                    if (url) Linking.openURL(url);
+                  }}
+                />
+
+                <T variant="h3" style={{ marginTop: spacing.sm }}>
+                  Previous payslips
+                </T>
+                {slips.data.map((p) => (
+                  <Card
+                    key={p.id}
+                    onPress={() => setSlip(p)}
+                    style={styles.rowCard}
+                    testID={`payslip-${p.month}`}
+                  >
+                    <View
+                      style={[
+                        styles.icon,
+                        { backgroundColor: colors.attendancePanel },
+                      ]}
+                    >
+                      <Ionicons
+                        name="calendar-outline"
+                        size={20}
+                        color={colors.onSurface}
+                      />
+                    </View>
+                    <View style={{ flex: 1 }}>
+                      <T variant="bodyMedium">{p.month_label}</T>
+                      <T variant="caption">Net {inr(p.net_pay)} · Gross {inr(p.gross)}</T>
+                    </View>
+                    <Pressable
+                      hitSlop={8}
+                      testID={`payslip-pdf-${p.month}`}
+                      onPress={async (e) => {
+                        e.stopPropagation?.();
+                        const url = await buildAuthorizedUrl(`${API_BASE}/payroll/payslips/${p.id}/pdf`, "hr_report");
+                        if (url) Linking.openURL(url);
+                      }}
+                      style={{ padding: 6 }}
+                    >
+                      <Ionicons name="download-outline" size={20} color={colors.brandPrimary} />
+                    </Pressable>
+                  </Card>
+                ))}
+              </>
             ) : (
               <EmptyState
                 icon="wallet-outline"

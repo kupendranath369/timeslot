@@ -948,31 +948,35 @@ export default function SuperAdminPortal() {
                     </View>
                   </Card>
 
-                  {/* HR Administrator Onboarding */}
+                  {/* HR Administrator Onboarding (matching 06-Onboarding.png) */}
                   <Card style={{ gap: spacing.sm }} testID="sa-hr-invite-card">
-                    <T variant="h3">Onboard HR Administrator</T>
-                    <T variant="caption" color="muted">
-                      Sends a single-use 24-hour activation link so the HR Admin can set their own password securely.
-                    </T>
+                    <T variant="h3">Invite HR admin</T>
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: spacing.md, backgroundColor: colors.attendancePanel, padding: spacing.md, borderRadius: radius.md, borderWidth: 1, borderColor: colors.border }}>
+                      <Ionicons name="business-outline" size={22} color={colors.brandPrimary} />
+                      <View style={{ width: 1, height: 22, backgroundColor: colors.border }} />
+                      <T variant="h3" color="onSurface" style={{ flex: 1 }} numberOfLines={1}>
+                        {detailOrg.name}
+                      </T>
+                    </View>
                     <View style={styles.formRow}>
                       <View style={{ flex: 1, minWidth: 180 }}>
                         <Field
                           testID="hr-invite-name"
-                          label="HR Administrator Name *"
+                          label="Name *"
                           value={hrName}
                           onChangeText={setHrName}
-                          placeholder="e.g. Meera Nair"
+                          placeholder="e.g. Anita Rao"
                         />
                       </View>
                       <View style={{ flex: 1, minWidth: 180 }}>
                         <Field
                           testID="hr-invite-email"
-                          label="Official Institutional Email *"
+                          label="Work email *"
                           value={hrEmail}
                           onChangeText={setHrEmail}
                           keyboardType="email-address"
                           autoCapitalize="none"
-                          placeholder="hr@institution.edu"
+                          placeholder="anita@institution.edu"
                         />
                       </View>
                     </View>
@@ -1005,13 +1009,15 @@ export default function SuperAdminPortal() {
                     )}
                     <Button
                       testID="hr-invite-submit"
-                      small
-                      title="Send Secure HR Invitation"
+                      title="Send invitation"
                       icon="paper-plane-outline"
                       loading={sendHrInvite.isPending}
                       disabled={detailOrg.status === "suspended"}
                       onPress={() => sendHrInvite.mutate()}
                     />
+                    <T variant="caption" color="muted" style={{ textAlign: "center" }}>
+                      Link expires in 24 hours
+                    </T>
                   </Card>
 
                   {/* HR Invitations Status List */}

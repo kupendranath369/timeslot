@@ -125,6 +125,32 @@ export default function Attendance() {
           />
         }
       >
+        {/* Monthly Attendance Summary matching 02-Attendance-Leave-Payslips.png */}
+        {q.data && (
+          <View style={{ flexDirection: "row", alignItems: "flex-end", paddingVertical: spacing.xs }} testID="attendance-hero-summary">
+            <View style={{ flex: 1.4, gap: 2 }}>
+              <T variant="display" style={{ color: colors.brandPrimary, fontSize: 42, lineHeight: 46 }}>
+                {q.data.counts?.present ?? 0}
+              </T>
+              <T variant="bodyMedium" color="onSurface">Days present</T>
+            </View>
+            <View style={{ width: 1, height: 48, backgroundColor: colors.divider, marginHorizontal: spacing.md }} />
+            <View style={{ flex: 1, gap: 2 }}>
+              <T variant="title" style={{ color: colors.brandPrimary, fontSize: 28 }}>
+                {q.data.counts?.leave ?? 0}
+              </T>
+              <T variant="body" color="onSurface">Leave</T>
+            </View>
+            <View style={{ width: 1, height: 48, backgroundColor: colors.divider, marginHorizontal: spacing.md }} />
+            <View style={{ flex: 1, gap: 2 }}>
+              <T variant="title" style={{ color: colors.brandPrimary, fontSize: 28 }}>
+                {q.data.counts?.absent ?? 0}
+              </T>
+              <T variant="body" color="onSurface">Absent</T>
+            </View>
+          </View>
+        )}
+
         <Card style={{ gap: spacing.md }} testID="attendance-calendar-card">
           <MonthNav
             month={month}

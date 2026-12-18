@@ -159,31 +159,26 @@ export default function TabsLayout() {
             }}
           />
 
-          {/* 3. ANNOUNCEMENTS */}
-          <Tabs.Screen
-            name="announcements"
-            options={{
-              title: "Notices",
-              tabBarButtonTestID: "tab-announcements",
-              tabBarIcon: ({ color, focused }) => (
-                <Ionicons name={focused ? "megaphone" : "megaphone-outline"} size={22} color={color} />
-              ),
-            }}
-          />
-
-          {/* 4. SETTINGS */}
+          {/* 3. PROFILE (3-tab bottom bar matching 01-Punch.png; navigates to /profile) */}
           <Tabs.Screen
             name="settings"
+            listeners={{
+              tabPress: (e) => {
+                e.preventDefault();
+                router.push("/profile");
+              },
+            }}
             options={{
-              title: "Settings",
-              tabBarButtonTestID: "tab-settings",
+              title: "Profile",
+              tabBarButtonTestID: "tab-profile",
               tabBarIcon: ({ color, focused }) => (
-                <Ionicons name={focused ? "settings" : "settings-outline"} size={22} color={color} />
+                <Ionicons name={focused ? "person" : "person-outline"} size={22} color={color} />
               ),
             }}
           />
 
-          {/* Hidden tab routes: 100% navigable via Quick Actions, Sidebar, and Role Dashboards */}
+          {/* Hidden tab routes: 100% navigable via Quick Actions, Sidebar, Header, and Role Dashboards */}
+          <Tabs.Screen name="announcements" options={{ tabBarButton: () => null, tabBarItemStyle: { display: "none" } }} />
           <Tabs.Screen name="events" options={{ tabBarButton: () => null, tabBarItemStyle: { display: "none" } }} />
           <Tabs.Screen name="performance" options={{ tabBarButton: () => null, tabBarItemStyle: { display: "none" } }} />
           <Tabs.Screen name="leaves" options={{ tabBarButton: () => null, tabBarItemStyle: { display: "none" } }} />

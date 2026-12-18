@@ -141,23 +141,24 @@ export default function RoleDepartmentScreen() {
         {/* ======================== HOD VIEW ======================== */}
         {isHod && hodQ.data && (
           <>
-            <Card style={{ gap: spacing.sm }}>
-              <T variant="h3">{hodQ.data.department} Department</T>
-              <View style={styles.kpiRow}>
-                {[
-                  ["Total", hodQ.data.total_employees, colors.onSurface],
-                  ["Present", hodQ.data.present, colors.brandPrimary],
-                  ["Absent", hodQ.data.absent, colors.error],
-                  ["Leave", hodQ.data.on_leave, colors.info],
-                  ["On Duty", hodQ.data.on_duty ?? 0, colors.brandSecondary],
-                  ["Late", hodQ.data.late_arrivals, colors.warning],
-                  ["Attendance", `${hodQ.data.attendance_percentage}%`, colors.brandPrimary],
-                ].map(([lbl, val, tint]) => (
-                  <View key={lbl as string} style={[styles.kpiBox, { backgroundColor: colors.surfaceTertiary }]}>
-                    <T variant="h3" style={{ color: tint as string }}>{val}</T>
-                    <T variant="caption" color="muted">{lbl}</T>
-                  </View>
-                ))}
+            {/* Aqua Mint Team Today 3-Column Summary Banner matching 05-Dashboards.png */}
+            <Card style={{ gap: spacing.md, backgroundColor: colors.attendancePanel, borderColor: colors.border }}>
+              <T variant="h3" color="onSurface">Team today · {hodQ.data.department}</T>
+              <View style={{ flexDirection: "row", alignItems: "center" }}>
+                <View style={{ flex: 1, alignItems: "center" }}>
+                  <T variant="display" style={{ color: colors.brandPrimary, fontSize: 30 }}>{hodQ.data.total_employees ?? 0}</T>
+                  <T variant="caption" color="onSurface">Staff</T>
+                </View>
+                <View style={{ width: 1, height: 38, backgroundColor: colors.border }} />
+                <View style={{ flex: 1, alignItems: "center" }}>
+                  <T variant="display" style={{ color: colors.brandPrimary, fontSize: 30 }}>{hodQ.data.present ?? 0}</T>
+                  <T variant="caption" color="onSurface">Present</T>
+                </View>
+                <View style={{ width: 1, height: 38, backgroundColor: colors.border }} />
+                <View style={{ flex: 1, alignItems: "center" }}>
+                  <T variant="display" style={{ color: colors.brandPrimary, fontSize: 30 }}>{hodQ.data.on_leave ?? 0}</T>
+                  <T variant="caption" color="onSurface">On leave</T>
+                </View>
               </View>
               <View style={{ flexDirection: "row", flexWrap: "wrap", gap: spacing.xs }}>
                 <Button small variant="secondary" title="Export Dept CSV" icon="download-outline" onPress={() => openExport("monthly", "csv")} />
