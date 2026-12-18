@@ -30,7 +30,9 @@ from core import (
     org_id_of,
     public_user,
     record_audit,
+    release_org_employee_slot,
     require_roles,
+    reserve_org_employee_slot,
 )
 
 logger = logging.getLogger("clockin.auth")
@@ -524,6 +526,8 @@ async def hr_create_employee_master(
     if await db.users.find_one({"org_id": oid, "email": email_l}):
         raise HTTPException(409, f"Institutional email '{email_l}' is already registered in your organisation")
 
+    await reserve_org_employee_slot(oid)
+
     now_iso = now_utc().isoformat()
     doc = {
         "id": new_id(),
@@ -551,7 +555,11 @@ async def hr_create_employee_master(
         "created_by": user["id"],
         "created_at": now_iso,
     }
-    await db.users.insert_one(dict(doc))
+    try:
+        await db.users.insert_one(dict(doc))
+    except Exception:
+        await release_org_employee_slot(oid)
+        raise HTTPException(409, f"Employee ID '{code_u}' or email '{email_l}' was just registered")
     await record_audit(oid, user["id"], "hr_create_employee_master", "user", doc["id"], after={"employee_code": code_u, "email": email_l, "account_status": "pending_registration"})
 
     if body.send_invite:

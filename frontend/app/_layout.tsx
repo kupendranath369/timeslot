@@ -39,6 +39,7 @@ function AppStack() {
         <Stack.Screen name="admin" />
         <Stack.Screen name="org-admin" />
         <Stack.Screen name="super-admin" />
+        <Stack.Screen name="activate-hr" />
         <Stack.Screen name="team" />
       </Stack>
     </>

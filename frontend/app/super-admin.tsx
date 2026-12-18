@@ -1,18 +1,51 @@
 import { Ionicons } from "@react-native-vector-icons/ionicons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import * as ImagePicker from "expo-image-picker";
 import { Redirect, router } from "expo-router";
 import { useState } from "react";
-import { Pressable, RefreshControl, ScrollView, StyleSheet, View } from "react-native";
+import { Image, Modal, Platform, Pressable, RefreshControl, ScrollView, StyleSheet, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
-import { api } from "@/src/api";
+import { api, API_BASE, authHeaders } from "@/src/api";
 import { useAuth } from "@/src/auth";
 import { Button, Card, Field, Segmented, StatusBadge, T } from "@/src/components/ui";
 import { fmtDate } from "@/src/format";
 import { radius, spacing, useTheme } from "@/src/theme";
 import { useToast } from "@/src/toast";
 
-const PLANS = ["starter", "growth", "enterprise", "campus"] as const;
+const ORG_TYPES = ["College", "University", "School", "Company", "Hospital", "Other"] as const;
+const ORG_STATUSES = ["active", "pending", "suspended"] as const;
+
+type OrgType = (typeof ORG_TYPES)[number];
+type OrgStatus = (typeof ORG_STATUSES)[number];
+
+interface OrgFormState {
+  name: string;
+  org_type: OrgType;
+  official_email: string;
+  contact_person: string;
+  mobile_number: string;
+  address: string;
+  city: string;
+  state: string;
+  pin_code: string;
+  max_employees: string;
+  status: OrgStatus;
+}
+
+const EMPTY_ORG_FORM: OrgFormState = {
+  name: "",
+  org_type: "College",
+  official_email: "",
+  contact_person: "",
+  mobile_number: "",
+  address: "",
+  city: "",
+  state: "",
+  pin_code: "",
+  max_employees: "100",
+  status: "active",
+};
 
 export default function SuperAdminPortal() {
   const { user, ready, logout } = useAuth();
@@ -20,8 +53,29 @@ export default function SuperAdminPortal() {
   const insets = useSafeAreaInsets();
   const qc = useQueryClient();
   const toast = useToast();
+
   const [tab, setTab] = useState<"orgs" | "health" | "tickets" | "audit">("orgs");
-  const [filter, setFilter] = useState<"all" | "pending" | "active" | "suspended">("all");
+  const [statusFilter, setStatusFilter] = useState<"all" | "active" | "pending" | "suspended">("all");
+  const [typeFilter, setTypeFilter] = useState<"all" | OrgType>("all");
+  const [search, setSearch] = useState("");
+
+  // Register / Edit Organisation Modal
+  const [formOpen, setFormOpen] = useState(false);
+  const [editingOrgId, setEditingOrgId] = useState<string | null>(null);
+  const [form, setForm] = useState<OrgFormState>(EMPTY_ORG_FORM);
+  const [formError, setFormError] = useState("");
+  const [pendingLogoAsset, setPendingLogoAsset] = useState<ImagePicker.ImagePickerAsset | null>(null);
+
+  // Organisation Detail & HR Onboarding Modal
+  const [selectedOrgId, setSelectedOrgId] = useState<string | null>(null);
+  const [hrName, setHrName] = useState("");
+  const [hrEmail, setHrEmail] = useState("");
+  const [hrMobile, setHrMobile] = useState("");
+  const [hrCode, setHrCode] = useState("");
+  const [hrError, setHrError] = useState("");
+  const [logoBusy, setLogoBusy] = useState(false);
+
+  // Platform announcement
   const [annTitle, setAnnTitle] = useState("");
   const [annBody, setAnnBody] = useState("");
 
@@ -30,25 +84,212 @@ export default function SuperAdminPortal() {
     queryFn: () => api<any>("/super-admin/overview"),
     enabled: user?.role === "super_admin",
   });
+
   const orgs = useQuery({
-    queryKey: ["sa-orgs", filter],
-    queryFn: () => api<any[]>(`/super-admin/organisations${filter === "all" ? "" : `?status=${filter}`}`),
+    queryKey: ["sa-orgs", statusFilter, typeFilter, search],
+    queryFn: () => {
+      const params = new URLSearchParams();
+      if (statusFilter !== "all") params.set("status", statusFilter);
+      if (typeFilter !== "all") params.set("org_type", typeFilter);
+      if (search.trim()) params.set("search", search.trim());
+      const qs = params.toString();
+      return api<any[]>(`/super-admin/organisations${qs ? `?${qs}` : ""}`);
+    },
     enabled: user?.role === "super_admin",
   });
+
+  const orgDetail = useQuery({
+    queryKey: ["sa-org-detail", selectedOrgId],
+    queryFn: () => api<any>(`/super-admin/organisations/${selectedOrgId}`),
+    enabled: user?.role === "super_admin" && !!selectedOrgId,
+  });
+
   const healthQ = useQuery({
     queryKey: ["sa-health"],
     queryFn: () => api<any>("/super-admin/health"),
     enabled: user?.role === "super_admin" && tab === "health",
   });
+
   const ticketsQ = useQuery({
     queryKey: ["sa-tickets"],
     queryFn: () => api<any[]>("/super-admin/tickets"),
     enabled: user?.role === "super_admin" && tab === "tickets",
   });
+
   const audit = useQuery({
     queryKey: ["sa-audit"],
     queryFn: () => api<any[]>("/super-admin/audit-logs?limit=40"),
     enabled: user?.role === "super_admin" && tab === "audit",
+  });
+
+  async function uploadLogoForOrg(orgId: string, asset: ImagePicker.ImagePickerAsset) {
+    setLogoBusy(true);
+    try {
+      const fd = new FormData();
+      if (Platform.OS === "web") {
+        const blob = await (await fetch(asset.uri)).blob();
+        fd.append("file", blob, asset.fileName || "logo.png");
+      } else {
+        fd.append("file", {
+          uri: asset.uri,
+          name: asset.fileName || "logo.jpg",
+          type: asset.mimeType || "image/jpeg",
+        } as any);
+      }
+      const res = await fetch(`${API_BASE}/super-admin/organisations/${orgId}/logo`, {
+        method: "POST",
+        headers: authHeaders(),
+        body: fd,
+      });
+      if (!res.ok) {
+        const d = await res.json().catch(() => ({}));
+        throw new Error(d?.detail || "Logo upload failed");
+      }
+      qc.invalidateQueries({ queryKey: ["sa-orgs"] });
+      qc.invalidateQueries({ queryKey: ["sa-org-detail", orgId] });
+      toast("Organisation logo updated");
+    } catch (e: any) {
+      toast(e?.message ?? "Logo upload failed", "error");
+    } finally {
+      setLogoBusy(false);
+    }
+  }
+
+  async function pickLogo(immediateOrgId?: string) {
+    const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
+    if (!perm.granted) {
+      toast("Please allow photo access to select a logo", "error");
+      return;
+    }
+    const picked = await ImagePicker.launchImageLibraryAsync({
+      mediaTypes: ["images"],
+      allowsEditing: true,
+      aspect: [1, 1],
+      quality: 0.8,
+    });
+    if (picked.canceled || !picked.assets?.length) return;
+    if (immediateOrgId) {
+      await uploadLogoForOrg(immediateOrgId, picked.assets[0]);
+    } else {
+      setPendingLogoAsset(picked.assets[0]);
+    }
+  }
+
+  const saveOrg = useMutation({
+    mutationFn: async () => {
+      const maxEmp = parseInt(form.max_employees, 10);
+      if (form.name.trim().length < 2) throw new Error("Organisation name must be at least 2 characters.");
+      if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(form.official_email.trim())) throw new Error("Enter a valid official email address.");
+      if (form.contact_person.trim().length < 2) throw new Error("Contact person name is required.");
+      if (form.mobile_number.replace(/\D/g, "").length < 7) throw new Error("Enter a valid mobile number (7–15 digits).");
+      if (isNaN(maxEmp) || maxEmp < 1) throw new Error("Maximum employee limit must be at least 1.");
+
+      const payload = {
+        name: form.name.trim(),
+        org_type: form.org_type,
+        official_email: form.official_email.trim().toLowerCase(),
+        contact_person: form.contact_person.trim(),
+        mobile_number: form.mobile_number.trim(),
+        address: form.address.trim(),
+        city: form.city.trim(),
+        state: form.state.trim(),
+        pin_code: form.pin_code.trim(),
+        max_employees: maxEmp,
+        status: form.status,
+      };
+
+      const saved = editingOrgId
+        ? await api<any>(`/super-admin/organisations/${editingOrgId}`, { method: "PATCH", body: payload })
+        : await api<any>("/super-admin/organisations", { method: "POST", body: payload });
+
+      if (pendingLogoAsset && saved?.id) {
+        await uploadLogoForOrg(saved.id, pendingLogoAsset);
+      }
+      return saved;
+    },
+    onSuccess: (saved) => {
+      setFormError("");
+      setPendingLogoAsset(null);
+      setFormOpen(false);
+      setEditingOrgId(null);
+      qc.invalidateQueries({ queryKey: ["sa-overview"] });
+      qc.invalidateQueries({ queryKey: ["sa-orgs"] });
+      qc.invalidateQueries({ queryKey: ["sa-org-detail"] });
+      qc.invalidateQueries({ queryKey: ["sa-audit"] });
+      toast(editingOrgId ? "Organisation updated" : `Registered ${saved.name} (${saved.id})`);
+      if (!editingOrgId && saved?.id) {
+        setSelectedOrgId(saved.id);
+      }
+    },
+    onError: (e: any) => setFormError(e?.message ?? "Could not save organisation"),
+  });
+
+  const updateOrgStatus = useMutation({
+    mutationFn: ({ id, status }: { id: string; status: string }) =>
+      api(`/super-admin/organisations/${id}`, { method: "PATCH", body: { status } }),
+    onSuccess: (_data, vars) => {
+      qc.invalidateQueries({ queryKey: ["sa-overview"] });
+      qc.invalidateQueries({ queryKey: ["sa-orgs"] });
+      qc.invalidateQueries({ queryKey: ["sa-org-detail", vars.id] });
+      qc.invalidateQueries({ queryKey: ["sa-audit"] });
+      toast(
+        vars.status === "suspended"
+          ? "Organisation suspended — all active sessions revoked"
+          : "Organisation activated",
+      );
+    },
+    onError: (e: any) => toast(e?.message ?? "Status update failed", "error"),
+  });
+
+  const sendHrInvite = useMutation({
+    mutationFn: async () => {
+      if (!selectedOrgId) throw new Error("No organisation selected");
+      if (hrName.trim().length < 2) throw new Error("HR Administrator name is required.");
+      if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(hrEmail.trim())) throw new Error("Enter a valid institutional email address.");
+      if (hrMobile.replace(/\D/g, "").length < 7) throw new Error("Enter a valid mobile number.");
+      return api(`/super-admin/organisations/${selectedOrgId}/hr-invitations`, {
+        method: "POST",
+        body: {
+          name: hrName.trim(),
+          email: hrEmail.trim().toLowerCase(),
+          mobile_number: hrMobile.trim(),
+          ...(hrCode.trim() ? { employee_code: hrCode.trim().toUpperCase() } : {}),
+        },
+      });
+    },
+    onSuccess: () => {
+      setHrError("");
+      setHrName("");
+      setHrEmail("");
+      setHrMobile("");
+      setHrCode("");
+      qc.invalidateQueries({ queryKey: ["sa-overview"] });
+      qc.invalidateQueries({ queryKey: ["sa-orgs"] });
+      qc.invalidateQueries({ queryKey: ["sa-org-detail", selectedOrgId] });
+      qc.invalidateQueries({ queryKey: ["sa-audit"] });
+      toast("Secure HR Administrator invitation sent");
+    },
+    onError: (e: any) => setHrError(e?.message ?? "Could not send invitation"),
+  });
+
+  const resendInvite = useMutation({
+    mutationFn: (invId: string) => api(`/super-admin/hr-invitations/${invId}/resend`, { method: "POST" }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["sa-org-detail", selectedOrgId] });
+      toast("Fresh single-use invitation link sent");
+    },
+    onError: (e: any) => toast(e?.message ?? "Could not resend invitation", "error"),
+  });
+
+  const revokeInvite = useMutation({
+    mutationFn: (invId: string) => api(`/super-admin/hr-invitations/${invId}/revoke`, { method: "POST" }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["sa-overview"] });
+      qc.invalidateQueries({ queryKey: ["sa-orgs"] });
+      qc.invalidateQueries({ queryKey: ["sa-org-detail", selectedOrgId] });
+      toast("Invitation revoked");
+    },
+    onError: (e: any) => toast(e?.message ?? "Could not revoke invitation", "error"),
   });
 
   const postAnn = useMutation({
@@ -61,7 +302,8 @@ export default function SuperAdminPortal() {
   });
 
   const resolveTicket = useMutation({
-    mutationFn: (tid: string) => api(`/super-admin/tickets/${tid}`, { method: "PATCH", body: { status: "resolved", response: "Resolved by Clock-In Support" } }),
+    mutationFn: (tid: string) =>
+      api(`/super-admin/tickets/${tid}`, { method: "PATCH", body: { status: "resolved", response: "Resolved by Clock-In Support" } }),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["sa-tickets"] });
       qc.invalidateQueries({ queryKey: ["sa-overview"] });
@@ -69,34 +311,47 @@ export default function SuperAdminPortal() {
     },
   });
 
-  const updateOrg = useMutation({
-    mutationFn: ({ id, body }: { id: string; body: any }) =>
-      api(`/super-admin/organisations/${id}`, { method: "PATCH", body }),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["sa-overview"] });
-      qc.invalidateQueries({ queryKey: ["sa-orgs"] });
-      qc.invalidateQueries({ queryKey: ["sa-audit"] });
-      toast("Organisation updated");
-    },
-    onError: (e: any) => toast(e.message ?? "Update failed", "error"),
-  });
+  function openCreateModal() {
+    setEditingOrgId(null);
+    setForm(EMPTY_ORG_FORM);
+    setPendingLogoAsset(null);
+    setFormError("");
+    setFormOpen(true);
+  }
+
+  function openEditModal(o: any) {
+    setEditingOrgId(o.id);
+    setForm({
+      name: o.name ?? "",
+      org_type: (ORG_TYPES.includes(o.org_type) ? o.org_type : "Other") as OrgType,
+      official_email: o.official_email ?? "",
+      contact_person: o.contact_person ?? "",
+      mobile_number: o.mobile_number ?? o.contact_number ?? "",
+      address: o.address ?? "",
+      city: o.city ?? "",
+      state: o.state ?? "",
+      pin_code: o.pin_code ?? "",
+      max_employees: String(o.max_employees ?? o.subscription?.max_employees ?? 100),
+      status: (ORG_STATUSES.includes(o.status) ? o.status : "active") as OrgStatus,
+    });
+    setPendingLogoAsset(null);
+    setFormError("");
+    setFormOpen(true);
+  }
 
   if (!ready) return null;
   if (!user) return <Redirect href="/login" />;
   if (user.role !== "super_admin") return <Redirect href="/(tabs)" />;
 
   const ov = overview.data;
+  const detailOrg = orgDetail.data?.organisation;
 
   return (
     <View style={{ flex: 1, backgroundColor: colors.surface }} testID="super-admin-portal">
-      <View
-        style={[
-          styles.header,
-          { paddingTop: insets.top + spacing.md, backgroundColor: colors.brandPrimary },
-        ]}
-      >
+      {/* Header */}
+      <View style={[styles.header, { paddingTop: insets.top + spacing.md, backgroundColor: colors.brandPrimary }]}>
         <View style={{ flex: 1 }}>
-          <T variant="caption" color="#FFFFFF" style={{ opacity: 0.8 }}>
+          <T variant="caption" color="#FFFFFF" style={{ opacity: 0.85 }}>
             CLOCK-iN PLATFORM OWNER
           </T>
           <T variant="title" color="#FFFFFF">
@@ -104,6 +359,7 @@ export default function SuperAdminPortal() {
           </T>
         </View>
         <Pressable
+          testID="sa-sign-out"
           onPress={async () => {
             await logout();
             router.replace("/login");
@@ -122,10 +378,11 @@ export default function SuperAdminPortal() {
           padding: spacing.lg,
           gap: spacing.lg,
           paddingBottom: insets.bottom + spacing.xl,
-          maxWidth: 1100,
+          maxWidth: 1120,
           width: "100%",
           alignSelf: "center",
         }}
+        keyboardShouldPersistTaps="handled"
         refreshControl={
           <RefreshControl
             refreshing={overview.isRefetching || orgs.isRefetching}
@@ -136,154 +393,269 @@ export default function SuperAdminPortal() {
           />
         }
       >
-        {/* Platform KPI Grid */}
-        <View style={styles.kpiGrid}>
+        {/* Real Database-Driven KPI Grid */}
+        <View style={styles.kpiGrid} testID="sa-kpi-grid">
           {[
-            { label: "Organisations", value: ov?.total_organisations ?? 0, icon: "business-outline" },
-            { label: "Pending Approval", value: ov?.organisations_by_status?.pending ?? 0, icon: "hourglass-outline" },
-            { label: "Active Employees", value: ov?.active_employees ?? 0, icon: "people-outline" },
-            { label: "Est. MRR (USD)", value: `$${ov?.estimated_mrr_usd ?? 0}`, icon: "cash-outline" },
-            { label: "Open Tickets", value: ov?.open_support_tickets ?? 0, icon: "help-buoy-outline" },
+            { label: "Total Organisations", value: ov?.total_organisations ?? 0, icon: "business-outline", tint: colors.brandPrimary },
+            { label: "Active Organisations", value: ov?.active_organisations ?? 0, icon: "checkmark-circle-outline", tint: colors.brandPrimary },
+            { label: "Suspended", value: ov?.suspended_organisations ?? 0, icon: "pause-circle-outline", tint: colors.error },
+            { label: "Registered Employees", value: ov?.total_registered_employees ?? 0, icon: "people-outline", tint: colors.brandSecondary },
+            { label: "Pending HR Invites", value: ov?.pending_hr_invitations ?? 0, icon: "mail-unread-outline", tint: colors.brandSecondary },
           ].map((k) => (
             <Card key={k.label} style={styles.kpiCard}>
-              <Ionicons name={k.icon as any} size={20} color={colors.brandSecondary} />
-              <T variant="display" style={{ marginTop: 4 }}>{k.value}</T>
-              <T variant="caption" color="muted">{k.label}</T>
+              <Ionicons name={k.icon as any} size={20} color={k.tint} />
+              <T variant="display" style={{ marginTop: 4 }}>
+                {k.value}
+              </T>
+              <T variant="caption" color="muted">
+                {k.label}
+              </T>
             </Card>
           ))}
         </View>
+
+        {/* Recently Registered Organisations */}
+        {(ov?.recently_registered_organisations?.length ?? 0) > 0 && tab === "orgs" && (
+          <Card style={{ gap: spacing.sm }} testID="sa-recent-orgs">
+            <View style={styles.sectionHeader}>
+              <T variant="h3">Recently Registered Organisations</T>
+              <T variant="caption" color="muted">
+                Latest {ov.recently_registered_organisations.length}
+              </T>
+            </View>
+            {ov.recently_registered_organisations.map((ro: any) => (
+              <Pressable
+                key={ro.id}
+                onPress={() => setSelectedOrgId(ro.id)}
+                style={[styles.recentRow, { borderTopColor: colors.divider }]}
+              >
+                <View style={{ flex: 1 }}>
+                  <T variant="bodyMedium">{ro.name}</T>
+                  <T variant="caption" color="muted">
+                    {ro.org_type} · {ro.id}
+                    {ro.city ? ` · ${ro.city}` : ""} · {ro.employee_count}/{ro.max_employees} employees
+                  </T>
+                </View>
+                <StatusBadge status={ro.status} />
+                <Ionicons name="chevron-forward" size={16} color={colors.muted} />
+              </Pressable>
+            ))}
+          </Card>
+        )}
 
         <Segmented
           testID="super-admin-tabs"
           value={tab}
           onChange={setTab}
           options={[
-            { key: "orgs", label: "Orgs" },
+            { key: "orgs", label: "Organisations" },
             { key: "health", label: "Health" },
             { key: "tickets", label: "Tickets" },
-            { key: "audit", label: "Audit" },
+            { key: "audit", label: "Audit Logs" },
           ]}
         />
 
         {tab === "orgs" ? (
           <View style={{ gap: spacing.md }}>
+            {/* Action Header + Search */}
+            <View style={styles.orgToolbar}>
+              <View style={{ flex: 1, minWidth: 220 }}>
+                <Field
+                  testID="sa-org-search"
+                  label="Search Organisations"
+                  value={search}
+                  onChangeText={setSearch}
+                  placeholder="Name, Org ID, email, city, or contact..."
+                />
+              </View>
+              <View style={{ justifyContent: "flex-end" }}>
+                <Button
+                  testID="sa-add-org-btn"
+                  title="Add Organisation"
+                  icon="add-circle-outline"
+                  onPress={openCreateModal}
+                />
+              </View>
+            </View>
+
+            {/* Status & Type Filters */}
             <View style={styles.filterRow}>
-              {(["all", "pending", "active", "suspended"] as const).map((f) => (
+              {(["all", "active", "pending", "suspended"] as const).map((f) => (
                 <Pressable
                   key={f}
-                  onPress={() => setFilter(f)}
+                  testID={`sa-filter-status-${f}`}
+                  onPress={() => setStatusFilter(f)}
                   style={[
                     styles.filterChip,
-                    { backgroundColor: filter === f ? colors.brandPrimary : colors.surfaceSecondary },
+                    { backgroundColor: statusFilter === f ? colors.brandPrimary : colors.surfaceSecondary },
                   ]}
                 >
-                  <T variant="caption" color={filter === f ? "#FFFFFF" : "onSurface"}>
+                  <T variant="caption" color={statusFilter === f ? "#FFFFFF" : "onSurface"}>
                     {f.toUpperCase()}
                   </T>
                 </Pressable>
               ))}
             </View>
 
-            {(orgs.data ?? []).map((o) => (
-              <Card key={o.id} style={{ gap: spacing.sm }}>
-                <View style={styles.orgTop}>
-                  <View style={{ flex: 1 }}>
-                    <T variant="h3">{o.name}</T>
-                    <T variant="caption" color="muted">
-                      {o.category} · ID: {o.id} · Code: {o.joining_code}
-                    </T>
-                    <T variant="caption" color="muted">
-                      {o.official_email} · {o.contact_number} · {o.employee_count ?? 0} employees
-                    </T>
-                  </View>
-                  <StatusBadge status={o.status} />
-                </View>
+            <View style={styles.filterRow}>
+              {(["all", ...ORG_TYPES] as const).map((t) => (
+                <Pressable
+                  key={t}
+                  onPress={() => setTypeFilter(t)}
+                  style={[
+                    styles.filterChip,
+                    {
+                      backgroundColor: typeFilter === t ? colors.brandTertiary : colors.surfaceSecondary,
+                      borderColor: typeFilter === t ? colors.brandPrimary : colors.border,
+                      borderWidth: 1,
+                    },
+                  ]}
+                >
+                  <T variant="caption" color={typeFilter === t ? "brandPrimary" : "muted"}>
+                    {t === "all" ? "All Types" : t}
+                  </T>
+                </Pressable>
+              ))}
+            </View>
 
-                <View style={styles.planRow}>
-                  <T variant="caption" color="muted">Plan:</T>
-                  {PLANS.map((p) => {
-                    const active = o.subscription?.plan === p;
-                    return (
-                      <Pressable
-                        key={p}
-                        onPress={() => updateOrg.mutate({ id: o.id, body: { plan: p } })}
-                        style={[
-                          styles.planChip,
-                          { backgroundColor: active ? colors.brandTertiary : colors.surfaceSecondary },
-                        ]}
-                      >
-                        <T variant="caption" color={active ? "brandPrimary" : "muted"}>
-                          {p}
-                        </T>
-                      </Pressable>
-                    );
-                  })}
-                </View>
-
-                <View style={styles.actions}>
-                  {o.status !== "active" && (
-                    <Button
-                      title="Activate Organisation"
-                      small
-                      icon="checkmark-circle-outline"
-                      onPress={() => updateOrg.mutate({ id: o.id, body: { status: "active", subscription_status: "active" } })}
-                    />
-                  )}
-                  {o.status === "active" && (
-                    <Button
-                      title="Suspend"
-                      small
-                      variant="secondary"
-                      icon="pause-circle-outline"
-                      onPress={() => updateOrg.mutate({ id: o.id, body: { status: "suspended" } })}
-                    />
-                  )}
-                  {o.status === "pending" && (
-                    <Button
-                      title="Reject"
-                      small
-                      variant="ghost"
-                      onPress={() => updateOrg.mutate({ id: o.id, body: { status: "rejected" } })}
-                    />
-                  )}
-                </View>
+            {/* Organisation Cards */}
+            {(orgs.data ?? []).length === 0 ? (
+              <Card>
+                <T variant="body" color="muted">
+                  No organisations match the selected filters.
+                </T>
               </Card>
-            ))}
+            ) : (
+              (orgs.data ?? []).map((o) => {
+                const logoSrc = o.logo_url
+                  ? o.logo_url.startsWith("http")
+                    ? o.logo_url
+                    : `${API_BASE.replace(/\/api$/, "")}${o.logo_url}`
+                  : null;
+                return (
+                  <Card key={o.id} style={{ gap: spacing.sm }} testID={`sa-org-card-${o.id}`}>
+                    <View style={styles.orgTop}>
+                      {logoSrc ? (
+                        <Image source={{ uri: logoSrc }} style={styles.orgLogo} />
+                      ) : (
+                        <View style={[styles.orgLogoFallback, { backgroundColor: colors.brandTertiary }]}>
+                          <T variant="h3" color="brandPrimary">
+                            {(o.name || "O").slice(0, 2).toUpperCase()}
+                          </T>
+                        </View>
+                      )}
+                      <View style={{ flex: 1, gap: 2 }}>
+                        <T variant="h3">{o.name}</T>
+                        <T variant="caption" color="muted">
+                          {o.org_type} · ID: {o.id} · Code: {o.joining_code}
+                        </T>
+                        <T variant="caption" color="muted">
+                          {o.official_email}
+                          {o.contact_person ? ` · ${o.contact_person}` : ""}
+                          {o.mobile_number ? ` · ${o.mobile_number}` : ""}
+                        </T>
+                        <T variant="caption" color="muted">
+                          {[o.city, o.state].filter(Boolean).join(", ") || "Location not set"} ·{" "}
+                          {o.employee_count ?? 0} / {o.max_employees ?? 100} employees
+                          {o.pending_hr_invitations > 0 ? ` · ${o.pending_hr_invitations} pending HR invite(s)` : ""}
+                        </T>
+                      </View>
+                      <StatusBadge status={o.status} />
+                    </View>
+
+                    <View style={styles.actions}>
+                      <Button
+                        testID={`sa-org-view-${o.id}`}
+                        title="View & Onboard HR"
+                        small
+                        icon="eye-outline"
+                        onPress={() => setSelectedOrgId(o.id)}
+                      />
+                      <Button
+                        testID={`sa-org-edit-${o.id}`}
+                        title="Edit"
+                        small
+                        variant="secondary"
+                        icon="create-outline"
+                        onPress={() => openEditModal(o)}
+                      />
+                      {o.status !== "active" ? (
+                        <Button
+                          testID={`sa-org-activate-${o.id}`}
+                          title={o.status === "suspended" ? "Reactivate" : "Activate"}
+                          small
+                          variant="secondary"
+                          icon="checkmark-circle-outline"
+                          onPress={() => updateOrgStatus.mutate({ id: o.id, status: "active" })}
+                        />
+                      ) : (
+                        <Button
+                          testID={`sa-org-suspend-${o.id}`}
+                          title="Suspend"
+                          small
+                          variant="ghost"
+                          icon="pause-circle-outline"
+                          onPress={() => updateOrgStatus.mutate({ id: o.id, status: "suspended" })}
+                        />
+                      )}
+                    </View>
+                  </Card>
+                );
+              })
+            )}
           </View>
         ) : tab === "health" ? (
           <View style={{ gap: spacing.md }}>
             <Card style={{ gap: spacing.sm }}>
               <T variant="h3">Server, API &amp; Database Health</T>
               <T variant="body">API Status: {healthQ.data?.api_status ?? "checking..."}</T>
-              <T variant="body">Database: {healthQ.data?.database_status ?? "checking..."} ({healthQ.data?.collections ?? 0} collections, {healthQ.data?.objects ?? 0} documents)</T>
-              <T variant="body">Storage Used: {healthQ.data?.data_size_kb ?? 0} KB data / {healthQ.data?.storage_size_kb ?? 0} KB allocated</T>
-              <T variant="body">Latest Backup: {healthQ.data?.latest_backup ?? "—"}</T>
+              <T variant="body">
+                Database: {healthQ.data?.database_status ?? "checking..."} ({healthQ.data?.collections ?? 0} collections,{" "}
+                {healthQ.data?.objects ?? 0} documents)
+              </T>
+              <T variant="body">
+                Storage Used: {healthQ.data?.data_size_kb ?? 0} KB data / {healthQ.data?.storage_size_kb ?? 0} KB allocated
+              </T>
+              <T variant="body">
+                Backup Status: {healthQ.data?.backup_status ?? "—"} ({healthQ.data?.latest_backup ?? "—"})
+              </T>
             </Card>
             <Card style={{ gap: spacing.sm }}>
               <T variant="h3">Platform-Wide Announcement</T>
               <Field label="Title" value={annTitle} onChangeText={setAnnTitle} placeholder="e.g. Scheduled Maintenance Notice" />
               <Field label="Message" value={annBody} onChangeText={setAnnBody} placeholder="Announcement details..." multiline />
-              <Button title="Publish Platform Notice" disabled={!annTitle.trim() || !annBody.trim()} loading={postAnn.isPending} onPress={() => postAnn.mutate()} />
+              <Button
+                title="Publish Platform Notice"
+                disabled={!annTitle.trim() || !annBody.trim()}
+                loading={postAnn.isPending}
+                onPress={() => postAnn.mutate()}
+              />
             </Card>
           </View>
         ) : tab === "tickets" ? (
           <View style={{ gap: spacing.sm }}>
             {(ticketsQ.data ?? []).length === 0 ? (
-              <Card><T variant="body" color="muted">No support tickets yet.</T></Card>
+              <Card>
+                <T variant="body" color="muted">
+                  No support tickets yet.
+                </T>
+              </Card>
             ) : (
               (ticketsQ.data ?? []).map((t) => (
                 <Card key={t.id} style={{ gap: 6 }}>
                   <View style={styles.orgTop}>
                     <View style={{ flex: 1 }}>
                       <T variant="bodyMedium">{t.subject}</T>
-                      <T variant="caption" color="muted">{t.user_name} ({t.user_email}) · Org: {t.org_id}</T>
+                      <T variant="caption" color="muted">
+                        {t.user_name} ({t.user_email}) · Org: {t.org_id}
+                      </T>
                     </View>
                     <StatusBadge status={t.status} />
                   </View>
-                  <T variant="body" color="onSurfaceTertiary">{t.message}</T>
-                  {t.status !== "resolved" && (
-                    <Button small title="Mark Resolved" onPress={() => resolveTicket.mutate(t.id)} />
-                  )}
+                  <T variant="body" color="onSurfaceTertiary">
+                    {t.message}
+                  </T>
+                  {t.status !== "resolved" && <Button small title="Mark Resolved" onPress={() => resolveTicket.mutate(t.id)} />}
                 </Card>
               ))
             )}
@@ -294,7 +666,9 @@ export default function SuperAdminPortal() {
               <Card key={a.id} style={{ gap: 2 }}>
                 <View style={styles.orgTop}>
                   <T variant="bodyMedium">{a.action}</T>
-                  <T variant="caption" color="muted">{fmtDate(a.created_at)}</T>
+                  <T variant="caption" color="muted">
+                    {fmtDate(a.created_at)}
+                  </T>
                 </View>
                 <T variant="caption" color="muted">
                   Org: {a.org_id || "platform"} · Entity: {a.entity_type} ({a.entity_id})
@@ -304,6 +678,393 @@ export default function SuperAdminPortal() {
           </View>
         )}
       </ScrollView>
+
+      {/* Register / Edit Organisation Modal */}
+      <Modal visible={formOpen} transparent animationType="fade" onRequestClose={() => setFormOpen(false)}>
+        <View style={styles.modalBackdrop}>
+          <View style={[styles.modalCard, { backgroundColor: colors.surface, borderColor: colors.border }]} testID="sa-org-form-modal">
+            <View style={[styles.modalHeader, { borderBottomColor: colors.divider }]}>
+              <View style={{ flex: 1 }}>
+                <T variant="h2">{editingOrgId ? "Edit Organisation" : "Register New Organisation"}</T>
+                <T variant="caption" color="muted">
+                  {editingOrgId ? `Immutable Org ID: ${editingOrgId}` : "Unique immutable Org ID is auto-generated on creation"}
+                </T>
+              </View>
+              <Pressable onPress={() => setFormOpen(false)} hitSlop={8}>
+                <Ionicons name="close" size={22} color={colors.muted} />
+              </Pressable>
+            </View>
+
+            <ScrollView contentContainerStyle={styles.modalScroll} keyboardShouldPersistTaps="handled">
+              <Field
+                testID="org-form-name"
+                label="Organisation Name *"
+                value={form.name}
+                onChangeText={(v) => setForm({ ...form, name: v })}
+                placeholder="e.g. St. Xavier College of Engineering"
+              />
+
+              <View style={{ gap: 6 }}>
+                <T variant="caption" color="muted">
+                  Organisation Type *
+                </T>
+                <View style={styles.filterRow}>
+                  {ORG_TYPES.map((t) => (
+                    <Pressable
+                      key={t}
+                      testID={`org-form-type-${t}`}
+                      onPress={() => setForm({ ...form, org_type: t })}
+                      style={[
+                        styles.filterChip,
+                        { backgroundColor: form.org_type === t ? colors.brandPrimary : colors.surfaceSecondary },
+                      ]}
+                    >
+                      <T variant="caption" color={form.org_type === t ? "#FFFFFF" : "onSurface"}>
+                        {t}
+                      </T>
+                    </Pressable>
+                  ))}
+                </View>
+              </View>
+
+              <View style={styles.formRow}>
+                <View style={{ flex: 1, minWidth: 200 }}>
+                  <Field
+                    testID="org-form-email"
+                    label="Official Email Address *"
+                    value={form.official_email}
+                    onChangeText={(v) => setForm({ ...form, official_email: v })}
+                    keyboardType="email-address"
+                    autoCapitalize="none"
+                    placeholder="admin@institution.edu"
+                  />
+                </View>
+                <View style={{ flex: 1, minWidth: 180 }}>
+                  <Field
+                    testID="org-form-contact"
+                    label="Contact Person *"
+                    value={form.contact_person}
+                    onChangeText={(v) => setForm({ ...form, contact_person: v })}
+                    placeholder="Full name"
+                  />
+                </View>
+              </View>
+
+              <View style={styles.formRow}>
+                <View style={{ flex: 1, minWidth: 180 }}>
+                  <Field
+                    testID="org-form-mobile"
+                    label="Mobile Number *"
+                    value={form.mobile_number}
+                    onChangeText={(v) => setForm({ ...form, mobile_number: v })}
+                    keyboardType="phone-pad"
+                    placeholder="+91 98765 43210"
+                  />
+                </View>
+                <View style={{ flex: 1, minWidth: 150 }}>
+                  <Field
+                    testID="org-form-max-emp"
+                    label="Max Employee Limit *"
+                    value={form.max_employees}
+                    onChangeText={(v) => setForm({ ...form, max_employees: v.replace(/\D/g, "") })}
+                    keyboardType="number-pad"
+                    placeholder="100"
+                  />
+                </View>
+              </View>
+
+              <Field
+                testID="org-form-address"
+                label="Address"
+                value={form.address}
+                onChangeText={(v) => setForm({ ...form, address: v })}
+                placeholder="Campus / Street / Building"
+              />
+
+              <View style={styles.formRow}>
+                <View style={{ flex: 1, minWidth: 130 }}>
+                  <Field
+                    testID="org-form-city"
+                    label="City"
+                    value={form.city}
+                    onChangeText={(v) => setForm({ ...form, city: v })}
+                    placeholder="Bengaluru"
+                  />
+                </View>
+                <View style={{ flex: 1, minWidth: 130 }}>
+                  <Field
+                    testID="org-form-state"
+                    label="State"
+                    value={form.state}
+                    onChangeText={(v) => setForm({ ...form, state: v })}
+                    placeholder="Karnataka"
+                  />
+                </View>
+                <View style={{ flex: 1, minWidth: 110 }}>
+                  <Field
+                    testID="org-form-pin"
+                    label="PIN Code"
+                    value={form.pin_code}
+                    onChangeText={(v) => setForm({ ...form, pin_code: v })}
+                    placeholder="560001"
+                  />
+                </View>
+              </View>
+
+              <View style={{ gap: 6 }}>
+                <T variant="caption" color="muted">
+                  Account Status *
+                </T>
+                <View style={styles.filterRow}>
+                  {ORG_STATUSES.map((s) => (
+                    <Pressable
+                      key={s}
+                      onPress={() => setForm({ ...form, status: s })}
+                      style={[
+                        styles.filterChip,
+                        { backgroundColor: form.status === s ? colors.brandPrimary : colors.surfaceSecondary },
+                      ]}
+                    >
+                      <T variant="caption" color={form.status === s ? "#FFFFFF" : "onSurface"}>
+                        {s.toUpperCase()}
+                      </T>
+                    </Pressable>
+                  ))}
+                </View>
+              </View>
+
+              <View style={{ gap: 6 }}>
+                <T variant="caption" color="muted">
+                  Organisation Logo (Optional — JPG, PNG, WebP under 2 MB)
+                </T>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: spacing.sm }}>
+                  <Button
+                    small
+                    variant="secondary"
+                    icon="image-outline"
+                    title={pendingLogoAsset ? "Change Logo" : "Select Logo"}
+                    onPress={() => pickLogo()}
+                  />
+                  {pendingLogoAsset && (
+                    <T variant="caption" color="brandPrimary">
+                      Logo ready ({pendingLogoAsset.fileName || "selected"})
+                    </T>
+                  )}
+                </View>
+              </View>
+
+              {!!formError && (
+                <T variant="bodyMedium" color="error" testID="org-form-error">
+                  {formError}
+                </T>
+              )}
+            </ScrollView>
+
+            <View style={[styles.modalFooter, { borderTopColor: colors.divider }]}>
+              <Button small variant="ghost" title="Cancel" onPress={() => setFormOpen(false)} />
+              <Button
+                testID="org-form-submit"
+                small
+                title={editingOrgId ? "Save Changes" : "Register Organisation"}
+                icon="checkmark-circle-outline"
+                loading={saveOrg.isPending || logoBusy}
+                onPress={() => saveOrg.mutate()}
+              />
+            </View>
+          </View>
+        </View>
+      </Modal>
+
+      {/* Organisation Detail & HR Onboarding Modal */}
+      <Modal visible={!!selectedOrgId} transparent animationType="fade" onRequestClose={() => setSelectedOrgId(null)}>
+        <View style={styles.modalBackdrop}>
+          <View style={[styles.modalCard, { backgroundColor: colors.surface, borderColor: colors.border }]} testID="sa-org-detail-modal">
+            <View style={[styles.modalHeader, { borderBottomColor: colors.divider }]}>
+              <View style={{ flex: 1 }}>
+                <T variant="h2">{detailOrg?.name ?? "Organisation Details"}</T>
+                <T variant="caption" color="muted">
+                  {detailOrg ? `${detailOrg.org_type} · ID: ${detailOrg.id} · Code: ${detailOrg.joining_code}` : "Loading..."}
+                </T>
+              </View>
+              {detailOrg && <StatusBadge status={detailOrg.status} />}
+              <Pressable onPress={() => setSelectedOrgId(null)} hitSlop={8} style={{ marginLeft: 8 }}>
+                <Ionicons name="close" size={22} color={colors.muted} />
+              </Pressable>
+            </View>
+
+            <ScrollView contentContainerStyle={styles.modalScroll} keyboardShouldPersistTaps="handled">
+              {detailOrg && (
+                <>
+                  {/* Organisation Profile Summary */}
+                  <Card style={{ gap: 6 }}>
+                    <View style={styles.sectionHeader}>
+                      <T variant="h3">Organisation Details</T>
+                      <View style={{ flexDirection: "row", gap: 6 }}>
+                        <Button
+                          small
+                          variant="secondary"
+                          icon="image-outline"
+                          title="Logo"
+                          loading={logoBusy}
+                          onPress={() => pickLogo(detailOrg.id)}
+                        />
+                        <Button
+                          small
+                          variant="secondary"
+                          icon="create-outline"
+                          title="Edit"
+                          onPress={() => openEditModal(detailOrg)}
+                        />
+                      </View>
+                    </View>
+                    <T variant="body">Official Email: {detailOrg.official_email}</T>
+                    <T variant="body">
+                      Contact: {detailOrg.contact_person || "—"} ({detailOrg.mobile_number || "—"})
+                    </T>
+                    <T variant="body">
+                      Address:{" "}
+                      {[detailOrg.address, detailOrg.city, detailOrg.state, detailOrg.pin_code].filter(Boolean).join(", ") || "—"}
+                    </T>
+                    <T variant="body">
+                      Employee Capacity: {detailOrg.employee_count ?? 0} / {detailOrg.max_employees ?? 100}
+                    </T>
+                    <View style={[styles.actions, { marginTop: 4 }]}>
+                      {detailOrg.status !== "active" ? (
+                        <Button
+                          small
+                          title={detailOrg.status === "suspended" ? "Reactivate Organisation" : "Activate Organisation"}
+                          icon="checkmark-circle-outline"
+                          onPress={() => updateOrgStatus.mutate({ id: detailOrg.id, status: "active" })}
+                        />
+                      ) : (
+                        <Button
+                          small
+                          variant="danger"
+                          title="Suspend Organisation"
+                          icon="pause-circle-outline"
+                          onPress={() => updateOrgStatus.mutate({ id: detailOrg.id, status: "suspended" })}
+                        />
+                      )}
+                    </View>
+                  </Card>
+
+                  {/* HR Administrator Onboarding */}
+                  <Card style={{ gap: spacing.sm }} testID="sa-hr-invite-card">
+                    <T variant="h3">Onboard HR Administrator</T>
+                    <T variant="caption" color="muted">
+                      Sends a single-use 24-hour activation link so the HR Admin can set their own password securely.
+                    </T>
+                    <View style={styles.formRow}>
+                      <View style={{ flex: 1, minWidth: 180 }}>
+                        <Field
+                          testID="hr-invite-name"
+                          label="HR Administrator Name *"
+                          value={hrName}
+                          onChangeText={setHrName}
+                          placeholder="e.g. Meera Nair"
+                        />
+                      </View>
+                      <View style={{ flex: 1, minWidth: 180 }}>
+                        <Field
+                          testID="hr-invite-email"
+                          label="Official Institutional Email *"
+                          value={hrEmail}
+                          onChangeText={setHrEmail}
+                          keyboardType="email-address"
+                          autoCapitalize="none"
+                          placeholder="hr@institution.edu"
+                        />
+                      </View>
+                    </View>
+                    <View style={styles.formRow}>
+                      <View style={{ flex: 1, minWidth: 160 }}>
+                        <Field
+                          testID="hr-invite-mobile"
+                          label="Mobile Number *"
+                          value={hrMobile}
+                          onChangeText={setHrMobile}
+                          keyboardType="phone-pad"
+                          placeholder="+91 98765 43210"
+                        />
+                      </View>
+                      <View style={{ flex: 1, minWidth: 140 }}>
+                        <Field
+                          testID="hr-invite-code"
+                          label="Employee ID (Optional)"
+                          value={hrCode}
+                          onChangeText={setHrCode}
+                          autoCapitalize="characters"
+                          placeholder="Auto (HR001)"
+                        />
+                      </View>
+                    </View>
+                    {!!hrError && (
+                      <T variant="caption" color="error" testID="hr-invite-error">
+                        {hrError}
+                      </T>
+                    )}
+                    <Button
+                      testID="hr-invite-submit"
+                      small
+                      title="Send Secure HR Invitation"
+                      icon="paper-plane-outline"
+                      loading={sendHrInvite.isPending}
+                      disabled={detailOrg.status === "suspended"}
+                      onPress={() => sendHrInvite.mutate()}
+                    />
+                  </Card>
+
+                  {/* HR Invitations Status List */}
+                  <Card style={{ gap: spacing.sm }} testID="sa-hr-invitations-list">
+                    <T variant="h3">HR Invitations ({orgDetail.data?.hr_invitations?.length ?? 0})</T>
+                    {(orgDetail.data?.hr_invitations ?? []).length === 0 ? (
+                      <T variant="caption" color="muted">
+                        No HR invitations sent yet.
+                      </T>
+                    ) : (
+                      (orgDetail.data?.hr_invitations ?? []).map((inv: any) => (
+                        <View key={inv.id} style={[styles.invRow, { borderTopColor: colors.divider }]}>
+                          <View style={{ flex: 1, gap: 2 }}>
+                            <T variant="bodyMedium">
+                              {inv.name} ({inv.employee_code})
+                            </T>
+                            <T variant="caption" color="muted">
+                              {inv.email} · {inv.mobile_number}
+                            </T>
+                            <T variant="caption" color="muted">
+                              Expires: {fmtDate(inv.expires_at)}
+                              {inv.resent_count > 0 ? ` · Resent ${inv.resent_count}x` : ""}
+                            </T>
+                          </View>
+                          <View style={{ alignItems: "flex-end", gap: 6 }}>
+                            <StatusBadge status={inv.effective_status || inv.status} />
+                            {(inv.effective_status === "pending" || inv.effective_status === "expired") && (
+                              <View style={{ flexDirection: "row", gap: 6 }}>
+                                <Button
+                                  small
+                                  variant="secondary"
+                                  title="Resend"
+                                  onPress={() => resendInvite.mutate(inv.id)}
+                                />
+                                <Button
+                                  small
+                                  variant="ghost"
+                                  title="Revoke"
+                                  onPress={() => revokeInvite.mutate(inv.id)}
+                                />
+                              </View>
+                            )}
+                          </View>
+                        </View>
+                      ))
+                    )}
+                  </Card>
+                </>
+              )}
+            </ScrollView>
+          </View>
+        </View>
+      </Modal>
     </View>
   );
 }
@@ -325,12 +1086,113 @@ const styles = StyleSheet.create({
     borderRadius: radius.pill,
     backgroundColor: "rgba(255,255,255,0.16)",
   },
-  kpiGrid: { flexDirection: "row", flexWrap: "wrap", gap: spacing.sm },
-  kpiCard: { flex: 1, minWidth: 150, gap: 2 },
-  filterRow: { flexDirection: "row", flexWrap: "wrap", gap: spacing.xs },
-  filterChip: { paddingHorizontal: spacing.md, paddingVertical: spacing.xs, borderRadius: radius.pill },
-  orgTop: { flexDirection: "row", justifyContent: "space-between", alignItems: "flex-start", gap: spacing.sm },
-  planRow: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: spacing.xs },
-  planChip: { paddingHorizontal: 10, paddingVertical: 4, borderRadius: radius.pill },
-  actions: { flexDirection: "row", flexWrap: "wrap", gap: spacing.sm, marginTop: spacing.xs },
+  kpiGrid: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: spacing.sm,
+  },
+  kpiCard: {
+    flex: 1,
+    minWidth: 155,
+    gap: 2,
+  },
+  sectionHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: spacing.sm,
+  },
+  recentRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.sm,
+    paddingTop: spacing.xs + 2,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  orgToolbar: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: spacing.sm,
+    alignItems: "flex-end",
+  },
+  filterRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: spacing.xs,
+  },
+  filterChip: {
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: radius.pill,
+  },
+  orgTop: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    gap: spacing.sm,
+  },
+  orgLogo: {
+    width: 44,
+    height: 44,
+    borderRadius: radius.md,
+  },
+  orgLogoFallback: {
+    width: 44,
+    height: 44,
+    borderRadius: radius.md,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  actions: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: spacing.sm,
+  },
+  modalBackdrop: {
+    flex: 1,
+    backgroundColor: "rgba(0,0,0,0.5)",
+    justifyContent: "center",
+    alignItems: "center",
+    padding: spacing.md,
+  },
+  modalCard: {
+    width: "100%",
+    maxWidth: 680,
+    maxHeight: "90%",
+    borderRadius: radius.lg,
+    borderWidth: 1,
+    overflow: "hidden",
+  },
+  modalHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    paddingHorizontal: spacing.lg,
+    paddingVertical: spacing.md,
+    borderBottomWidth: 1,
+    gap: spacing.sm,
+  },
+  modalScroll: {
+    padding: spacing.lg,
+    gap: spacing.md,
+  },
+  modalFooter: {
+    flexDirection: "row",
+    justifyContent: "flex-end",
+    gap: spacing.sm,
+    paddingHorizontal: spacing.lg,
+    paddingVertical: spacing.md,
+    borderTopWidth: 1,
+  },
+  formRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: spacing.sm,
+  },
+  invRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: spacing.sm,
+    paddingTop: spacing.sm,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
 });
