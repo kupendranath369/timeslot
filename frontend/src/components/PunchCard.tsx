@@ -169,66 +169,46 @@ export function PunchCard({
         {now.format("hh:mm A")}
       </T>
 
-      {/* Attendance Status Line */}
+      {/* Attendance Status Line (clean 01-Punch.png layout) */}
       {completed ? (
-        <View style={{ alignItems: "center", gap: 4 }}>
+        <View style={{ alignItems: "center", gap: 6 }}>
           <View style={styles.statusRow}>
             <Ionicons name="checkmark" size={20} color={colors.success} />
             <T variant="h3" color="onSurface">
-              Shift complete · {today?.hours ?? 0}h worked
+              Shift complete
+            </T>
+          </View>
+          <View style={styles.summaryRow}>
+            <T variant="bodyMedium" color="onSurface" testID="punch-in-time">
+              {fmtTime(today?.punch_in)}
+            </T>
+            <T variant="body" color="muted">–</T>
+            <T variant="bodyMedium" color="onSurface" testID="punch-out-time">
+              {fmtTime(today?.punch_out)}
+            </T>
+            <T variant="body" color="muted">|</T>
+            <T variant="bodyMedium" color="onSurface">
+              {today?.hours ?? 0}h worked
             </T>
           </View>
         </View>
       ) : running ? (
-        <View style={{ alignItems: "center", gap: 2 }}>
+        <View style={{ alignItems: "center", gap: 4 }}>
           <View style={styles.statusRow}>
             <Ionicons name="checkmark" size={20} color={colors.success} />
-            <T variant="bodyMedium" color="onSurface">
-              Checked in · {formatElapsed(today?.punch_in)}
+            <T variant="bodyMedium" color="onSurface" testID="punch-in-time">
+              Checked in at {fmtTime(today?.punch_in)}
             </T>
           </View>
-          <T variant="caption" color="muted">
-            {today?.mode === "wfh" ? "Work From Home" : "Geo Verified"}
+          <T variant="caption" color="muted" testID="punch-out-time">
+            {formatElapsed(today?.punch_in)} · {today?.mode === "wfh" ? "Work From Home" : "Geo Verified"}
           </T>
         </View>
       ) : (
-        <T variant="caption" color="muted" style={{ textAlign: "center" }}>
+        <T variant="caption" color="muted" style={{ textAlign: "center" }} testID="punch-in-time">
           {wfh ? "Work From Home mode selected" : "Ready for GPS verified attendance"}
         </T>
       )}
-
-      {/* Prominent Check In & Check Out Timings Row */}
-      <View style={styles.timingsRow} testID="home-checkin-checkout-timings">
-        <View style={[styles.timingCard, { backgroundColor: colors.surfaceSecondary, borderColor: colors.border }]}>
-          <View style={styles.timingHead}>
-            <Ionicons name="log-in-outline" size={16} color={today?.punch_in ? colors.success : colors.brandPrimary} />
-            <T variant="caption" color="muted" style={{ fontFamily: font.semibold }}>
-              Check In
-            </T>
-          </View>
-          <T variant="h3" color="onSurface" style={{ fontVariant: ["tabular-nums"] }} testID="punch-in-time">
-            {fmtTime(today?.punch_in)}
-          </T>
-          <T variant="caption" color="muted" style={{ fontSize: 11 }}>
-            {today?.punch_in ? (today.mode === "wfh" ? "WFH" : "Geo Verified") : "Not punched"}
-          </T>
-        </View>
-
-        <View style={[styles.timingCard, { backgroundColor: colors.surfaceSecondary, borderColor: colors.border }]}>
-          <View style={styles.timingHead}>
-            <Ionicons name="log-out-outline" size={16} color={today?.punch_out ? colors.success : colors.brandPrimary} />
-            <T variant="caption" color="muted" style={{ fontFamily: font.semibold }}>
-              Check Out
-            </T>
-          </View>
-          <T variant="h3" color="onSurface" style={{ fontVariant: ["tabular-nums"] }} testID="punch-out-time">
-            {fmtTime(today?.punch_out)}
-          </T>
-          <T variant="caption" color="muted" style={{ fontSize: 11 }}>
-            {today?.punch_out ? `${today.hours ?? 0}h worked` : running ? "On shift" : "Pending"}
-          </T>
-        </View>
-      </View>
 
       {/* Primary Rectangular Crystal Blue Action Button */}
       {!completed && (
@@ -274,22 +254,11 @@ const styles = StyleSheet.create({
     justifyContent: "center",
     gap: 6,
   },
-  timingsRow: {
-    flexDirection: "row",
-    gap: spacing.sm,
-  },
-  timingCard: {
-    flex: 1,
-    paddingHorizontal: spacing.md,
-    paddingVertical: spacing.sm + 2,
-    borderRadius: radius.md,
-    borderWidth: 1,
-    alignItems: "center",
-    gap: 3,
-  },
-  timingHead: {
+  summaryRow: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 5,
+    justifyContent: "center",
+    gap: 6,
+    flexWrap: "wrap",
   },
 });
