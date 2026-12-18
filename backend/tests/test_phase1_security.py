@@ -308,6 +308,19 @@ class TestPhase1Security(unittest.TestCase):
         self.assertEqual(ctx.exception.status_code, 409)
         self.assertTrue(ctx.exception.detail["require_org_code"])
 
+    def test_proxy_header_spoofing_cannot_bypass_rate_limit_ip(self):
+        # Attacker sends forged leftmost IP in X-Forwarded-For; proxy appends real IP on the right
+        req_forged = MagicMock()
+        req_forged.headers = {"x-forwarded-for": "1.2.3.4, 203.0.113.99"}
+        req_forged.client = MagicMock(host="10.0.0.1")
+        self.assertEqual(core.get_client_ip(req_forged), "203.0.113.99")
+
+        # Cloudflare edge header overrides forged X-Forwarded-For completely
+        req_cf = MagicMock()
+        req_cf.headers = {"cf-connecting-ip": "198.51.100.77", "x-forwarded-for": "9.9.9.9, 8.8.8.8"}
+        req_cf.client = MagicMock(host="10.0.0.1")
+        self.assertEqual(core.get_client_ip(req_cf), "198.51.100.77")
+
 
 if __name__ == "__main__":
     unittest.main()

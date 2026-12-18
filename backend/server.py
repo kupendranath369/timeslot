@@ -37,6 +37,7 @@ from core import (
     client,
     current_user,
     db,
+    get_client_ip,
     hash_pw,
     haversine_m,
     logger,
@@ -1776,17 +1777,10 @@ app.add_middleware(
 _rate_buckets: dict[str, list[float]] = {}
 
 
-def _client_ip(request: Request) -> str:
-    xff = (request.headers.get("x-forwarded-for") or "").strip()
-    if xff:
-        return xff.split(",")[0].strip()
-    return request.client.host if request.client else "unknown"
-
-
 @app.middleware("http")
 async def rate_limit_middleware(request: Request, call_next):
     if request.url.path not in ("/health", "/api/health"):
-        ip = _client_ip(request)
+        ip = get_client_ip(request)
         now_ts = now_utc().timestamp()
         # Bound in-memory rate-limit dict to prevent unbounded memory growth
         if len(_rate_buckets) > 5000:

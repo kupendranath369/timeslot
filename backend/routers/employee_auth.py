@@ -22,6 +22,7 @@ from core import (
     NO_ID,
     current_user,
     db,
+    get_client_ip,
     hash_pw,
     make_token,
     new_id,
@@ -66,8 +67,7 @@ def _compute_account_status(u: dict) -> Literal["Pending Registration", "Active"
 
 
 async def _enforce_auth_rate_limit(scope: str, ident: str, request: Request, max_attempts: int = 8, window_min: int = 15) -> None:
-    xff = (request.headers.get("x-forwarded-for") or "").strip()
-    ip = xff.split(",")[0].strip() if xff else (request.client.host if request.client else "unknown")
+    ip = get_client_ip(request)
     now = now_utc()
     cutoff = (now - timedelta(minutes=window_min)).isoformat()
     for key in (f"{scope}:ip:{ip}", f"{scope}:id:{ident.lower()}"):

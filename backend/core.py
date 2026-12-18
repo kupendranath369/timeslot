@@ -249,6 +249,24 @@ def verify_qr_payload(token: str, expected_org_id: str, max_age_sec: int = 120) 
         return None
 
 
+def get_client_ip(request: Request) -> str:
+    """
+    Spoof-resistant client IP extraction behind Cloudflare / Render reverse proxies.
+    1. Prefer CF-Connecting-IP (overwritten by Cloudflare edge; cannot be forged by clients).
+    2. Otherwise use the rightmost entry in X-Forwarded-For (appended by the trusted proxy, never the client-controlled leftmost entry).
+    3. Fallback to request.client.host.
+    """
+    cf_ip = (request.headers.get("cf-connecting-ip") or "").strip()
+    if cf_ip:
+        return cf_ip
+    xff = (request.headers.get("x-forwarded-for") or "").strip()
+    if xff:
+        hops = [h.strip() for h in xff.split(",") if h.strip()]
+        if hops:
+            return hops[-1]
+    return request.client.host if request.client else "unknown"
+
+
 def org_id_of(user: dict) -> str:
     oid = user.get("org_id")
     if not oid or not isinstance(oid, str) or not oid.strip():
