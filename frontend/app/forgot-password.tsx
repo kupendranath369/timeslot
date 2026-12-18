@@ -5,9 +5,10 @@ import { KeyboardAwareScrollView } from "react-native-keyboard-controller";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { api } from "@/src/api";
+import { ClockInLogo } from "@/src/components/BrandMark";
 import { StackHeader } from "@/src/components/StackHeader";
 import { Button, Card, Field, T } from "@/src/components/ui";
-import { spacing, useTheme } from "@/src/theme";
+import { radius, spacing, useTheme } from "@/src/theme";
 
 export default function ForgotPasswordScreen() {
   const { colors } = useTheme();
@@ -63,11 +64,16 @@ export default function ForgotPasswordScreen() {
           gap: spacing.lg,
         }}
       >
+        <View style={{ alignItems: "flex-start" }}>
+          <ClockInLogo size={32} wordmarkSize={19} />
+        </View>
         <Card style={{ gap: spacing.md }}>
-          <T variant="h3">Reset Your Password</T>
-          <T variant="caption" color="muted">
-            Enter your Employee ID. A single-use password reset link (valid for 15 minutes) will be sent only to your HR-registered institutional email address. If your institutional email is missing or incorrect, please contact HR.
-          </T>
+          <T variant="h2">Reset your password</T>
+          <View style={{ backgroundColor: colors.infoPanel, padding: spacing.md, borderRadius: radius.md, borderWidth: 1, borderColor: colors.border }}>
+            <T variant="caption" color="onSurface">
+              Enter your Employee ID. A single-use password reset link (valid for 15 minutes) will be sent only to your HR-registered institutional email address.
+            </T>
+          </View>
 
           <Field
             testID="forgot-employee-id"

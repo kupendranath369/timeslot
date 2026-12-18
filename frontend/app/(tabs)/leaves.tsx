@@ -64,6 +64,9 @@ export default function Leaves() {
           padding: spacing.lg,
           gap: spacing.lg,
           paddingBottom: bottomChrome + 96,
+          maxWidth: 880,
+          width: "100%",
+          alignSelf: "center",
         }}
         refreshControl={
           <RefreshControl
@@ -89,6 +92,15 @@ export default function Leaves() {
           />
         ) : (
           <>
+            {/* Aqua Mint Total Available Days Banner matching 02-Attendance-Leave-Payslips.png */}
+            <View style={{ flexDirection: "row", alignItems: "center", gap: spacing.md, backgroundColor: colors.attendancePanel, paddingHorizontal: spacing.lg, paddingVertical: spacing.md, borderRadius: radius.lg, borderWidth: 1, borderColor: colors.border }}>
+              <T variant="display" style={{ color: colors.brandPrimary, fontSize: 32 }}>
+                {(bal.casual ?? 0) + (bal.sick ?? 0) + (bal.earned ?? 0)}
+              </T>
+              <T variant="h3" color="onSurface">
+                days available
+              </T>
+            </View>
             <View style={styles.row}>
               {(["casual", "sick", "earned"] as const).map((k, i) => {
                 const pct = Math.min(1, (bal[k] ?? 0) / ANNUAL[k]);

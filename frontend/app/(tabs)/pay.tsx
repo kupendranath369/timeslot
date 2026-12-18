@@ -81,7 +81,7 @@ export default function Pay() {
         subtitle="Pay, claims & documents"
         approvals={dash.data?.approvals_pending}
       />
-      <View style={styles.segWrap}>
+      <View style={[styles.segWrap, { maxWidth: 880, width: "100%", alignSelf: "center" }]}>
         <Segmented
           testID="pay-segment"
           value={seg}
@@ -99,6 +99,9 @@ export default function Pay() {
           paddingTop: spacing.sm,
           gap: spacing.sm,
           paddingBottom: bottomChrome + (seg === "claims" ? 96 : spacing.xl),
+          maxWidth: 880,
+          width: "100%",
+          alignSelf: "center",
         }}
         refreshControl={
           <RefreshControl

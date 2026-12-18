@@ -5,9 +5,10 @@ import { KeyboardAwareScrollView } from "react-native-keyboard-controller";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { api } from "@/src/api";
+import { ClockInLogo } from "@/src/components/BrandMark";
 import { StackHeader } from "@/src/components/StackHeader";
 import { Button, Card, Field, T } from "@/src/components/ui";
-import { spacing, useTheme } from "@/src/theme";
+import { radius, spacing, useTheme } from "@/src/theme";
 import { useToast } from "@/src/toast";
 
 export default function ResetPasswordScreen() {
@@ -62,11 +63,16 @@ export default function ResetPasswordScreen() {
           gap: spacing.lg,
         }}
       >
+        <View style={{ alignItems: "flex-start" }}>
+          <ClockInLogo size={32} wordmarkSize={19} />
+        </View>
         <Card style={{ gap: spacing.md }}>
-          <T variant="h3">Create New Password</T>
-          <T variant="caption" color="muted">
-            Password reset links are single-use and expire after 15 minutes. Your new password must be at least 12 characters long.
-          </T>
+          <T variant="h2">Create new password</T>
+          <View style={{ backgroundColor: colors.infoPanel, padding: spacing.md, borderRadius: radius.md, borderWidth: 1, borderColor: colors.border }}>
+            <T variant="caption" color="onSurface">
+              Password reset links are single-use and expire after 15 minutes. Your new password must be at least 12 characters long.
+            </T>
+          </View>
 
           <Field
             testID="reset-token-input"

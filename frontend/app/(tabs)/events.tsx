@@ -5,6 +5,7 @@ import { RefreshControl, ScrollView, StyleSheet, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { api } from "@/src/api";
+import { AquaWave, ClockInLogo } from "@/src/components/BrandMark";
 import { NotificationBell } from "@/src/components/NotificationsSheet";
 import { Card, EmptyState, Skeleton, StatusBadge, T } from "@/src/components/ui";
 import { fmtDate } from "@/src/format";
@@ -31,12 +32,15 @@ export default function EventsScreen() {
 
   return (
     <View style={{ flex: 1, backgroundColor: colors.surface }} testID="events-screen">
-      <View style={[styles.header, { paddingTop: insets.top + spacing.sm, borderBottomColor: colors.divider }]}>
-        <View style={{ flex: 1 }}>
-          <T variant="caption" color="muted">Calendar &amp; Campus Schedule</T>
-          <T variant="title">Events</T>
+      <View style={[styles.header, { paddingTop: insets.top + spacing.sm, borderBottomColor: colors.divider, position: "relative", overflow: "hidden" }]}>
+        <AquaWave width={210} height={82} />
+        <View style={{ flex: 1, gap: 4, zIndex: 2 }}>
+          <ClockInLogo size={26} wordmarkSize={16} />
+          <T variant="title">Holidays</T>
         </View>
-        <NotificationBell />
+        <View style={{ zIndex: 2 }}>
+          <NotificationBell />
+        </View>
       </View>
 
       <ScrollView
@@ -88,15 +92,15 @@ export default function EventsScreen() {
           ) : (
             upcomingHolidays.map((h) => (
               <Card key={h.id} style={styles.holidayRow}>
-                <View style={[styles.dateBox, { backgroundColor: colors.saffronSoft }]}>
-                  <T variant="h3" style={{ color: colors.onSaffronSoft }}>{dayjs(h.date).format("DD")}</T>
-                  <T variant="caption" style={{ color: colors.onSaffronSoft }}>{dayjs(h.date).format("MMM")}</T>
+                <View style={[styles.dateBox, { backgroundColor: colors.attendancePanel }]}>
+                  <T variant="h3" style={{ color: colors.onSurface }}>{dayjs(h.date).format("DD")}</T>
+                  <T variant="caption" style={{ color: colors.onSurface }}>{dayjs(h.date).format("MMM")}</T>
                 </View>
                 <View style={{ flex: 1 }}>
                   <T variant="bodyMedium">{h.name}</T>
                   <T variant="caption" color="muted">{dayjs(h.date).format("dddd, D MMM YYYY")}</T>
                 </View>
-                <Ionicons name="sunny-outline" size={20} color={colors.saffron} />
+                <Ionicons name="checkmark" size={20} color={colors.success} />
               </Card>
             ))
           )}
