@@ -8,9 +8,10 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { api, API_BASE, authHeaders } from "@/src/api";
 import { useAuth } from "@/src/auth";
+import { AquaWave, ClockInLogo } from "@/src/components/BrandMark";
 import { Button, Card, Field, Segmented, StatusBadge, T } from "@/src/components/ui";
 import { fmtDate } from "@/src/format";
-import { radius, spacing, useTheme } from "@/src/theme";
+import { font, radius, spacing, useTheme } from "@/src/theme";
 import { useToast } from "@/src/toast";
 
 const ORG_TYPES = ["College", "University", "School", "Company", "Hospital", "Other"] as const;
@@ -348,14 +349,13 @@ export default function SuperAdminPortal() {
 
   return (
     <View style={{ flex: 1, backgroundColor: colors.surface }} testID="super-admin-portal">
-      {/* Header */}
-      <View style={[styles.header, { paddingTop: insets.top + spacing.md, backgroundColor: colors.brandPrimary }]}>
-        <View style={{ flex: 1 }}>
-          <T variant="caption" color="#FFFFFF" style={{ opacity: 0.85 }}>
-            CLOCK-iN PLATFORM OWNER
-          </T>
-          <T variant="title" color="#FFFFFF">
-            Super Admin Portal
+      {/* Bright Aqua Crystal Platform Owner Header (matches 05-Dashboards.png) */}
+      <View style={[styles.header, { paddingTop: insets.top + spacing.md, backgroundColor: colors.surface, borderBottomWidth: 1, borderBottomColor: colors.divider, position: "relative", overflow: "hidden" }]}>
+        <AquaWave width={240} height={92} />
+        <View style={{ flex: 1, gap: 4, zIndex: 2 }}>
+          <ClockInLogo size={30} wordmarkSize={18} />
+          <T variant="title" color="onSurface" style={{ fontSize: 24 }}>
+            Super Admin
           </T>
         </View>
         <Pressable
@@ -364,10 +364,10 @@ export default function SuperAdminPortal() {
             await logout();
             router.replace("/login");
           }}
-          style={styles.logoutBtn}
+          style={[styles.logoutBtn, { backgroundColor: colors.surfaceSecondary, borderWidth: 1, borderColor: colors.border, zIndex: 2 }]}
         >
-          <Ionicons name="log-out-outline" size={18} color="#FFFFFF" />
-          <T variant="caption" color="#FFFFFF">
+          <Ionicons name="log-out-outline" size={16} color={colors.brandPrimary} />
+          <T variant="caption" color="brandPrimary" style={{ fontFamily: font.semibold }}>
             Sign out
           </T>
         </Pressable>
@@ -393,21 +393,21 @@ export default function SuperAdminPortal() {
           />
         }
       >
-        {/* Real Database-Driven KPI Grid */}
+        {/* Real Database-Driven Aqua Mint KPI Summary Strip */}
         <View style={styles.kpiGrid} testID="sa-kpi-grid">
           {[
-            { label: "Total Organisations", value: ov?.total_organisations ?? 0, icon: "business-outline", tint: colors.brandPrimary },
-            { label: "Active Organisations", value: ov?.active_organisations ?? 0, icon: "checkmark-circle-outline", tint: colors.brandPrimary },
-            { label: "Suspended", value: ov?.suspended_organisations ?? 0, icon: "pause-circle-outline", tint: colors.error },
-            { label: "Registered Employees", value: ov?.total_registered_employees ?? 0, icon: "people-outline", tint: colors.brandSecondary },
-            { label: "Pending HR Invites", value: ov?.pending_hr_invitations ?? 0, icon: "mail-unread-outline", tint: colors.brandSecondary },
+            { label: "Total Organisations", value: ov?.total_organisations ?? 0, icon: "business-outline", tint: colors.brandPrimary, bg: colors.attendancePanel },
+            { label: "Active Organisations", value: ov?.active_organisations ?? 0, icon: "checkmark-circle-outline", tint: colors.success, bg: colors.attendancePanel },
+            { label: "Suspended", value: ov?.suspended_organisations ?? 0, icon: "pause-circle-outline", tint: colors.error, bg: colors.surfaceSecondary },
+            { label: "Registered Employees", value: ov?.total_registered_employees ?? 0, icon: "people-outline", tint: colors.brandPrimary, bg: colors.infoPanel },
+            { label: "Pending HR Invites", value: ov?.pending_hr_invitations ?? 0, icon: "mail-unread-outline", tint: colors.brandPrimary, bg: colors.infoPanel },
           ].map((k) => (
-            <Card key={k.label} style={styles.kpiCard}>
+            <Card key={k.label} style={[styles.kpiCard, { backgroundColor: k.bg }]}>
               <Ionicons name={k.icon as any} size={20} color={k.tint} />
-              <T variant="display" style={{ marginTop: 4 }}>
+              <T variant="display" style={{ marginTop: 4, color: colors.brandPrimary, fontSize: 28 }}>
                 {k.value}
               </T>
-              <T variant="caption" color="muted">
+              <T variant="caption" color="onSurface" style={{ fontFamily: font.medium }}>
                 {k.label}
               </T>
             </Card>

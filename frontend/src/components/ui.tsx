@@ -31,7 +31,8 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { API_BASE, buildAuthorizedUrl } from "@/src/api";
 import { useAuth } from "@/src/auth";
 import { initials } from "@/src/format";
-import { font, makeStyles, radius, spacing, ThemeColors, useTheme } from "@/src/theme";
+import { AquaWave, ClockInLogo } from "@/src/components/BrandMark";
+import { font, makeStyles, radius, shadows, spacing, ThemeColors, useTheme } from "@/src/theme";
 
 export type IconName = ComponentProps<typeof Ionicons>["name"];
 
@@ -102,10 +103,10 @@ export function Button({
   const { colors } = useTheme();
   const map: Record<BtnVariant, [string, string, string?]> = {
     primary: [colors.brandPrimary, colors.onBrandPrimary],
-    secondary: [colors.surfaceSecondary, colors.onSurface, colors.border],
-    ghost: ["transparent", colors.brandSecondary],
+    secondary: [colors.surfaceSecondary, colors.brandPrimary, colors.border],
+    ghost: ["transparent", colors.brandPrimary],
     danger: [colors.errorSoft, colors.error],
-    success: [colors.successSoft, colors.success],
+    success: [colors.successSoft, colors.onBrandTertiary],
   };
   const [bg, fg, bd] = map[variant];
   return (
@@ -150,11 +151,13 @@ export function IconButton({ icon, onPress, testID, badge, color }: { icon: Icon
 export function StatusBadge({ status, testID }: { status: string; testID?: string }) {
   const { colors } = useTheme();
   const m: Record<string, [string, string]> = {
-    pending: [colors.warningSoft, colors.warning],
-    approved: [colors.successSoft, colors.success],
+    active: [colors.successSoft, colors.successText],
+    pending: [colors.infoSoft, colors.brandSecondary],
+    approved: [colors.successSoft, colors.successText],
     rejected: [colors.errorSoft, colors.error],
+    suspended: [colors.errorSoft, colors.error],
     paid: [colors.infoSoft, colors.info],
-    published: [colors.successSoft, colors.success],
+    published: [colors.successSoft, colors.successText],
     draft: [colors.surfaceTertiary, colors.onSurfaceTertiary],
     cancelled: [colors.surfaceTertiary, colors.muted],
   };
@@ -212,7 +215,7 @@ export function ErrorCard({ message, onRetry, testID }: { message: string; onRet
 export function Segmented<K extends string>({ options, value, onChange, testID }: { options: { key: K; label: string }[]; value: K; onChange: (k: K) => void; testID: string }) {
   const { colors } = useTheme();
   return (
-    <View testID={testID} style={[styles.seg, { backgroundColor: colors.surfaceTertiary }]}>
+    <View testID={testID} style={[styles.seg, { backgroundColor: colors.attendancePanel }]}>
       {options.map((o) => {
         const on = o.key === value;
         return (
@@ -220,9 +223,9 @@ export function Segmented<K extends string>({ options, value, onChange, testID }
             key={o.key}
             testID={`${testID}-${o.key}`}
             onPress={() => onChange(o.key)}
-            style={[styles.segItem, on && { backgroundColor: colors.surface, shadowColor: "#000", shadowOpacity: 0.08, shadowRadius: 4, shadowOffset: { width: 0, height: 1 }, elevation: 1 }]}
+            style={[styles.segItem, on && { backgroundColor: colors.brandPrimary }]}
           >
-            <Text style={[styles.segText, { color: on ? colors.onSurface : colors.muted }]}>{o.label}</Text>
+            <Text style={[styles.segText, { color: on ? colors.onBrandPrimary : colors.onSurface }]}>{o.label}</Text>
           </Pressable>
         );
       })}
@@ -370,15 +373,19 @@ export function TabHeader({ title, subtitle }: { title: string; subtitle?: strin
   const insets = useSafeAreaInsets();
   return (
     <View style={[styles.header, { paddingTop: insets.top + spacing.sm, backgroundColor: colors.surface, borderBottomColor: colors.divider }]}>
-      <View style={{ flex: 1 }}>
-        {subtitle && <T variant="caption">{subtitle}</T>}
+      <AquaWave width={210} height={82} />
+      <View style={{ flex: 1, gap: 4, zIndex: 2 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginBottom: 4 }}>
+          <ClockInLogo size={26} wordmarkSize={16} />
+          <Pressable testID="header-profile-button" onPress={() => router.push("/profile")} hitSlop={6}>
+            <Avatar name={user?.name} email={user?.email} photoUrl={user?.profile_photo_url} size={36} />
+          </Pressable>
+        </View>
         <T variant="title" numberOfLines={1} testID="screen-title">
           {title}
         </T>
+        {subtitle && <T variant="caption" style={{ fontSize: 13 }}>{subtitle}</T>}
       </View>
-      <Pressable testID="header-profile-button" onPress={() => router.push("/profile")} hitSlop={6}>
-        <Avatar name={user?.name} email={user?.email} photoUrl={user?.profile_photo_url} size={40} />
-      </Pressable>
     </View>
   );
 }
@@ -401,14 +408,17 @@ export function SectionTitle({ title, action, onAction, testID }: { title: strin
 const useStyles = makeStyles((c) => ({
   card: {
     backgroundColor: c.surfaceSecondary,
-    borderRadius: radius.md,
+    borderRadius: radius.lg,
+    borderWidth: 1,
+    borderColor: c.border,
     padding: spacing.lg,
+    ...shadows.card,
   },
 }));
 
 const styles = StyleSheet.create({
   btn: {
-    minHeight: 50,
+    minHeight: 48,
     borderRadius: radius.md,
     paddingHorizontal: spacing.lg,
     flexDirection: "row",
@@ -417,8 +427,8 @@ const styles = StyleSheet.create({
     gap: spacing.sm,
     borderWidth: 1,
   },
-  btnSmall: { minHeight: 40, paddingHorizontal: spacing.md, borderRadius: radius.sm + 4 },
-  btnText: { fontFamily: font.semibold, fontSize: 15 },
+  btnSmall: { minHeight: 40, paddingHorizontal: spacing.md, borderRadius: radius.sm + 2 },
+  btnText: { fontFamily: font.semibold, fontSize: 16 },
   iconBtn: { width: 40, height: 40, borderRadius: 20, alignItems: "center", justifyContent: "center" },
   badgeDot: { position: "absolute", top: -2, right: -2, minWidth: 18, height: 18, borderRadius: 9, paddingHorizontal: 4, alignItems: "center", justifyContent: "center", borderWidth: 2 },
   badgeDotText: { fontFamily: font.bold, fontSize: 9 },
@@ -432,10 +442,10 @@ const styles = StyleSheet.create({
   segText: { fontFamily: font.semibold, fontSize: 13 },
   chip: { height: 36, flexShrink: 0, flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 14, borderRadius: radius.pill, borderWidth: 1 },
   chipText: { fontFamily: font.medium, fontSize: 13 },
-  input: { minHeight: 50, borderRadius: radius.md, borderWidth: StyleSheet.hairlineWidth, paddingHorizontal: spacing.md, fontFamily: font.regular, fontSize: 15 },
+  input: { minHeight: 48, borderRadius: radius.md, borderWidth: 1, paddingHorizontal: spacing.md, fontFamily: font.regular, fontSize: 15 },
   sheet: { borderTopLeftRadius: radius.lg, borderTopRightRadius: radius.lg, maxHeight: "92%" },
   handle: { width: 40, height: 5, borderRadius: 3, alignSelf: "center", marginTop: spacing.sm },
   sheetHeader: { flexDirection: "row", alignItems: "center", paddingHorizontal: spacing.lg, paddingVertical: spacing.md },
-  header: { flexDirection: "row", alignItems: "center", gap: spacing.md, paddingHorizontal: spacing.lg, paddingBottom: spacing.md, borderBottomWidth: StyleSheet.hairlineWidth },
+  header: { position: "relative", overflow: "hidden", flexDirection: "row", alignItems: "center", gap: spacing.md, paddingHorizontal: spacing.lg, paddingBottom: spacing.md, borderBottomWidth: 1 },
   sectionTitle: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginTop: spacing.sm },
 });

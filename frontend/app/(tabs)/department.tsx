@@ -7,6 +7,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { API_BASE, api, buildAuthorizedUrl } from "@/src/api";
 import { useAuth } from "@/src/auth";
+import { AquaWave, ClockInLogo } from "@/src/components/BrandMark";
 import { NotificationBell } from "@/src/components/NotificationsSheet";
 import { Button, Card, Field, StatusBadge, T } from "@/src/components/ui";
 import { fmtTime, roleLabel } from "@/src/format";
@@ -86,12 +87,16 @@ export default function RoleDepartmentScreen() {
 
   return (
     <View style={{ flex: 1, backgroundColor: colors.surface }} testID="role-department-screen">
-      <View style={[styles.header, { paddingTop: insets.top + spacing.sm, borderBottomColor: colors.divider }]}>
-        <View style={{ flex: 1 }}>
-          <T variant="caption" color="muted">{roleLabel[role]}</T>
+      <View style={[styles.header, { paddingTop: insets.top + spacing.sm, borderBottomColor: colors.divider, position: "relative", overflow: "hidden" }]}>
+        <AquaWave width={210} height={82} />
+        <View style={{ flex: 1, gap: 4, zIndex: 2 }}>
+          <ClockInLogo size={26} wordmarkSize={16} />
           <T variant="title">{title}</T>
+          <T variant="caption" color="muted">{roleLabel[role]}</T>
         </View>
-        <NotificationBell />
+        <View style={{ zIndex: 2 }}>
+          <NotificationBell />
+        </View>
       </View>
 
       <ScrollView

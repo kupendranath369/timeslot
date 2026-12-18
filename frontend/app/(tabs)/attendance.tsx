@@ -28,15 +28,15 @@ import { radius, spacing, useTheme } from "@/src/theme";
 import { useDashboard } from "@/src/hooks";
 
 const STATUS_COLORS: Record<string, string> = {
-  present: "#16A34A", // Green
-  absent: "#DC2626", // Red
-  late: "#D97706", // Amber
-  half_day: "#EA580C", // Orange
-  leave: "#2563EB", // Blue
+  present: "#00B894", // Jade Green
+  absent: "#DC2626", // Coral Red
+  late: "#B45309", // Amber
+  half_day: "#D97706", // Amber Dark
+  leave: "#7C3AED", // Purple
   holiday: "#7C3AED", // Purple
-  weekly_off: "#6B7280", // Grey
-  on_duty: "#0D9488", // Teal
-  wfh: "#0D9488", // Teal
+  weekly_off: "#64748B", // Slate Grey
+  on_duty: "#2455E6", // Crystal Blue
+  wfh: "#2455E6", // Crystal Blue
   pending_verification: "#94A3B8", // Neutral
 };
 
@@ -110,6 +110,9 @@ export default function Attendance() {
           padding: spacing.lg,
           gap: spacing.lg,
           paddingBottom: bottomChrome + spacing.xl,
+          maxWidth: 880,
+          width: "100%",
+          alignSelf: "center",
         }}
         refreshControl={
           <RefreshControl
