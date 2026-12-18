@@ -2,7 +2,7 @@ import { Ionicons } from "@react-native-vector-icons/ionicons";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import dayjs from "dayjs";
 import * as Location from "expo-location";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { Platform, Pressable, StyleSheet, View } from "react-native";
 
 import { api } from "@/src/api";
@@ -69,12 +69,6 @@ export function PunchCard({
   const qc = useQueryClient();
   const [wfh, setWfh] = useState(false);
   const [locStatus, setLocStatus] = useState<string>("");
-  const [now, setNow] = useState(() => dayjs());
-
-  useEffect(() => {
-    const id = setInterval(() => setNow(dayjs()), 15000);
-    return () => clearInterval(id);
-  }, []);
 
   const running = !!today?.punch_in && !today?.punch_out;
   const completed = !!today?.punch_in && !!today?.punch_out;
@@ -155,60 +149,55 @@ export function PunchCard({
         )}
       </View>
 
-      {/* Large Live Digital Clock (matches 01-Punch.png) */}
-      <T
-        variant="display"
-        style={{
-          color: colors.onSurface,
-          fontSize: 38,
-          letterSpacing: -1,
-          textAlign: "center",
-          fontVariant: ["tabular-nums"],
-        }}
-      >
-        {now.format("hh:mm A")}
-      </T>
+      {/* Check In & Check Out Timings Row (no live clock clutter) */}
+      <View style={styles.timingsRow} testID="home-checkin-checkout-timings">
+        <View style={[styles.timingCard, { backgroundColor: colors.surfaceSecondary, borderColor: colors.border }]}>
+          <View style={styles.timingHead}>
+            <Ionicons name="log-in-outline" size={16} color={today?.punch_in ? colors.success : colors.brandPrimary} />
+            <T variant="caption" color="muted" style={{ fontFamily: font.semibold }}>
+              Check In
+            </T>
+          </View>
+          <T variant="h2" color="onSurface" style={{ fontVariant: ["tabular-nums"] }} testID="punch-in-time">
+            {fmtTime(today?.punch_in)}
+          </T>
+          <T variant="caption" color="muted" style={{ fontSize: 11 }}>
+            {today?.punch_in ? (today.mode === "wfh" ? "WFH" : "Geo Verified") : "Not punched"}
+          </T>
+        </View>
 
-      {/* Attendance Status Line (clean 01-Punch.png layout) */}
+        <View style={[styles.timingCard, { backgroundColor: colors.surfaceSecondary, borderColor: colors.border }]}>
+          <View style={styles.timingHead}>
+            <Ionicons name="log-out-outline" size={16} color={today?.punch_out ? colors.success : colors.brandPrimary} />
+            <T variant="caption" color="muted" style={{ fontFamily: font.semibold }}>
+              Check Out
+            </T>
+          </View>
+          <T variant="h2" color="onSurface" style={{ fontVariant: ["tabular-nums"] }} testID="punch-out-time">
+            {fmtTime(today?.punch_out)}
+          </T>
+          <T variant="caption" color="muted" style={{ fontSize: 11 }}>
+            {today?.punch_out ? `${today.hours ?? 0}h worked` : running ? "On shift" : "Pending"}
+          </T>
+        </View>
+      </View>
+
+      {/* Compact Status Indicator */}
       {completed ? (
-        <View style={{ alignItems: "center", gap: 6 }}>
-          <View style={styles.statusRow}>
-            <Ionicons name="checkmark" size={20} color={colors.success} />
-            <T variant="h3" color="onSurface">
-              Shift complete
-            </T>
-          </View>
-          <View style={styles.summaryRow}>
-            <T variant="bodyMedium" color="onSurface" testID="punch-in-time">
-              {fmtTime(today?.punch_in)}
-            </T>
-            <T variant="body" color="muted">–</T>
-            <T variant="bodyMedium" color="onSurface" testID="punch-out-time">
-              {fmtTime(today?.punch_out)}
-            </T>
-            <T variant="body" color="muted">|</T>
-            <T variant="bodyMedium" color="onSurface">
-              {today?.hours ?? 0}h worked
-            </T>
-          </View>
+        <View style={styles.statusRow}>
+          <Ionicons name="checkmark" size={18} color={colors.success} />
+          <T variant="bodyMedium" color="onSurface">
+            Shift complete · {today?.hours ?? 0}h worked
+          </T>
         </View>
       ) : running ? (
-        <View style={{ alignItems: "center", gap: 4 }}>
-          <View style={styles.statusRow}>
-            <Ionicons name="checkmark" size={20} color={colors.success} />
-            <T variant="bodyMedium" color="onSurface" testID="punch-in-time">
-              Checked in at {fmtTime(today?.punch_in)}
-            </T>
-          </View>
-          <T variant="caption" color="muted" testID="punch-out-time">
+        <View style={styles.statusRow}>
+          <Ionicons name="checkmark" size={18} color={colors.success} />
+          <T variant="caption" color="onSurface">
             {formatElapsed(today?.punch_in)} · {today?.mode === "wfh" ? "Work From Home" : "Geo Verified"}
           </T>
         </View>
-      ) : (
-        <T variant="caption" color="muted" style={{ textAlign: "center" }} testID="punch-in-time">
-          {wfh ? "Work From Home mode selected" : "Ready for GPS verified attendance"}
-        </T>
-      )}
+      ) : null}
 
       {/* Primary Rectangular Crystal Blue Action Button */}
       {!completed && (
@@ -254,11 +243,22 @@ const styles = StyleSheet.create({
     justifyContent: "center",
     gap: 6,
   },
-  summaryRow: {
+  timingsRow: {
+    flexDirection: "row",
+    gap: spacing.sm,
+  },
+  timingCard: {
+    flex: 1,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.md,
+    borderRadius: radius.md,
+    borderWidth: 1,
+    alignItems: "center",
+    gap: 4,
+  },
+  timingHead: {
     flexDirection: "row",
     alignItems: "center",
-    justifyContent: "center",
-    gap: 6,
-    flexWrap: "wrap",
+    gap: 5,
   },
 });
