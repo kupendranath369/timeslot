@@ -133,6 +133,11 @@ INDEXES: dict[str, list[IndexModel]] = {
     "profile_change_requests": [IndexModel([("org_id", ASCENDING), ("status", ASCENDING), ("created_at", DESCENDING)], name="org_pcr_status")],
     "employee_documents": [IndexModel([("org_id", ASCENDING), ("user_id", ASCENDING), ("created_at", DESCENDING)], name="org_emp_doc")],
     "invites": [IndexModel([("org_id", ASCENDING), ("email", ASCENDING)], name="org_invite_email")],
+    "hr_invitations": [
+        IndexModel([("id", ASCENDING)], name="id", unique=True),
+        IndexModel([("token_hash", ASCENDING)], name="token_hash", unique=True),
+        IndexModel([("org_id", ASCENDING), ("status", ASCENDING), ("created_at", DESCENDING)], name="org_status_created"),
+    ],
 }
 
 
@@ -1315,6 +1320,11 @@ async def create_employee(body: EmployeeIn, user: dict = Depends(require_roles("
     gmail = body.google_email.lower() if body.google_email else None
     if gmail and await db.users.find_one({"$or": [{"email": gmail}, {"google_email": gmail}]}):
         raise HTTPException(400, "This Gmail is already linked to another employee")
+    org_doc = await db.organisations.find_one({"id": oid}, {"_id": 0, "max_employees": 1, "subscription": 1})
+    max_emp = int((org_doc or {}).get("max_employees") or ((org_doc or {}).get("subscription") or {}).get("max_employees") or 100000)
+    cur_emp = await db.users.count_documents({"org_id": oid, "role": {"$ne": "super_admin"}})
+    if cur_emp >= max_emp:
+        raise HTTPException(400, f"Maximum employee limit ({max_emp}) reached for your organisation.")
     codes = await db.users.find({"org_id": oid, "employee_code": {"$regex": r"^TM\d+$"}}, {"_id": 0, "employee_code": 1}).to_list(10000)
     code = f"TM{max([int(c['employee_code'][2:]) for c in codes] + [1000]) + 1}"
     data = body.model_dump()
