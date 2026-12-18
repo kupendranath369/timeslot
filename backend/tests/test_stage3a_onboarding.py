@@ -297,7 +297,118 @@ def main() -> None:
         assert {"super_admin_org_created", "hr_invitation_sent", "hr_invitation_accepted", "super_admin_org_suspended", "super_admin_org_reactivated"}.issubset(actions)
         results["dashboard_metrics_and_audit_logs"] = "PASS"
 
-        print("STAGE 3A E2E VALIDATION: ALL 7 SUITES PASSED")
+        # 9. Step 2 Deep Security Validation (Expiry, Suspended Org Invite, Concurrency, Legacy Org, Email Ownership)
+        from concurrent.futures import ThreadPoolExecutor
+        from datetime import datetime, timedelta, timezone
+
+        # 9a. Expired invitation rejected
+        st_ix, raw_ix = req(
+            f"/api/super-admin/organisations/{org_b_id}/hr-invitations",
+            "POST",
+            token=sa_tok,
+            body={"name": "Expired HR", "email": "expired.hr@apexcare.org", "mobile_number": "+91 98111 44444"},
+        )
+        assert st_ix == 200
+        inv_exp = json.loads(raw_ix)
+        tok_exp = sdb.email_outbox.find_one({"token_id": inv_exp["id"], "kind": "hr_invitation"})["dev_verification_code"]
+        past_iso = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+        sdb.hr_invitations.update_one({"id": inv_exp["id"]}, {"$set": {"expires_at": past_iso}})
+        assert req(f"/api/auth/hr-invitation/{tok_exp}")[0] == 400
+        assert req("/api/auth/hr-invitation/accept", "POST", body={"token": tok_exp, "password": "ExpiredStrong!Password99", "confirm_password": "ExpiredStrong!Password99"})[0] == 400
+        results["expired_invitation_blocked"] = "PASS"
+
+        # 9b. Suspended organisation cannot activate invitation AND does not burn pending status
+        st_is, raw_is = req(
+            f"/api/super-admin/organisations/{org_b_id}/hr-invitations",
+            "POST",
+            token=sa_tok,
+            body={"name": "Suspended Test HR", "email": "susp.hr@apexcare.org", "mobile_number": "+91 98111 55555"},
+        )
+        assert st_is == 200
+        inv_susp = json.loads(raw_is)
+        tok_susp = sdb.email_outbox.find_one({"token_id": inv_susp["id"], "kind": "hr_invitation"})["dev_verification_code"]
+        assert req(f"/api/super-admin/organisations/{org_b_id}", "PATCH", token=sa_tok, body={"status": "suspended"})[0] == 200
+        assert req(f"/api/auth/hr-invitation/{tok_susp}")[0] == 403
+        assert req("/api/auth/hr-invitation/accept", "POST", body={"token": tok_susp, "password": "SuspStrong!Password99", "confirm_password": "SuspStrong!Password99"})[0] == 403
+        # Verify invitation stayed pending (not burned) and succeeds atomically under concurrency after reactivation
+        assert sdb.hr_invitations.find_one({"id": inv_susp["id"]})["status"] == "pending"
+        assert req(f"/api/super-admin/organisations/{org_b_id}", "PATCH", token=sa_tok, body={"status": "active"})[0] == 200
+
+        # 9c. Atomic single-use invitation acceptance under 6 concurrent requests
+        def _accept_once(_):
+            return req("/api/auth/hr-invitation/accept", "POST", body={"token": tok_susp, "password": "AtomicStrong!Password99", "confirm_password": "AtomicStrong!Password99"})[0]
+
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            accept_codes = list(ex.map(_accept_once, range(6)))
+        assert accept_codes.count(200) == 1, f"Expected strictly 1 atomic acceptance, got {accept_codes}"
+        assert accept_codes.count(400) == 5, f"Expected 5 rejections on replay race, got {accept_codes}"
+        results["atomic_concurrent_invitation_and_suspended_org_guard"] = "PASS"
+
+        # 9d. Concurrent employee creation cannot exceed max_employees
+        # Org A currently has max_employees=2 and 2 users; bump limit to 4 (2 free slots) and fire 6 concurrent creates
+        assert req(f"/api/super-admin/organisations/{org_a_id}", "PATCH", token=sa_tok, body={"max_employees": 4})[0] == 200
+
+        def _create_emp(idx: int):
+            return req(
+                "/api/hr/accounts/create",
+                "POST",
+                token=hr_a_tok2,
+                body={
+                    "name": f"Race Emp {idx}",
+                    "employee_code": f"RACE{idx:03d}",
+                    "email": f"race{idx}@stxavier.edu",
+                    "department": "Engineering",
+                    "designation": "Engineer",
+                    "role": "employee",
+                    "joining_date": "2026-12-01",
+                    "send_invite": False,
+                },
+            )[0]
+
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            emp_codes = list(ex.map(_create_emp, range(6)))
+        total_org_a = sdb.users.count_documents({"org_id": org_a_id, "role": {"$ne": "super_admin"}})
+        assert emp_codes.count(200) == 2, f"Expected strictly 2 creations within cap, got {emp_codes}"
+        assert total_org_a == 4, f"Total org A employees exceeded cap: {total_org_a}"
+        results["concurrent_employee_limit_atomic"] = "PASS"
+
+        # 9e. Legacy organisation compatibility (minimal legacy schema without org_type/max_employees/city/slots)
+        legacy_id = "ORG-LEGACY01"
+        sdb.organisations.insert_one({
+            "id": legacy_id,
+            "name": "Legacy Polytechnic",
+            "category": "Education",
+            "official_email": "office@legacypoly.edu",
+            "joining_code": "LEG001",
+            "status": "active",
+            "subscription": {"plan": "standard", "max_employees": 5, "status": "active"},
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        })
+        st_leg, raw_leg = req(f"/api/super-admin/organisations/{legacy_id}", token=sa_tok)
+        assert st_leg == 200
+        leg_doc = json.loads(raw_leg)["organisation"]
+        assert leg_doc["max_employees"] == 5 and leg_doc["org_type"] == "Education"
+        results["legacy_organisation_compatibility"] = "PASS"
+
+        # 9f. Institutional email ownership during employee registration
+        # Unknown employee ID cannot initiate registration
+        assert req("/api/auth/register-employee/initiate", "POST", body={"employee_code": "UNKNOWN999", "org_code": org_a["joining_code"]})[0] == 404
+        # Valid employee ID initiates OTP only to HR-registered institutional email; wrong OTP rejected; valid OTP activates
+        st_ri, raw_ri = req("/api/auth/register-employee/initiate", "POST", body={"employee_code": "SX002", "org_code": org_a["joining_code"]})
+        assert st_ri == 200
+        ri_data = json.loads(raw_ri)
+        assert "stxavier.edu" in ri_data.get("masked_email", "")
+        reg_otp = sdb.email_outbox.find_one({"kind": "registration_verify", "org_id": org_a_id}, sort=[("created_at", -1)])["dev_verification_code"]
+        assert req("/api/auth/register-employee/complete", "POST", body={"employee_code": "SX002", "org_code": org_a["joining_code"], "verification_code": "000000", "password": "EmpStrong!Password99", "confirm_password": "EmpStrong!Password99"})[0] == 400
+        st_rc, _ = req("/api/auth/register-employee/complete", "POST", body={"employee_code": "SX002", "org_code": org_a["joining_code"], "verification_code": reg_otp, "password": "EmpStrong!Password99", "confirm_password": "EmpStrong!Password99"})
+        assert st_rc == 200
+        results["institutional_email_ownership_registration"] = "PASS"
+
+        # 9g. PUBLIC_APP_URL verification
+        assert (os.environ.get("PUBLIC_APP_URL") or "https://clock-in-a4d85.web.app").rstrip("/") == "https://clock-in-a4d85.web.app"
+        results["public_app_url_verified"] = "PASS"
+
+        print("STAGE 3A E2E + STEP 2 SECURITY VALIDATION: ALL SUITES PASSED")
         print(json.dumps(results, indent=2))
     finally:
         proc.terminate()

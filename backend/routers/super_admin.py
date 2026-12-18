@@ -23,7 +23,9 @@ from core import (
     org_id_of,
     public_user,
     record_audit,
+    release_org_employee_slot,
     require_roles,
+    reserve_org_employee_slot,
     today_ist,
 )
 from routers.employee_auth import MIN_PASSWORD_LEN, _dispatch_institutional_email, _mask_email
@@ -530,9 +532,7 @@ async def create_hr_invitation(org_id: str, body: HrInvitationIn, user: dict = D
             {"$set": {"name": body.name.strip(), "phone": phone, "role": "hr_admin", "roles": ["hr_admin", "employee"]}},
         )
     else:
-        current_emp = await db.users.count_documents({"org_id": org_id, "role": {"$ne": "super_admin"}})
-        if current_emp >= max_emp:
-            raise HTTPException(400, f"Maximum employee limit ({max_emp}) reached for '{org['name']}'. Increase the limit before onboarding.")
+        await reserve_org_employee_slot(org_id)
         emp_code = (body.employee_code or "").strip().upper()
         if not emp_code:
             hr_cnt = await db.users.count_documents({"org_id": org_id, "role": "hr_admin"})
@@ -541,28 +541,32 @@ async def create_hr_invitation(org_id: str, body: HrInvitationIn, user: dict = D
                 hr_cnt += 1
                 emp_code = f"HR{hr_cnt + 1:03d}"
         hr_user_id = new_id()
-        await db.users.insert_one({
-            "id": hr_user_id,
-            "org_id": org_id,
-            "name": body.name.strip(),
-            "email": email_l,
-            "phone": phone,
-            "employee_code": emp_code,
-            "role": "hr_admin",
-            "roles": ["hr_admin", "employee"],
-            "designation": "HR Administrator",
-            "department": "Human Resources",
-            "password_hash": None,
-            "account_status": "pending_registration",
-            "auth_activated": False,
-            "email_verified": False,
-            "token_version": 0,
-            "leave_balance": {"casual": 12, "sick": 10, "earned": 15},
-            "employment_status": "active",
-            "active": True,
-            "created_by": user["id"],
-            "created_at": now_iso,
-        })
+        try:
+            await db.users.insert_one({
+                "id": hr_user_id,
+                "org_id": org_id,
+                "name": body.name.strip(),
+                "email": email_l,
+                "phone": phone,
+                "employee_code": emp_code,
+                "role": "hr_admin",
+                "roles": ["hr_admin", "employee"],
+                "designation": "HR Administrator",
+                "department": "Human Resources",
+                "password_hash": None,
+                "account_status": "pending_registration",
+                "auth_activated": False,
+                "email_verified": False,
+                "token_version": 0,
+                "leave_balance": {"casual": 12, "sick": 10, "earned": 15},
+                "employment_status": "active",
+                "active": True,
+                "created_by": user["id"],
+                "created_at": now_iso,
+            })
+        except Exception:
+            await release_org_employee_slot(org_id)
+            raise
 
     # Revoke any prior pending invitations for this email in this org
     await db.hr_invitations.update_many(
@@ -736,6 +740,13 @@ async def accept_hr_invitation(body: AcceptHrInvitationIn):
     tok_hash = _hash_token(body.token.strip())
     now = now_utc()
     now_iso = now.isoformat()
+    # Pre-check organisation status so suspended orgs do not burn a pending invitation
+    preview = await db.hr_invitations.find_one({"token_hash": tok_hash, "status": "pending"}, {"_id": 0, "org_id": 1})
+    if preview:
+        pre_org = await db.organisations.find_one({"id": preview["org_id"]}, {"_id": 0, "status": 1})
+        if not pre_org or pre_org.get("status") != "active":
+            raise HTTPException(403, "This organisation is currently suspended or inactive.")
+
     inv = await db.hr_invitations.find_one_and_update(
         {"token_hash": tok_hash, "status": "pending"},
         {"$set": {"status": "accepted", "accepted_at": now_iso}},
@@ -749,6 +760,10 @@ async def accept_hr_invitation(body: AcceptHrInvitationIn):
 
     org = await db.organisations.find_one({"id": inv["org_id"]}, {"_id": 0, "id": 1, "name": 1, "status": 1})
     if not org or org.get("status") != "active":
+        await db.hr_invitations.update_one(
+            {"id": inv["id"], "status": "accepted"},
+            {"$set": {"status": "pending"}, "$unset": {"accepted_at": ""}},
+        )
         raise HTTPException(403, "This organisation is currently suspended or inactive.")
 
     await db.users.update_one(

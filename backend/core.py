@@ -419,3 +419,44 @@ async def resolve_user_or_rt(request: Request, scope: str, resource_id: Optional
         if not org or org.get("status") != "active":
             raise HTTPException(403, "Organisation is not active")
     return user
+
+
+async def reserve_org_employee_slot(org_id: str) -> int:
+    """Atomically reserve one employee slot for an organisation without exceeding max_employees.
+    Uses a single-document MongoDB find_one_and_update guard so concurrent creations cannot exceed the limit.
+    """
+    org = await db.organisations.find_one(
+        {"id": org_id},
+        {"_id": 0, "id": 1, "name": 1, "max_employees": 1, "subscription": 1, "employee_slots_used": 1},
+    )
+    if not org:
+        raise HTTPException(404, "Organisation not found")
+    max_emp = int(org.get("max_employees") or (org.get("subscription") or {}).get("max_employees") or 100000)
+
+    # Lazily initialize employee_slots_used for legacy organisation records
+    if org.get("employee_slots_used") is None:
+        actual = await db.users.count_documents({"org_id": org_id, "role": {"$ne": "super_admin"}})
+        await db.organisations.update_one(
+            {"id": org_id, "employee_slots_used": {"$exists": False}},
+            {"$set": {"employee_slots_used": actual}},
+        )
+
+    reserved = await db.organisations.find_one_and_update(
+        {"id": org_id, "employee_slots_used": {"$lt": max_emp}},
+        {"$inc": {"employee_slots_used": 1}},
+        projection={"_id": 0, "employee_slots_used": 1},
+    )
+    if not reserved:
+        raise HTTPException(
+            400,
+            f"Maximum employee limit ({max_emp}) reached for '{org.get('name', 'this organisation')}'. Contact the platform administrator to increase the limit.",
+        )
+    return max_emp
+
+
+async def release_org_employee_slot(org_id: str) -> None:
+    """Release a reserved employee slot if user creation fails or an employee is removed."""
+    await db.organisations.update_one(
+        {"id": org_id, "employee_slots_used": {"$gt": 0}},
+        {"$inc": {"employee_slots_used": -1}},
+    )

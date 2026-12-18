@@ -50,7 +50,9 @@ from core import (
     org_id_of,
     public_user,
     record_audit,
+    release_org_employee_slot,
     require_roles,
+    reserve_org_employee_slot,
     resolve_user_or_rt,
     today_ist,
     verify_pw,
@@ -1320,11 +1322,7 @@ async def create_employee(body: EmployeeIn, user: dict = Depends(require_roles("
     gmail = body.google_email.lower() if body.google_email else None
     if gmail and await db.users.find_one({"$or": [{"email": gmail}, {"google_email": gmail}]}):
         raise HTTPException(400, "This Gmail is already linked to another employee")
-    org_doc = await db.organisations.find_one({"id": oid}, {"_id": 0, "max_employees": 1, "subscription": 1})
-    max_emp = int((org_doc or {}).get("max_employees") or ((org_doc or {}).get("subscription") or {}).get("max_employees") or 100000)
-    cur_emp = await db.users.count_documents({"org_id": oid, "role": {"$ne": "super_admin"}})
-    if cur_emp >= max_emp:
-        raise HTTPException(400, f"Maximum employee limit ({max_emp}) reached for your organisation.")
+    await reserve_org_employee_slot(oid)
     codes = await db.users.find({"org_id": oid, "employee_code": {"$regex": r"^TM\d+$"}}, {"_id": 0, "employee_code": 1}).to_list(10000)
     code = f"TM{max([int(c['employee_code'][2:]) for c in codes] + [1000]) + 1}"
     data = body.model_dump()
@@ -1334,6 +1332,7 @@ async def create_employee(body: EmployeeIn, user: dict = Depends(require_roles("
     try:
         await db.users.insert_one(dict(doc))
     except Exception:
+        await release_org_employee_slot(oid)
         raise HTTPException(409, "Please try again — employee ID was just taken")
     return public_user(doc, admin=True)
 

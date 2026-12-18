@@ -30,7 +30,9 @@ from core import (
     org_id_of,
     public_user,
     record_audit,
+    release_org_employee_slot,
     require_roles,
+    reserve_org_employee_slot,
 )
 
 logger = logging.getLogger("clockin.auth")
@@ -524,11 +526,7 @@ async def hr_create_employee_master(
     if await db.users.find_one({"org_id": oid, "email": email_l}):
         raise HTTPException(409, f"Institutional email '{email_l}' is already registered in your organisation")
 
-    org_doc = await db.organisations.find_one({"id": oid}, {"_id": 0, "max_employees": 1, "subscription": 1})
-    max_emp = int((org_doc or {}).get("max_employees") or ((org_doc or {}).get("subscription") or {}).get("max_employees") or 100000)
-    cur_emp = await db.users.count_documents({"org_id": oid, "role": {"$ne": "super_admin"}})
-    if cur_emp >= max_emp:
-        raise HTTPException(400, f"Maximum employee limit ({max_emp}) reached for your organisation. Contact the platform administrator.")
+    await reserve_org_employee_slot(oid)
 
     now_iso = now_utc().isoformat()
     doc = {
@@ -557,7 +555,11 @@ async def hr_create_employee_master(
         "created_by": user["id"],
         "created_at": now_iso,
     }
-    await db.users.insert_one(dict(doc))
+    try:
+        await db.users.insert_one(dict(doc))
+    except Exception:
+        await release_org_employee_slot(oid)
+        raise HTTPException(409, f"Employee ID '{code_u}' or email '{email_l}' was just registered")
     await record_audit(oid, user["id"], "hr_create_employee_master", "user", doc["id"], after={"employee_code": code_u, "email": email_l, "account_status": "pending_registration"})
 
     if body.send_invite:
