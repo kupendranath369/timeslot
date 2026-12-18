@@ -9,7 +9,7 @@ import { API_BASE, api, buildAuthorizedUrl } from "@/src/api";
 import { useAuth } from "@/src/auth";
 import { AquaWave, ClockInLogo } from "@/src/components/BrandMark";
 import { NotificationBell } from "@/src/components/NotificationsSheet";
-import { Button, Card, Field, StatusBadge, T } from "@/src/components/ui";
+import { Button, Card, ErrorCard, Field, Skeleton, StatusBadge, T } from "@/src/components/ui";
 import { fmtTime, roleLabel } from "@/src/format";
 import { radius, spacing, useTheme } from "@/src/theme";
 import { useToast } from "@/src/toast";
@@ -88,9 +88,9 @@ export default function RoleDepartmentScreen() {
   return (
     <View style={{ flex: 1, backgroundColor: colors.surface }} testID="role-department-screen">
       <View style={[styles.header, { paddingTop: insets.top + spacing.sm, borderBottomColor: colors.divider, position: "relative", overflow: "hidden" }]}>
-        <AquaWave width={210} height={82} />
+        <AquaWave />
         <View style={{ flex: 1, gap: 4, zIndex: 2 }}>
-          <ClockInLogo size={26} wordmarkSize={16} />
+          <ClockInLogo size={34} wordmarkSize={20} />
           <T variant="title">{title}</T>
           <T variant="caption" color="muted">{roleLabel[role]}</T>
         </View>
@@ -119,6 +119,25 @@ export default function RoleDepartmentScreen() {
           />
         }
       >
+        {/* Loading & Error states */}
+        {((isHod && hodQ.isLoading) || (isHr && hrQ.isLoading) || (isPrincipal && principalQ.isLoading)) && (
+          <View style={{ gap: spacing.md }}>
+            <Skeleton h={130} r={radius.lg} />
+            <Skeleton h={90} r={radius.lg} />
+            <Skeleton h={180} r={radius.lg} />
+          </View>
+        )}
+        {((isHod && hodQ.isError) || (isHr && hrQ.isError) || (isPrincipal && principalQ.isError)) && (
+          <ErrorCard
+            message="Could not load dashboard metrics"
+            onRetry={() => {
+              if (isHod) hodQ.refetch();
+              if (isHr) hrQ.refetch();
+              if (isPrincipal) principalQ.refetch();
+            }}
+          />
+        )}
+
         {/* ======================== HOD VIEW ======================== */}
         {isHod && hodQ.data && (
           <>
