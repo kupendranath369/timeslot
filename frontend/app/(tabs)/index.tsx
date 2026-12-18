@@ -111,9 +111,9 @@ export default function Home() {
     <View style={{ flex: 1, backgroundColor: colors.surface }} testID="home-screen">
       {/* Aqua Crystal Brand Header matching 01-Punch.png */}
       <View style={[styles.headerWrap, { paddingTop: insets.top + spacing.sm, backgroundColor: colors.surface }]}>
-        <AquaWave width={240} height={92} />
+        <AquaWave />
         <View style={[styles.headerTopRow, { maxWidth: isDesktop ? 920 : 620, width: "100%", alignSelf: "center" }]}>
-          <ClockInLogo size={34} wordmarkSize={20} />
+          <ClockInLogo size={38} wordmarkSize={22} />
           <View style={styles.headerActions}>
             <NotificationBell />
             <Pressable

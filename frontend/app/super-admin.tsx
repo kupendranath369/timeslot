@@ -351,9 +351,9 @@ export default function SuperAdminPortal() {
     <View style={{ flex: 1, backgroundColor: colors.surface }} testID="super-admin-portal">
       {/* Bright Aqua Crystal Platform Owner Header (matches 05-Dashboards.png) */}
       <View style={[styles.header, { paddingTop: insets.top + spacing.md, backgroundColor: colors.surface, borderBottomWidth: 1, borderBottomColor: colors.divider, position: "relative", overflow: "hidden" }]}>
-        <AquaWave width={240} height={92} />
+        <AquaWave />
         <View style={{ flex: 1, gap: 4, zIndex: 2 }}>
-          <ClockInLogo size={30} wordmarkSize={18} />
+          <ClockInLogo size={36} wordmarkSize={21} />
           <T variant="title" color="onSurface" style={{ fontSize: 24 }}>
             Super Admin
           </T>

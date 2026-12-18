@@ -1,4 +1,4 @@
-import { StyleSheet, Text, View } from "react-native";
+import { StyleSheet, Text, useWindowDimensions, View } from "react-native";
 import Svg, { Defs, LinearGradient, Path, Stop } from "react-native-svg";
 
 import { aquaPalette, font, useTheme } from "@/src/theme";
@@ -7,9 +7,9 @@ import { aquaPalette, font, useTheme } from "@/src/theme";
  * Signature C-shaped Clock-In vector logo inspired by the Aqua Crystal references.
  */
 export function ClockInLogo({
-  size = 34,
+  size = 38,
   showWordmark = true,
-  wordmarkSize = 20,
+  wordmarkSize = 22,
 }: {
   size?: number;
   showWordmark?: boolean;
@@ -59,15 +59,22 @@ export function ClockInLogo({
 
 /**
  * Subtle translucent aqua & crystal-blue header wave anchored in the upper-right corner.
- * Non-interactive (pointerEvents="none") so it never blocks controls or overlaps text.
+ * Scales smoothly on desktop/tablet while staying compact on mobile, and is always non-interactive.
  */
-export function AquaWave({ width = 230, height = 88 }: { width?: number; height?: number }) {
+export function AquaWave({ width, height }: { width?: number; height?: number }) {
   const { scheme } = useTheme();
-  const op1 = scheme === "dark" ? 0.2 : 0.44;
-  const op2 = scheme === "dark" ? 0.16 : 0.34;
+  const { width: winW } = useWindowDimensions();
+  const isDesktop = winW >= 1024;
+  const isTablet = winW >= 768 && winW < 1024;
+
+  const w = width ?? (isDesktop ? 440 : isTablet ? 310 : 225);
+  const h = height ?? (isDesktop ? 138 : isTablet ? 104 : 86);
+  const op1 = scheme === "dark" ? 0.2 : 0.42;
+  const op2 = scheme === "dark" ? 0.16 : 0.32;
+
   return (
-    <View pointerEvents="none" style={[styles.waveWrap, { width, height }]}>
-      <Svg width={width} height={height} viewBox="0 0 240 92">
+    <View pointerEvents="none" style={[styles.waveWrap, { width: w, height: h }]}>
+      <Svg width={w} height={h} viewBox="0 0 240 92" preserveAspectRatio="none">
         <Defs>
           <LinearGradient id="aquaRibbonA" x1="0" y1="0.2" x2="1" y2="0.8">
             <Stop offset="0%" stopColor="#6EE7D8" stopOpacity={0} />
@@ -97,12 +104,13 @@ const styles = StyleSheet.create({
   logoRow: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 8,
+    gap: 10,
   },
   waveWrap: {
     position: "absolute",
     top: 0,
     right: 0,
     overflow: "hidden",
+    zIndex: 0,
   },
 });
