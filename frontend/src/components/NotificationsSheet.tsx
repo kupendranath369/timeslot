@@ -44,7 +44,7 @@ export function NotificationBell() {
       >
         <Ionicons name="notifications-outline" size={20} color={colors.onSurface} />
         {unread > 0 && (
-          <View style={[styles.badge, { backgroundColor: colors.saffron }]}>
+          <View style={[styles.badge, { backgroundColor: colors.brandPrimary }]}>
             <T variant="caption" color="#FFFFFF" style={{ fontSize: 10, lineHeight: 12 }}>
               {unread > 9 ? "9+" : unread}
             </T>
@@ -82,8 +82,8 @@ export function NotificationBell() {
                 style={[
                   styles.item,
                   {
-                    backgroundColor: n.read ? colors.surfaceSecondary : colors.brandTertiary,
-                    borderColor: colors.border,
+                    backgroundColor: n.read ? colors.surfaceSecondary : colors.infoPanel,
+                    borderColor: n.read ? colors.border : colors.brandPrimary,
                   },
                 ]}
               >

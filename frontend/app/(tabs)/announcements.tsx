@@ -6,6 +6,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { api } from "@/src/api";
 import { useAuth } from "@/src/auth";
+import { AquaWave, ClockInLogo } from "@/src/components/BrandMark";
 import { NotificationBell } from "@/src/components/NotificationsSheet";
 import { Button, Card, EmptyState, Field, Skeleton, StatusBadge, T } from "@/src/components/ui";
 import { fmtDate } from "@/src/format";
@@ -47,12 +48,15 @@ export default function AnnouncementsScreen() {
 
   return (
     <View style={{ flex: 1, backgroundColor: colors.surface }} testID="announcements-screen">
-      <View style={[styles.header, { paddingTop: insets.top + spacing.sm, borderBottomColor: colors.divider }]}>
-        <View style={{ flex: 1 }}>
-          <T variant="caption" color="muted">Notices &amp; Circulars</T>
+      <View style={[styles.header, { paddingTop: insets.top + spacing.sm, borderBottomColor: colors.divider, position: "relative", overflow: "hidden" }]}>
+        <AquaWave width={210} height={82} />
+        <View style={{ flex: 1, gap: 4, zIndex: 2 }}>
+          <ClockInLogo size={26} wordmarkSize={16} />
           <T variant="title">Announcements</T>
         </View>
-        <NotificationBell />
+        <View style={{ zIndex: 2 }}>
+          <NotificationBell />
+        </View>
       </View>
 
       <ScrollView
@@ -94,13 +98,13 @@ export default function AnnouncementsScreen() {
         ) : (
           <View style={{ gap: spacing.md }}>
             {items.map((a) => (
-              <Card key={a.id} style={{ gap: 6, borderWidth: 1, borderColor: colors.border }}>
+              <Card key={a.id} style={{ gap: 8, backgroundColor: colors.infoPanel, borderColor: colors.border }}>
                 <View style={styles.rowBetween}>
-                  <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flex: 1 }}>
-                    <View style={[styles.iconPill, { backgroundColor: colors.saffronSoft }]}>
-                      <Ionicons name="megaphone-outline" size={16} color={colors.saffron} />
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 10, flex: 1 }}>
+                    <View style={[styles.iconPill, { backgroundColor: colors.attendancePanel }]}>
+                      <Ionicons name="megaphone-outline" size={18} color={colors.brandPrimary} />
                     </View>
-                    <T variant="bodyMedium" style={{ flex: 1 }}>{a.title}</T>
+                    <T variant="h3" style={{ flex: 1 }}>{a.title}</T>
                   </View>
                   {!!a.tag && <StatusBadge status={a.tag} />}
                 </View>

@@ -1,120 +1,162 @@
-// Design tokens for Clock-iN. Keys match the "color" block of /app/design_guidelines.json,
-// plus attendance-status tokens. Light + dark, with an in-app override (Profile → Appearance).
+// Clock-In — Official Aqua Crystal Refined Design System Tokens
+// Matches design-reference/palette.json, design-reference/ClockInTheme.ts, and all 6 reference sheets.
 import { useMemo, useSyncExternalStore } from "react";
-import { Appearance, ImageStyle, StyleSheet, TextStyle, useColorScheme, ViewStyle } from "react-native";
+import { Appearance, ImageStyle, Platform, StyleSheet, TextStyle, useColorScheme, useWindowDimensions, ViewStyle } from "react-native";
 
 export type ColorScheme = "light" | "dark";
 
+export const aquaPalette = {
+  crystalBlue: "#2455E6",
+  crystalBlueDark: "#1B43BA",
+  aquaMint: "#DDF8F5",
+  glacierBlue: "#EDF7FF",
+  midnightNavy: "#102348",
+  jadeGreen: "#00B894",
+  jadeGreenDark: "#047857",
+  pearlWhite: "#FAFCFF",
+  pureWhite: "#FFFFFF",
+  slateGrey: "#64748B",
+  softBorder: "#E2E8F0",
+  coralRed: "#DC2626",
+  amber: "#B45309",
+  purple: "#7C3AED",
+} as const;
+
+export const clockInTheme = {
+  background: aquaPalette.pearlWhite,
+  text: aquaPalette.midnightNavy,
+  primaryAction: aquaPalette.crystalBlue,
+  onPrimaryAction: aquaPalette.pearlWhite,
+  attendancePanel: aquaPalette.aquaMint,
+  infoPanel: aquaPalette.glacierBlue,
+  successAccent: aquaPalette.jadeGreen,
+  successText: aquaPalette.midnightNavy,
+} as const;
+
 const light = {
-  surface: "#FAFBF9",
-  onSurface: "#0F2942",
-  surfaceSecondary: "#FFFFFF",
-  onSurfaceSecondary: "#0F2942",
-  surfaceTertiary: "#F1F4F2",
-  onSurfaceTertiary: "#3A4E63",
-  surfaceInverse: "#0F2942",
-  onSurfaceInverse: "#FFFFFF",
-  muted: "#6B7C8F",
+  surface: aquaPalette.pearlWhite,
+  onSurface: aquaPalette.midnightNavy,
+  surfaceSecondary: aquaPalette.pureWhite,
+  onSurfaceSecondary: aquaPalette.midnightNavy,
+  surfaceTertiary: aquaPalette.glacierBlue,
+  onSurfaceTertiary: aquaPalette.midnightNavy,
+  surfaceInverse: aquaPalette.midnightNavy,
+  onSurfaceInverse: aquaPalette.pearlWhite,
+  muted: aquaPalette.slateGrey,
 
-  brand: "#1D8A56",
-  onBrand: "#FFFFFF",
-  brandPrimary: "#1D8A56",
-  onBrandPrimary: "#FFFFFF",
-  brandSecondary: "#16804E",
-  onBrandSecondary: "#FFFFFF",
-  brandTertiary: "#E7F6EE",
-  onBrandTertiary: "#0F4C2E",
+  brand: aquaPalette.crystalBlue,
+  onBrand: aquaPalette.pearlWhite,
+  brandPrimary: aquaPalette.crystalBlue,
+  onBrandPrimary: aquaPalette.pearlWhite,
+  brandSecondary: aquaPalette.crystalBlueDark,
+  onBrandSecondary: aquaPalette.pearlWhite,
+  brandTertiary: aquaPalette.aquaMint,
+  onBrandTertiary: aquaPalette.midnightNavy,
 
-  saffron: "#E88C43",
-  saffronSoft: "#FDF1E6",
-  onSaffronSoft: "#8F4A14",
+  attendancePanel: aquaPalette.aquaMint,
+  infoPanel: aquaPalette.glacierBlue,
 
-  success: "#1D8A56",
-  onSuccess: "#FFFFFF",
-  warning: "#E88C43",
-  onWarning: "#FFFFFF",
-  error: "#DC3545",
-  onError: "#FFFFFF",
-  info: "#2563EB",
-  onInfo: "#FFFFFF",
+  saffron: aquaPalette.amber,
+  saffronSoft: "#FEF3C7",
+  onSaffronSoft: "#92400E",
 
-  border: "#E2E8E4",
+  success: aquaPalette.jadeGreen,
+  successText: aquaPalette.jadeGreenDark,
+  onSuccess: aquaPalette.pureWhite,
+  warning: aquaPalette.amber,
+  onWarning: aquaPalette.pureWhite,
+  error: aquaPalette.coralRed,
+  onError: aquaPalette.pureWhite,
+  info: aquaPalette.crystalBlue,
+  onInfo: aquaPalette.pureWhite,
+  purple: aquaPalette.purple,
+  purpleSoft: "#F3E8FF",
+
+  border: aquaPalette.softBorder,
   borderStrong: "#CBD5E1",
-  divider: "#EAEFEA",
+  divider: aquaPalette.softBorder,
 
   // attendance calendar
-  present: "#1D8A56",
-  late: "#E88C43",
-  wfh: "#0D9488",
-  absent: "#DC3545",
-  holiday: "#9333EA",
-  leave: "#2563EB",
-  // soft fills for badges
-  successSoft: "#E7F6EE",
-  warningSoft: "#FDF1E6",
-  errorSoft: "#FDECEC",
-  infoSoft: "#E8F1FF",
-  backdrop: "rgba(15,41,66,0.42)",
+  present: aquaPalette.jadeGreen,
+  late: aquaPalette.amber,
+  wfh: aquaPalette.crystalBlue,
+  absent: aquaPalette.coralRed,
+  holiday: aquaPalette.purple,
+  leave: aquaPalette.purple,
+
+  // soft fills for badges & surfaces
+  successSoft: aquaPalette.aquaMint,
+  warningSoft: "#FEF3C7",
+  errorSoft: "#FEE2E2",
+  infoSoft: aquaPalette.glacierBlue,
+  backdrop: "rgba(16, 35, 72, 0.42)",
 };
 
-export type ThemeColors = typeof light;
+export type ThemeColors = Record<keyof typeof light, string>;
 
 const dark: ThemeColors = {
-  surface: "#000000",
-  onSurface: "#F2F2F7",
-  surfaceSecondary: "#1C1C1E",
+  surface: "#0B162C",
+  onSurface: "#F1F5F9",
+  surfaceSecondary: "#122240",
   onSurfaceSecondary: "#FFFFFF",
-  surfaceTertiary: "#2C2C2E",
-  onSurfaceTertiary: "#EBEBF5",
-  surfaceInverse: "#F2F2F7",
-  onSurfaceInverse: "#1C1C1E",
-  muted: "#98989D",
+  surfaceTertiary: "#192E54",
+  onSurfaceTertiary: "#E2E8F0",
+  surfaceInverse: "#FAFCFF",
+  onSurfaceInverse: "#102348",
+  muted: "#94A3B8",
 
-  brand: "#2D6A4F",
+  brand: "#4F7BFF",
   onBrand: "#FFFFFF",
-  brandPrimary: "#2D6A4F",
+  brandPrimary: "#3B6BF2",
   onBrandPrimary: "#FFFFFF",
-  brandSecondary: "#52B788",
-  onBrandSecondary: "#000000",
-  brandTertiary: "#123C27",
-  onBrandTertiary: "#D8F3DC",
+  brandSecondary: "#60A5FA",
+  onBrandSecondary: "#0B162C",
+  brandTertiary: "#103A3A",
+  onBrandTertiary: "#A7F3D0",
 
-  saffron: "#F39C52",
-  saffronSoft: "#362211",
-  onSaffronSoft: "#F8C291",
+  attendancePanel: "#10323E",
+  infoPanel: "#14294D",
 
-  success: "#32D74B",
-  onSuccess: "#000000",
-  warning: "#FF9F0A",
-  onWarning: "#000000",
-  error: "#FF453A",
-  onError: "#000000",
-  info: "#0A84FF",
-  onInfo: "#FFFFFF",
+  saffron: "#F59E0B",
+  saffronSoft: "#3B2608",
+  onSaffronSoft: "#FDE68A",
 
-  border: "#38383A",
-  borderStrong: "#636366",
-  divider: "#38383A",
+  success: "#10B981",
+  successText: "#34D399",
+  onSuccess: "#06281E",
+  warning: "#F59E0B",
+  onWarning: "#0B162C",
+  error: "#F87171",
+  onError: "#0B162C",
+  info: "#60A5FA",
+  onInfo: "#0B162C",
+  purple: "#A78BFA",
+  purpleSoft: "#2E1A5C",
 
-  present: "#32D74B",
-  late: "#FF9F0A",
-  wfh: "#0A84FF",
-  absent: "#FF453A",
-  holiday: "#48484A",
-  leave: "#52B788",
-  successSoft: "#0F2E17",
-  warningSoft: "#33240A",
-  errorSoft: "#3A1412",
-  infoSoft: "#0B2340",
-  backdrop: "rgba(0,0,0,0.6)",
+  border: "#223659",
+  borderStrong: "#334E7B",
+  divider: "#1E3152",
+
+  present: "#10B981",
+  late: "#F59E0B",
+  wfh: "#60A5FA",
+  absent: "#F87171",
+  holiday: "#A78BFA",
+  leave: "#A78BFA",
+
+  successSoft: "#0E362D",
+  warningSoft: "#3B2608",
+  errorSoft: "#3F151A",
+  infoSoft: "#14294D",
+  backdrop: "rgba(5, 11, 24, 0.68)",
 };
 
 export const defaultScheme = "light" satisfies ColorScheme;
 
 export const themes: { light: ThemeColors; dark: ThemeColors } = { light, dark };
 
-// In-app override. null = follow device.
-let preference: ColorScheme | null = null;
+// Default to bright Aqua Crystal light theme unless user explicitly chooses dark
+let preference: ColorScheme | null = "light";
 const listeners = new Set<() => void>();
 
 export function setColorScheme(scheme: ColorScheme | null) {
@@ -145,6 +187,17 @@ export function useTheme(): { scheme: ColorScheme; colors: ThemeColors } {
   return { scheme, colors: themes[scheme] };
 }
 
+export function useBreakpoint() {
+  const { width, height } = useWindowDimensions();
+  return {
+    width,
+    height,
+    isMobile: width < 768,
+    isTablet: width >= 768 && width < 1100,
+    isDesktop: width >= 1100,
+  };
+}
+
 type NamedStyleMap = Record<string, ViewStyle | TextStyle | ImageStyle>;
 
 export function makeStyles<T extends NamedStyleMap>(
@@ -157,7 +210,29 @@ export function makeStyles<T extends NamedStyleMap>(
 }
 
 export const spacing = { xs: 4, sm: 8, md: 12, lg: 16, xl: 24, xxl: 32, xxxl: 48 };
-export const radius = { sm: 6, md: 12, lg: 20, pill: 999 };
+export const radius = { sm: 8, md: 12, lg: 16, xl: 20, pill: 999 };
+export const shadows = {
+  card: Platform.select<ViewStyle>({
+    web: { boxShadow: "0 2px 10px rgba(16, 35, 72, 0.04)" } as any,
+    default: {
+      shadowColor: "#102348",
+      shadowOpacity: 0.05,
+      shadowRadius: 8,
+      shadowOffset: { width: 0, height: 2 },
+      elevation: 1,
+    },
+  })!,
+  elevated: Platform.select<ViewStyle>({
+    web: { boxShadow: "0 8px 28px rgba(16, 35, 72, 0.10)" } as any,
+    default: {
+      shadowColor: "#102348",
+      shadowOpacity: 0.1,
+      shadowRadius: 16,
+      shadowOffset: { width: 0, height: 6 },
+      elevation: 4,
+    },
+  })!,
+};
 export const font = {
   regular: "Geist-Regular",
   medium: "Geist-Medium",

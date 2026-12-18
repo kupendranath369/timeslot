@@ -5,6 +5,7 @@ import { Pressable, ScrollView, StyleSheet, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { useAuth } from "@/src/auth";
+import { AquaWave, ClockInLogo } from "@/src/components/BrandMark";
 import { NotificationBell } from "@/src/components/NotificationsSheet";
 import { Button, Card, Field, Segmented, T } from "@/src/components/ui";
 import { setColorScheme, spacing, THEME_KEY, useTheme, useThemePreference } from "@/src/theme";
@@ -44,12 +45,15 @@ export default function AppSettingsScreen() {
 
   return (
     <View style={{ flex: 1, backgroundColor: colors.surface }} testID="app-settings-screen">
-      <View style={[styles.header, { paddingTop: insets.top + spacing.sm, borderBottomColor: colors.divider }]}>
-        <View style={{ flex: 1 }}>
-          <T variant="caption" color="muted">Preferences &amp; About</T>
+      <View style={[styles.header, { paddingTop: insets.top + spacing.sm, borderBottomColor: colors.divider, position: "relative", overflow: "hidden" }]}>
+        <AquaWave width={210} height={82} />
+        <View style={{ flex: 1, gap: 4, zIndex: 2 }}>
+          <ClockInLogo size={26} wordmarkSize={16} />
           <T variant="title">App Settings</T>
         </View>
-        <NotificationBell />
+        <View style={{ zIndex: 2 }}>
+          <NotificationBell />
+        </View>
       </View>
 
       <ScrollView

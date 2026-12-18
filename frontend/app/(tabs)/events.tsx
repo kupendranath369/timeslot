@@ -5,6 +5,7 @@ import { RefreshControl, ScrollView, StyleSheet, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { api } from "@/src/api";
+import { AquaWave, ClockInLogo } from "@/src/components/BrandMark";
 import { NotificationBell } from "@/src/components/NotificationsSheet";
 import { Card, EmptyState, Skeleton, StatusBadge, T } from "@/src/components/ui";
 import { fmtDate } from "@/src/format";
@@ -28,15 +29,24 @@ export default function EventsScreen() {
   const upcomingHolidays = (holidaysQ.data ?? []).filter((h) => h.date >= today);
   const pastHolidays = (holidaysQ.data ?? []).filter((h) => h.date < today);
   const eventAnns = (annsQ.data ?? []).filter((a) => (a.tag || "").toLowerCase() === "event");
+  const schedQ = useQuery({
+    queryKey: ["my-weekly-shift"],
+    queryFn: () => api<any>("/rosters/schedule?period=weekly"),
+  });
+  const weekDays = Array.from({ length: 5 }, (_, i) => dayjs().startOf("week").add(i + 1, "day"));
+  const todayShift = (schedQ.data?.days ?? []).find((d: any) => d.date === today) ?? (schedQ.data?.days ?? [])[0];
 
   return (
     <View style={{ flex: 1, backgroundColor: colors.surface }} testID="events-screen">
-      <View style={[styles.header, { paddingTop: insets.top + spacing.sm, borderBottomColor: colors.divider }]}>
-        <View style={{ flex: 1 }}>
-          <T variant="caption" color="muted">Calendar &amp; Campus Schedule</T>
-          <T variant="title">Events</T>
+      <View style={[styles.header, { paddingTop: insets.top + spacing.sm, borderBottomColor: colors.divider, position: "relative", overflow: "hidden" }]}>
+        <AquaWave width={210} height={82} />
+        <View style={{ flex: 1, gap: 4, zIndex: 2 }}>
+          <ClockInLogo size={26} wordmarkSize={16} />
+          <T variant="title">Shifts &amp; Holidays</T>
         </View>
-        <NotificationBell />
+        <View style={{ zIndex: 2 }}>
+          <NotificationBell />
+        </View>
       </View>
 
       <ScrollView
@@ -54,10 +64,54 @@ export default function EventsScreen() {
             onRefresh={() => {
               holidaysQ.refetch();
               annsQ.refetch();
+              schedQ.refetch();
             }}
           />
         }
       >
+        {/* Weekly Shift Day-Strip & Glacier Blue Shift Card matching 03-Shifts-Holidays-Announcements.png */}
+        <View style={{ gap: spacing.md }}>
+          <T variant="h3">My shifts</T>
+          <View style={{ flexDirection: "row", gap: spacing.xs }}>
+            {weekDays.map((d) => {
+              const isToday = d.format("YYYY-MM-DD") === today;
+              return (
+                <View
+                  key={d.format("YYYY-MM-DD")}
+                  style={{
+                    flex: 1,
+                    alignItems: "center",
+                    paddingVertical: 10,
+                    borderRadius: radius.md,
+                    backgroundColor: isToday ? colors.brandPrimary : colors.surfaceSecondary,
+                    borderWidth: 1,
+                    borderColor: isToday ? colors.brandPrimary : colors.border,
+                  }}
+                >
+                  <T variant="caption" color={isToday ? colors.onBrandPrimary : "muted"}>
+                    {d.format("ddd")}
+                  </T>
+                  <T variant="h3" color={isToday ? colors.onBrandPrimary : "onSurface"}>
+                    {d.format("DD")}
+                  </T>
+                </View>
+              );
+            })}
+          </View>
+          <Card style={{ flexDirection: "row", alignItems: "center", gap: spacing.md, backgroundColor: colors.infoPanel, borderColor: colors.border }}>
+            <View style={{ width: 42, height: 42, borderRadius: 12, backgroundColor: colors.surfaceSecondary, alignItems: "center", justifyContent: "center" }}>
+              <Ionicons name="calendar-outline" size={22} color={colors.brandPrimary} />
+            </View>
+            <View style={{ flex: 1, gap: 2 }}>
+              <T variant="h3" color="onSurface">{todayShift?.shift_name ?? "General Shift"}</T>
+              <T variant="body" color="onSurface">{todayShift?.shift_start ?? "09:30"} – {todayShift?.shift_end ?? "18:30"}</T>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+                <Ionicons name="location-outline" size={14} color={colors.brandPrimary} />
+                <T variant="caption" color="muted">Main Campus</T>
+              </View>
+            </View>
+          </Card>
+        </View>
         {eventAnns.length > 0 && (
           <View style={{ gap: spacing.sm }}>
             <T variant="h3">Campus &amp; Organisation Events</T>
@@ -88,15 +142,15 @@ export default function EventsScreen() {
           ) : (
             upcomingHolidays.map((h) => (
               <Card key={h.id} style={styles.holidayRow}>
-                <View style={[styles.dateBox, { backgroundColor: colors.saffronSoft }]}>
-                  <T variant="h3" style={{ color: colors.onSaffronSoft }}>{dayjs(h.date).format("DD")}</T>
-                  <T variant="caption" style={{ color: colors.onSaffronSoft }}>{dayjs(h.date).format("MMM")}</T>
+                <View style={[styles.dateBox, { backgroundColor: colors.attendancePanel }]}>
+                  <T variant="h3" style={{ color: colors.onSurface }}>{dayjs(h.date).format("DD")}</T>
+                  <T variant="caption" style={{ color: colors.onSurface }}>{dayjs(h.date).format("MMM")}</T>
                 </View>
                 <View style={{ flex: 1 }}>
                   <T variant="bodyMedium">{h.name}</T>
                   <T variant="caption" color="muted">{dayjs(h.date).format("dddd, D MMM YYYY")}</T>
                 </View>
-                <Ionicons name="sunny-outline" size={20} color={colors.saffron} />
+                <Ionicons name="checkmark" size={20} color={colors.success} />
               </Card>
             ))
           )}

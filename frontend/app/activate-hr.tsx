@@ -1,14 +1,14 @@
 import { Ionicons } from "@react-native-vector-icons/ionicons";
 import { router, useLocalSearchParams } from "expo-router";
 import { useEffect, useState } from "react";
-import { Pressable, ScrollView, StyleSheet, View } from "react-native";
+import { Pressable, ScrollView, StyleSheet, TextInput, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { api } from "@/src/api";
 import { useAuth } from "@/src/auth";
-import { StackHeader } from "@/src/components/StackHeader";
-import { Button, Card, Field, T } from "@/src/components/ui";
-import { radius, spacing, useTheme } from "@/src/theme";
+import { AquaWave, ClockInLogo } from "@/src/components/BrandMark";
+import { Button, Card, T } from "@/src/components/ui";
+import { font, radius, spacing, useTheme } from "@/src/theme";
 import { useToast } from "@/src/toast";
 
 export default function ActivateHrAdmin() {
@@ -29,6 +29,9 @@ export default function ActivateHrAdmin() {
   const [showPw, setShowPw] = useState(false);
   const [submitError, setSubmitError] = useState("");
   const [busy, setBusy] = useState(false);
+
+  const pwValid = password.length >= 12;
+  const confirmValid = pwValid && confirmPassword === password;
 
   useEffect(() => {
     if (!rawToken) return;
@@ -80,14 +83,22 @@ export default function ActivateHrAdmin() {
 
   return (
     <View style={{ flex: 1, backgroundColor: colors.surface }} testID="activate-hr-screen">
-      <StackHeader title="Activate HR Admin Account" />
+      <AquaWave width={240} height={96} />
       <ScrollView
         contentContainerStyle={[
           styles.content,
-          { paddingBottom: insets.bottom + spacing.xl },
+          { paddingTop: insets.top + spacing.xl, paddingBottom: insets.bottom + spacing.xxl },
         ]}
         keyboardShouldPersistTaps="handled"
       >
+        <View style={{ marginBottom: spacing.lg }}>
+          <ClockInLogo size={34} wordmarkSize={20} />
+        </View>
+
+        <T variant="title" style={{ fontSize: 26, marginBottom: spacing.md }}>
+          Activate account
+        </T>
+
         {checking ? (
           <Card>
             <T variant="body" color="muted">
@@ -106,49 +117,69 @@ export default function ActivateHrAdmin() {
             <Button title="Go to Sign In" variant="secondary" onPress={() => router.replace("/login")} />
           </Card>
         ) : (
-          <Card style={{ gap: spacing.md }}>
-            <View style={[styles.orgBanner, { backgroundColor: colors.brandTertiary }]}>
-              <Ionicons name="business" size={20} color={colors.brandPrimary} />
+          <View style={{ gap: spacing.md }}>
+            {/* Glacier Blue Welcome Banner matching 06-Onboarding.png */}
+            <View style={[styles.welcomeBanner, { backgroundColor: colors.infoPanel, borderColor: colors.border }]}>
+              <View style={[styles.welcomeIcon, { backgroundColor: colors.surfaceSecondary }]}>
+                <Ionicons name="person-outline" size={22} color={colors.brandPrimary} />
+              </View>
               <View style={{ flex: 1 }}>
-                <T variant="caption" color="brandPrimary">
-                  HR ADMINISTRATOR INVITATION
+                <T variant="h3" color="onSurface">
+                  Welcome, {invite?.name?.split(" ")[0] || "HR Admin"}
                 </T>
-                <T variant="h3" color="onBrandTertiary">
-                  {invite?.org_name}
+                <T variant="caption" color="muted">
+                  HR Admin · {invite?.org_name}
                 </T>
-                <T variant="caption" color="onBrandTertiary">
-                  {invite?.name} · {invite?.masked_email} · ID: {invite?.employee_code}
+                <T variant="caption" color="muted">
+                  {invite?.masked_email} · ID: {invite?.employee_code}
                 </T>
               </View>
             </View>
 
-            <T variant="body" color="muted">
-              Create a strong password (minimum 12 characters) to activate your single-use HR Administrator invitation.
-            </T>
+            {/* Password Fields with Jade Green Checkmarks */}
+            <View style={{ gap: spacing.xs }}>
+              <T variant="label">Create password</T>
+              <View style={[styles.pwBox, { backgroundColor: colors.surfaceSecondary, borderColor: colors.border }]}>
+                <TextInput
+                  testID="activate-hr-password"
+                  value={password}
+                  onChangeText={setPassword}
+                  secureTextEntry={!showPw}
+                  placeholder="Enter a strong password"
+                  placeholderTextColor={colors.muted}
+                  style={[styles.pwInput, { color: colors.onSurface }]}
+                />
+                {pwValid && <Ionicons name="checkmark" size={20} color={colors.success} />}
+              </View>
+            </View>
 
-            <Field
-              testID="activate-hr-password"
-              label="Create Password (min 12 chars)"
-              value={password}
-              onChangeText={setPassword}
-              secureTextEntry={!showPw}
-              placeholder="Enter a strong password"
-            />
-            <Field
-              testID="activate-hr-confirm"
-              label="Confirm Password"
-              value={confirmPassword}
-              onChangeText={setConfirmPassword}
-              secureTextEntry={!showPw}
-              placeholder="Re-enter password"
-            />
+            <View style={{ gap: spacing.xs }}>
+              <T variant="label">Confirm password</T>
+              <View style={[styles.pwBox, { backgroundColor: colors.surfaceSecondary, borderColor: colors.border }]}>
+                <TextInput
+                  testID="activate-hr-confirm"
+                  value={confirmPassword}
+                  onChangeText={setConfirmPassword}
+                  secureTextEntry={!showPw}
+                  placeholder="Re-enter password"
+                  placeholderTextColor={colors.muted}
+                  style={[styles.pwInput, { color: colors.onSurface }]}
+                />
+                {confirmValid && <Ionicons name="checkmark" size={20} color={colors.success} />}
+              </View>
+            </View>
 
-            <Pressable onPress={() => setShowPw((v) => !v)} style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-              <Ionicons name={showPw ? "eye-off-outline" : "eye-outline"} size={16} color={colors.muted} />
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
               <T variant="caption" color="muted">
-                {showPw ? "Hide passwords" : "Show passwords"}
+                At least 12 characters
               </T>
-            </Pressable>
+              <Pressable onPress={() => setShowPw((v) => !v)} style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                <Ionicons name={showPw ? "eye-off-outline" : "eye-outline"} size={16} color={colors.brandPrimary} />
+                <T variant="caption" color="brandPrimary" style={{ fontFamily: font.semibold }}>
+                  {showPw ? "Hide" : "Show"}
+                </T>
+              </Pressable>
+            </View>
 
             {!!submitError && (
               <T variant="caption" color="error" testID="activate-hr-error">
@@ -158,12 +189,11 @@ export default function ActivateHrAdmin() {
 
             <Button
               testID="activate-hr-submit"
-              title="Activate HR Admin Account"
-              icon="shield-checkmark-outline"
+              title="Activate account"
               loading={busy}
               onPress={handleActivate}
             />
-          </Card>
+          </View>
         )}
       </ScrollView>
     </View>
@@ -172,16 +202,39 @@ export default function ActivateHrAdmin() {
 
 const styles = StyleSheet.create({
   content: {
-    padding: spacing.lg,
-    maxWidth: 480,
+    paddingHorizontal: spacing.xl,
+    maxWidth: 460,
     width: "100%",
     alignSelf: "center",
   },
-  orgBanner: {
+  welcomeBanner: {
     flexDirection: "row",
     alignItems: "center",
-    gap: spacing.sm,
-    padding: spacing.md,
+    gap: spacing.md,
+    padding: spacing.lg,
+    borderRadius: radius.lg,
+    borderWidth: 1,
+  },
+  welcomeIcon: {
+    width: 44,
+    height: 44,
+    borderRadius: 12,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  pwBox: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    minHeight: 50,
     borderRadius: radius.md,
+    borderWidth: 1,
+    paddingHorizontal: 14,
+  },
+  pwInput: {
+    flex: 1,
+    fontFamily: font.regular,
+    fontSize: 15,
+    paddingVertical: 10,
   },
 });

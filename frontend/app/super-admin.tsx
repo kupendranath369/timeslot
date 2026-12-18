@@ -8,9 +8,10 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { api, API_BASE, authHeaders } from "@/src/api";
 import { useAuth } from "@/src/auth";
+import { AquaWave, ClockInLogo } from "@/src/components/BrandMark";
 import { Button, Card, Field, Segmented, StatusBadge, T } from "@/src/components/ui";
 import { fmtDate } from "@/src/format";
-import { radius, spacing, useTheme } from "@/src/theme";
+import { font, radius, spacing, useTheme } from "@/src/theme";
 import { useToast } from "@/src/toast";
 
 const ORG_TYPES = ["College", "University", "School", "Company", "Hospital", "Other"] as const;
@@ -348,14 +349,13 @@ export default function SuperAdminPortal() {
 
   return (
     <View style={{ flex: 1, backgroundColor: colors.surface }} testID="super-admin-portal">
-      {/* Header */}
-      <View style={[styles.header, { paddingTop: insets.top + spacing.md, backgroundColor: colors.brandPrimary }]}>
-        <View style={{ flex: 1 }}>
-          <T variant="caption" color="#FFFFFF" style={{ opacity: 0.85 }}>
-            CLOCK-iN PLATFORM OWNER
-          </T>
-          <T variant="title" color="#FFFFFF">
-            Super Admin Portal
+      {/* Bright Aqua Crystal Platform Owner Header (matches 05-Dashboards.png) */}
+      <View style={[styles.header, { paddingTop: insets.top + spacing.md, backgroundColor: colors.surface, borderBottomWidth: 1, borderBottomColor: colors.divider, position: "relative", overflow: "hidden" }]}>
+        <AquaWave />
+        <View style={{ flex: 1, gap: 4, zIndex: 2 }}>
+          <ClockInLogo size={36} wordmarkSize={21} />
+          <T variant="title" color="onSurface" style={{ fontSize: 24 }}>
+            Super Admin
           </T>
         </View>
         <Pressable
@@ -364,10 +364,10 @@ export default function SuperAdminPortal() {
             await logout();
             router.replace("/login");
           }}
-          style={styles.logoutBtn}
+          style={[styles.logoutBtn, { backgroundColor: colors.surfaceSecondary, borderWidth: 1, borderColor: colors.border, zIndex: 2 }]}
         >
-          <Ionicons name="log-out-outline" size={18} color="#FFFFFF" />
-          <T variant="caption" color="#FFFFFF">
+          <Ionicons name="log-out-outline" size={16} color={colors.brandPrimary} />
+          <T variant="caption" color="brandPrimary" style={{ fontFamily: font.semibold }}>
             Sign out
           </T>
         </Pressable>
@@ -393,21 +393,21 @@ export default function SuperAdminPortal() {
           />
         }
       >
-        {/* Real Database-Driven KPI Grid */}
+        {/* Real Database-Driven Aqua Mint KPI Summary Strip */}
         <View style={styles.kpiGrid} testID="sa-kpi-grid">
           {[
-            { label: "Total Organisations", value: ov?.total_organisations ?? 0, icon: "business-outline", tint: colors.brandPrimary },
-            { label: "Active Organisations", value: ov?.active_organisations ?? 0, icon: "checkmark-circle-outline", tint: colors.brandPrimary },
-            { label: "Suspended", value: ov?.suspended_organisations ?? 0, icon: "pause-circle-outline", tint: colors.error },
-            { label: "Registered Employees", value: ov?.total_registered_employees ?? 0, icon: "people-outline", tint: colors.brandSecondary },
-            { label: "Pending HR Invites", value: ov?.pending_hr_invitations ?? 0, icon: "mail-unread-outline", tint: colors.brandSecondary },
+            { label: "Total Organisations", value: ov?.total_organisations ?? 0, icon: "business-outline", tint: colors.brandPrimary, bg: colors.attendancePanel },
+            { label: "Active Organisations", value: ov?.active_organisations ?? 0, icon: "checkmark-circle-outline", tint: colors.success, bg: colors.attendancePanel },
+            { label: "Suspended", value: ov?.suspended_organisations ?? 0, icon: "pause-circle-outline", tint: colors.error, bg: colors.surfaceSecondary },
+            { label: "Registered Employees", value: ov?.total_registered_employees ?? 0, icon: "people-outline", tint: colors.brandPrimary, bg: colors.infoPanel },
+            { label: "Pending HR Invites", value: ov?.pending_hr_invitations ?? 0, icon: "mail-unread-outline", tint: colors.brandPrimary, bg: colors.infoPanel },
           ].map((k) => (
-            <Card key={k.label} style={styles.kpiCard}>
+            <Card key={k.label} style={[styles.kpiCard, { backgroundColor: k.bg }]}>
               <Ionicons name={k.icon as any} size={20} color={k.tint} />
-              <T variant="display" style={{ marginTop: 4 }}>
+              <T variant="display" style={{ marginTop: 4, color: colors.brandPrimary, fontSize: 28 }}>
                 {k.value}
               </T>
-              <T variant="caption" color="muted">
+              <T variant="caption" color="onSurface" style={{ fontFamily: font.medium }}>
                 {k.label}
               </T>
             </Card>
@@ -948,31 +948,35 @@ export default function SuperAdminPortal() {
                     </View>
                   </Card>
 
-                  {/* HR Administrator Onboarding */}
+                  {/* HR Administrator Onboarding (matching 06-Onboarding.png) */}
                   <Card style={{ gap: spacing.sm }} testID="sa-hr-invite-card">
-                    <T variant="h3">Onboard HR Administrator</T>
-                    <T variant="caption" color="muted">
-                      Sends a single-use 24-hour activation link so the HR Admin can set their own password securely.
-                    </T>
+                    <T variant="h3">Invite HR admin</T>
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: spacing.md, backgroundColor: colors.attendancePanel, padding: spacing.md, borderRadius: radius.md, borderWidth: 1, borderColor: colors.border }}>
+                      <Ionicons name="business-outline" size={22} color={colors.brandPrimary} />
+                      <View style={{ width: 1, height: 22, backgroundColor: colors.border }} />
+                      <T variant="h3" color="onSurface" style={{ flex: 1 }} numberOfLines={1}>
+                        {detailOrg.name}
+                      </T>
+                    </View>
                     <View style={styles.formRow}>
                       <View style={{ flex: 1, minWidth: 180 }}>
                         <Field
                           testID="hr-invite-name"
-                          label="HR Administrator Name *"
+                          label="Name *"
                           value={hrName}
                           onChangeText={setHrName}
-                          placeholder="e.g. Meera Nair"
+                          placeholder="e.g. Anita Rao"
                         />
                       </View>
                       <View style={{ flex: 1, minWidth: 180 }}>
                         <Field
                           testID="hr-invite-email"
-                          label="Official Institutional Email *"
+                          label="Work email *"
                           value={hrEmail}
                           onChangeText={setHrEmail}
                           keyboardType="email-address"
                           autoCapitalize="none"
-                          placeholder="hr@institution.edu"
+                          placeholder="anita@institution.edu"
                         />
                       </View>
                     </View>
@@ -1005,13 +1009,15 @@ export default function SuperAdminPortal() {
                     )}
                     <Button
                       testID="hr-invite-submit"
-                      small
-                      title="Send Secure HR Invitation"
+                      title="Send invitation"
                       icon="paper-plane-outline"
                       loading={sendHrInvite.isPending}
                       disabled={detailOrg.status === "suspended"}
                       onPress={() => sendHrInvite.mutate()}
                     />
+                    <T variant="caption" color="muted" style={{ textAlign: "center" }}>
+                      Link expires in 24 hours
+                    </T>
                   </Card>
 
                   {/* HR Invitations Status List */}

@@ -7,8 +7,9 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { API_BASE, api, buildAuthorizedUrl } from "@/src/api";
 import { useAuth } from "@/src/auth";
+import { AquaWave, ClockInLogo } from "@/src/components/BrandMark";
 import { NotificationBell } from "@/src/components/NotificationsSheet";
-import { Button, Card, Field, StatusBadge, T } from "@/src/components/ui";
+import { Button, Card, ErrorCard, Field, Skeleton, StatusBadge, T } from "@/src/components/ui";
 import { fmtTime, roleLabel } from "@/src/format";
 import { radius, spacing, useTheme } from "@/src/theme";
 import { useToast } from "@/src/toast";
@@ -56,6 +57,29 @@ export default function RoleDepartmentScreen() {
     enabled: isPrincipal,
   });
 
+  const canApproveLeaves = isHod || isHr || isPrincipal;
+  const pendingLeavesQ = useQuery({
+    queryKey: ["workflow-pending-leaves", role],
+    queryFn: () => api<any[]>("/workflow/leaves/pending"),
+    enabled: canApproveLeaves,
+  });
+  const decideLeave = useMutation({
+    mutationFn: ({ id, action }: { id: string; action: "approve" | "reject" }) =>
+      api<any>(`/workflow/leaves/${id}/decide`, {
+        method: "POST",
+        body: { action, remarks: "" },
+      }),
+    onSuccess: (_res, vars) => {
+      qc.invalidateQueries({ queryKey: ["workflow-pending-leaves"] });
+      qc.invalidateQueries({ queryKey: ["hod-dash"] });
+      qc.invalidateQueries({ queryKey: ["hr-dash"] });
+      qc.invalidateQueries({ queryKey: ["principal-dash"] });
+      toast(vars.action === "approve" ? "Leave request approved" : "Leave request rejected");
+    },
+    onError: (e: any) => toast(e?.message ?? "Could not process leave decision", "error"),
+  });
+  const pendingLeaves = pendingLeavesQ.data ?? [];
+
   const postDeptAnn = useMutation({
     mutationFn: () =>
       api("/hod/announcements", { method: "POST", body: { title: annTitle, body: annBody } }),
@@ -86,12 +110,16 @@ export default function RoleDepartmentScreen() {
 
   return (
     <View style={{ flex: 1, backgroundColor: colors.surface }} testID="role-department-screen">
-      <View style={[styles.header, { paddingTop: insets.top + spacing.sm, borderBottomColor: colors.divider }]}>
-        <View style={{ flex: 1 }}>
-          <T variant="caption" color="muted">{roleLabel[role]}</T>
+      <View style={[styles.header, { paddingTop: insets.top + spacing.sm, borderBottomColor: colors.divider, position: "relative", overflow: "hidden" }]}>
+        <AquaWave />
+        <View style={{ flex: 1, gap: 4, zIndex: 2 }}>
+          <ClockInLogo size={34} wordmarkSize={20} />
           <T variant="title">{title}</T>
+          <T variant="caption" color="muted">{roleLabel[role]}</T>
         </View>
-        <NotificationBell />
+        <View style={{ zIndex: 2 }}>
+          <NotificationBell />
+        </View>
       </View>
 
       <ScrollView
@@ -114,26 +142,93 @@ export default function RoleDepartmentScreen() {
           />
         }
       >
+        {/* Loading & Error states */}
+        {((isHod && hodQ.isLoading) || (isHr && hrQ.isLoading) || (isPrincipal && principalQ.isLoading)) && (
+          <View style={{ gap: spacing.md }}>
+            <Skeleton h={130} r={radius.lg} />
+            <Skeleton h={90} r={radius.lg} />
+            <Skeleton h={180} r={radius.lg} />
+          </View>
+        )}
+        {((isHod && hodQ.isError) || (isHr && hrQ.isError) || (isPrincipal && principalQ.isError)) && (
+          <ErrorCard
+            message="Could not load dashboard metrics"
+            onRetry={() => {
+              if (isHod) hodQ.refetch();
+              if (isHr) hrQ.refetch();
+              if (isPrincipal) principalQ.refetch();
+            }}
+          />
+        )}
+
+        {/* Pending Leave Approvals for HOD, Principal, and HR Admin */}
+        {canApproveLeaves && pendingLeaves.length > 0 && (
+          <Card style={{ gap: spacing.sm, backgroundColor: colors.infoPanel, borderColor: colors.border }} testID="dept-pending-leaves">
+            <T variant="h3">Pending leave requests ({pendingLeaves.length})</T>
+            {pendingLeaves.map((lv: any) => (
+              <View key={lv.id} style={[styles.empRow, { borderBottomColor: colors.divider, flexDirection: "column", alignItems: "stretch", gap: spacing.xs }]}>
+                <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: spacing.sm }}>
+                  <View style={{ flex: 1 }}>
+                    <T variant="bodyMedium">
+                      {lv.employee?.name ?? "Employee"} {lv.employee?.employee_code ? `(${lv.employee.employee_code})` : ""}
+                    </T>
+                    <T variant="caption" color="muted">
+                      {lv.employee?.department ?? lv.department ?? ""} · {lv.leave_type} · {lv.from_date}
+                      {lv.to_date && lv.to_date !== lv.from_date ? ` → ${lv.to_date}` : ""} ({lv.days}d)
+                    </T>
+                  </View>
+                  <StatusBadge status={lv.status} />
+                </View>
+                {!!lv.reason && <T variant="caption" color="onSurfaceTertiary">{lv.reason}</T>}
+                <View style={{ flexDirection: "row", gap: spacing.sm, marginTop: 4 }}>
+                  <View style={{ flex: 1 }}>
+                    <Button
+                      small
+                      title="Approve"
+                      icon="checkmark-circle-outline"
+                      loading={decideLeave.isPending}
+                      onPress={() => decideLeave.mutate({ id: lv.id, action: "approve" })}
+                      testID={`dept-approve-leave-${lv.id}`}
+                    />
+                  </View>
+                  <View style={{ flex: 1 }}>
+                    <Button
+                      small
+                      variant="danger"
+                      title="Reject"
+                      icon="close-circle-outline"
+                      loading={decideLeave.isPending}
+                      onPress={() => decideLeave.mutate({ id: lv.id, action: "reject" })}
+                      testID={`dept-reject-leave-${lv.id}`}
+                    />
+                  </View>
+                </View>
+              </View>
+            ))}
+          </Card>
+        )}
+
         {/* ======================== HOD VIEW ======================== */}
         {isHod && hodQ.data && (
           <>
-            <Card style={{ gap: spacing.sm }}>
-              <T variant="h3">{hodQ.data.department} Department</T>
-              <View style={styles.kpiRow}>
-                {[
-                  ["Total", hodQ.data.total_employees, colors.onSurface],
-                  ["Present", hodQ.data.present, colors.brandPrimary],
-                  ["Absent", hodQ.data.absent, colors.error],
-                  ["Leave", hodQ.data.on_leave, colors.info],
-                  ["On Duty", hodQ.data.on_duty ?? 0, colors.brandSecondary],
-                  ["Late", hodQ.data.late_arrivals, colors.warning],
-                  ["Attendance", `${hodQ.data.attendance_percentage}%`, colors.brandPrimary],
-                ].map(([lbl, val, tint]) => (
-                  <View key={lbl as string} style={[styles.kpiBox, { backgroundColor: colors.surfaceTertiary }]}>
-                    <T variant="h3" style={{ color: tint as string }}>{val}</T>
-                    <T variant="caption" color="muted">{lbl}</T>
-                  </View>
-                ))}
+            {/* Aqua Mint Team Today 3-Column Summary Banner matching 05-Dashboards.png */}
+            <Card style={{ gap: spacing.md, backgroundColor: colors.attendancePanel, borderColor: colors.border }}>
+              <T variant="h3" color="onSurface">Team today · {hodQ.data.department}</T>
+              <View style={{ flexDirection: "row", alignItems: "center" }}>
+                <View style={{ flex: 1, alignItems: "center" }}>
+                  <T variant="display" style={{ color: colors.brandPrimary, fontSize: 30 }}>{hodQ.data.total_employees ?? 0}</T>
+                  <T variant="caption" color="onSurface">Staff</T>
+                </View>
+                <View style={{ width: 1, height: 38, backgroundColor: colors.border }} />
+                <View style={{ flex: 1, alignItems: "center" }}>
+                  <T variant="display" style={{ color: colors.brandPrimary, fontSize: 30 }}>{hodQ.data.present ?? 0}</T>
+                  <T variant="caption" color="onSurface">Present</T>
+                </View>
+                <View style={{ width: 1, height: 38, backgroundColor: colors.border }} />
+                <View style={{ flex: 1, alignItems: "center" }}>
+                  <T variant="display" style={{ color: colors.brandPrimary, fontSize: 30 }}>{hodQ.data.on_leave ?? 0}</T>
+                  <T variant="caption" color="onSurface">On leave</T>
+                </View>
               </View>
               <View style={{ flexDirection: "row", flexWrap: "wrap", gap: spacing.xs }}>
                 <Button small variant="secondary" title="Export Dept CSV" icon="download-outline" onPress={() => openExport("monthly", "csv")} />
@@ -202,45 +297,83 @@ export default function RoleDepartmentScreen() {
         {/* ======================== HR / ORG ADMIN VIEW ======================== */}
         {isHr && hrQ.data && (
           <>
-            <Card style={{ gap: spacing.md }}>
+            {/* Glacier Blue Headcount Banner matching 05-Dashboards.png */}
+            <Card style={{ gap: spacing.md, backgroundColor: colors.infoPanel, borderColor: colors.border }}>
               <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: spacing.sm }}>
-                <View>
-                  <T variant="h3">{hrQ.data.organisation?.name}</T>
-                  <T variant="caption" color="muted">
-                    {hrQ.data.total_employees} Employees · {hrQ.data.total_departments} Departments
+                <View style={{ flexDirection: "row", alignItems: "baseline", gap: spacing.sm }}>
+                  <T variant="display" style={{ color: colors.brandPrimary, fontSize: 36 }}>
+                    {hrQ.data.total_employees ?? 0}
                   </T>
+                  <T variant="h3" color="onSurface">Employees</T>
                 </View>
                 <Button small title="Open Full Web Admin Portal" icon="open-outline" onPress={() => router.push("/org-admin")} />
               </View>
-              <View style={styles.kpiRow}>
-                {[
-                  ["Present", hrQ.data.today?.present ?? 0, colors.brandPrimary],
-                  ["Absent", hrQ.data.today?.absent ?? 0, colors.error],
-                  ["Late", hrQ.data.today?.late ?? 0, colors.warning],
-                  ["On Leave", hrQ.data.today?.on_leave ?? 0, colors.info],
-                  ["On Duty", hrQ.data.today?.on_duty ?? 0, colors.brandSecondary],
-                  ["Attendance", `${hrQ.data.today?.attendance_percentage ?? 0}%`, colors.brandPrimary],
-                ].map(([lbl, val, tint]) => (
-                  <View key={lbl as string} style={[styles.kpiBox, { backgroundColor: colors.surfaceTertiary }]}>
-                    <T variant="h3" style={{ color: tint as string }}>{val}</T>
-                    <T variant="caption" color="muted">{lbl}</T>
-                  </View>
-                ))}
+              <View style={{ flexDirection: "row", alignItems: "center" }}>
+                <View style={{ flex: 1, alignItems: "center" }}>
+                  <T variant="h2" style={{ color: colors.brandPrimary }}>{hrQ.data.today?.present ?? 0}</T>
+                  <T variant="caption" color="onSurface">Present</T>
+                </View>
+                <View style={{ width: 1, height: 32, backgroundColor: colors.border }} />
+                <View style={{ flex: 1, alignItems: "center" }}>
+                  <T variant="h2" style={{ color: colors.brandPrimary }}>{hrQ.data.today?.on_leave ?? 0}</T>
+                  <T variant="caption" color="onSurface">On leave</T>
+                </View>
+                <View style={{ width: 1, height: 32, backgroundColor: colors.border }} />
+                <View style={{ flex: 1, alignItems: "center" }}>
+                  <T variant="h2" style={{ color: colors.brandPrimary }}>{hrQ.data.today?.absent ?? 0}</T>
+                  <T variant="caption" color="onSurface">Absent</T>
+                </View>
               </View>
             </Card>
 
-            {/* Department-wise Comparison */}
+            {/* 3-Tile Quick Actions matching 05-Dashboards.png */}
+            <View style={{ gap: spacing.sm }}>
+              <T variant="h3">Quick actions</T>
+              <View style={{ flexDirection: "row", gap: spacing.sm }}>
+                {[
+                  { label: "Add employee", icon: "person-add-outline" },
+                  { label: "Shifts", icon: "calendar-outline" },
+                  { label: "Payroll", icon: "layers-outline" },
+                ].map((qa) => (
+                  <Pressable
+                    key={qa.label}
+                    onPress={() => router.push("/org-admin")}
+                    style={({ pressed }) => ({
+                      flex: 1,
+                      backgroundColor: colors.surfaceSecondary,
+                      borderColor: colors.border,
+                      borderWidth: 1,
+                      borderRadius: radius.md,
+                      paddingVertical: spacing.md,
+                      paddingHorizontal: spacing.xs,
+                      alignItems: "center",
+                      gap: 6,
+                      opacity: pressed ? 0.8 : 1,
+                    })}
+                  >
+                    <Ionicons name={qa.icon as any} size={22} color={colors.onSurface} />
+                    <T variant="caption" color="onSurface" style={{ textAlign: "center" }}>{qa.label}</T>
+                  </Pressable>
+                ))}
+              </View>
+            </View>
+
+            {/* Departments List with Aqua Mint Icon Tiles matching 05-Dashboards.png */}
             <Card style={{ gap: spacing.sm }}>
-              <T variant="h3">Department-wise Attendance Comparison</T>
+              <T variant="h3">Departments</T>
               {(hrQ.data.department_comparison ?? []).map((d: any) => (
                 <View key={d.department} style={[styles.empRow, { borderBottomColor: colors.divider }]}>
+                  <View style={{ width: 38, height: 38, borderRadius: 10, backgroundColor: colors.attendancePanel, alignItems: "center", justifyContent: "center" }}>
+                    <Ionicons name="people-outline" size={18} color={colors.onSurface} />
+                  </View>
                   <View style={{ flex: 1 }}>
                     <T variant="bodyMedium">{d.department}</T>
                     <T variant="caption" color="muted">
-                      Present {d.present}/{d.total} · Absent {d.absent} · Late {d.late} · Leave {d.on_leave}
+                      Present {d.present}/{d.total} · Absent {d.absent} · Leave {d.on_leave}
                     </T>
                   </View>
-                  <T variant="h3" style={{ color: colors.brandPrimary }}>{d.attendance_percentage}%</T>
+                  <T variant="bodyMedium" style={{ color: colors.brandPrimary }}>{d.attendance_percentage}%</T>
+                  <Ionicons name="chevron-forward" size={16} color={colors.muted} />
                 </View>
               ))}
             </Card>

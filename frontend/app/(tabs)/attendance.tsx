@@ -28,15 +28,15 @@ import { radius, spacing, useTheme } from "@/src/theme";
 import { useDashboard } from "@/src/hooks";
 
 const STATUS_COLORS: Record<string, string> = {
-  present: "#16A34A", // Green
-  absent: "#DC2626", // Red
-  late: "#D97706", // Amber
-  half_day: "#EA580C", // Orange
-  leave: "#2563EB", // Blue
+  present: "#00B894", // Jade Green
+  absent: "#DC2626", // Coral Red
+  late: "#B45309", // Amber
+  half_day: "#D97706", // Amber Dark
+  leave: "#7C3AED", // Purple
   holiday: "#7C3AED", // Purple
-  weekly_off: "#6B7280", // Grey
-  on_duty: "#0D9488", // Teal
-  wfh: "#0D9488", // Teal
+  weekly_off: "#64748B", // Slate Grey
+  on_duty: "#2455E6", // Crystal Blue
+  wfh: "#2455E6", // Crystal Blue
   pending_verification: "#94A3B8", // Neutral
 };
 
@@ -110,6 +110,9 @@ export default function Attendance() {
           padding: spacing.lg,
           gap: spacing.lg,
           paddingBottom: bottomChrome + spacing.xl,
+          maxWidth: 880,
+          width: "100%",
+          alignSelf: "center",
         }}
         refreshControl={
           <RefreshControl
@@ -122,6 +125,32 @@ export default function Attendance() {
           />
         }
       >
+        {/* Monthly Attendance Summary matching 02-Attendance-Leave-Payslips.png */}
+        {q.data && (
+          <View style={{ flexDirection: "row", alignItems: "flex-end", paddingVertical: spacing.xs }} testID="attendance-hero-summary">
+            <View style={{ flex: 1.4, gap: 2 }}>
+              <T variant="display" style={{ color: colors.brandPrimary, fontSize: 42, lineHeight: 46 }}>
+                {q.data.counts?.present ?? 0}
+              </T>
+              <T variant="bodyMedium" color="onSurface">Days present</T>
+            </View>
+            <View style={{ width: 1, height: 48, backgroundColor: colors.divider, marginHorizontal: spacing.md }} />
+            <View style={{ flex: 1, gap: 2 }}>
+              <T variant="title" style={{ color: colors.brandPrimary, fontSize: 28 }}>
+                {q.data.counts?.leave ?? 0}
+              </T>
+              <T variant="body" color="onSurface">Leave</T>
+            </View>
+            <View style={{ width: 1, height: 48, backgroundColor: colors.divider, marginHorizontal: spacing.md }} />
+            <View style={{ flex: 1, gap: 2 }}>
+              <T variant="title" style={{ color: colors.brandPrimary, fontSize: 28 }}>
+                {q.data.counts?.absent ?? 0}
+              </T>
+              <T variant="body" color="onSurface">Absent</T>
+            </View>
+          </View>
+        )}
+
         <Card style={{ gap: spacing.md }} testID="attendance-calendar-card">
           <MonthNav
             month={month}
@@ -269,6 +298,7 @@ export default function Attendance() {
             </View>
           ) : q.data?.logs.length ? (
             <View style={{ gap: spacing.sm }}>
+              <T variant="h3">Recent punches</T>
               {q.data.logs.map((l: any) => (
                 <Card
                   key={l.id ?? l.date}
@@ -276,26 +306,41 @@ export default function Attendance() {
                   testID={`attendance-log-${l.date}`}
                 >
                   <View
-                    style={[
-                      styles.bar,
-                      {
-                        backgroundColor:
-                          (colors as any)[l.status] ?? colors.muted,
-                      },
-                    ]}
-                  />
-                  <View style={{ flex: 1, gap: 2 }}>
-                    <T variant="bodyMedium">{fmtDay(l.date)}</T>
-                    <T variant="caption">
-                      {fmtTime(l.punch_in)} →{" "}
-                      {l.punch_out ? fmtTime(l.punch_out) : "in progress"}
-                      {l.regularized ? " · regularized" : ""}
+                    style={{
+                      width: 48,
+                      height: 48,
+                      borderRadius: radius.md,
+                      backgroundColor: colors.attendancePanel,
+                      alignItems: "center",
+                      justifyContent: "center",
+                    }}
+                  >
+                    <T variant="h3" color="onSurface" style={{ lineHeight: 18 }}>
+                      {dayjs(l.date).format("DD")}
+                    </T>
+                    <T variant="caption" color="onSurface" style={{ fontSize: 11, lineHeight: 13 }}>
+                      {dayjs(l.date).format("MMM")}
                     </T>
                   </View>
+                  <View style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: spacing.md }}>
+                    <View style={{ flex: 1 }}>
+                      <T variant="caption" color="muted">In</T>
+                      <T variant="bodyMedium" color="onSurface">{fmtTime(l.punch_in)}</T>
+                    </View>
+                    <View style={{ width: 1, height: 28, backgroundColor: colors.divider }} />
+                    <View style={{ flex: 1 }}>
+                      <T variant="caption" color="muted">Out</T>
+                      <T variant="bodyMedium" color="onSurface">{l.punch_out ? fmtTime(l.punch_out) : "On shift"}</T>
+                    </View>
+                  </View>
                   <View style={{ alignItems: "flex-end", gap: 2 }}>
-                    <T variant="mono">{fmtHours(l.hours)}</T>
-                    <T variant="caption" color={l.status}>
-                      {l.status.toUpperCase()}
+                    <Ionicons
+                      name={l.status === "absent" ? "close-circle-outline" : "checkmark"}
+                      size={20}
+                      color={l.status === "absent" ? colors.error : colors.success}
+                    />
+                    <T variant="caption" color="muted" style={{ fontSize: 10 }}>
+                      {fmtHours(l.hours)}
                     </T>
                   </View>
                 </Card>
