@@ -336,7 +336,7 @@ export default function Home() {
               )}
             </Animated.View>
 
-            {/* Quick Actions 4-Column Bar matching 01-Punch.png */}
+            {/* Quick Actions Row 1: Leave | Payslips | Shifts | Holidays */}
             <Animated.View entering={FadeInDown.delay(60).duration(220)} style={[styles.quickStrip, { borderBottomColor: colors.divider }]}>
               {PRIMARY_ACTIONS.map((t, idx) => (
                 <Pressable
@@ -349,31 +349,32 @@ export default function Home() {
                   ]}
                 >
                   <Ionicons name={t.icon as any} size={24} color={colors.brandPrimary} />
-                  <T variant="caption" color="onSurface" style={{ fontFamily: font.medium, fontSize: 13 }}>
+                  <T variant="caption" color="onSurface" style={{ fontFamily: font.medium, fontSize: 13 }} numberOfLines={1}>
                     {t.label}
                   </T>
                 </Pressable>
               ))}
             </Animated.View>
 
-            {/* Secondary Employee Services Strip */}
-            <View style={styles.moreRow}>
-              {MORE_SERVICES.map((t) => (
+            {/* Quick Actions Row 2 (identical style): Regularise | Performance | Workplace | Academic */}
+            <Animated.View entering={FadeInDown.delay(80).duration(220)} style={[styles.quickStrip, { borderBottomColor: colors.divider, marginTop: -spacing.sm }]}>
+              {MORE_SERVICES.map((t, idx) => (
                 <Pressable
                   key={t.label}
                   onPress={t.onPress}
                   style={({ pressed }) => [
-                    styles.moreChip,
-                    { backgroundColor: colors.infoPanel, borderColor: colors.border, opacity: pressed ? 0.75 : 1 },
+                    styles.quickItem,
+                    idx < MORE_SERVICES.length - 1 && { borderRightWidth: 1, borderRightColor: colors.divider },
+                    { opacity: pressed ? 0.72 : 1 },
                   ]}
                 >
-                  <Ionicons name={t.icon as any} size={15} color={colors.brandPrimary} />
-                  <T variant="caption" color="onSurface" style={{ fontFamily: font.semibold }}>
+                  <Ionicons name={t.icon as any} size={24} color={colors.brandPrimary} />
+                  <T variant="caption" color="onSurface" style={{ fontFamily: font.medium, fontSize: 13 }} numberOfLines={1}>
                     {t.label}
                   </T>
                 </Pressable>
               ))}
-            </View>
+            </Animated.View>
 
             {/* My Day Timeline (matching 01-Punch.png) */}
             <Animated.View entering={FadeInDown.delay(90).duration(220)} style={{ gap: spacing.sm }} testID="my-day-section">
