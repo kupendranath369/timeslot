@@ -298,6 +298,7 @@ export default function Attendance() {
             </View>
           ) : q.data?.logs.length ? (
             <View style={{ gap: spacing.sm }}>
+              <T variant="h3">Recent punches</T>
               {q.data.logs.map((l: any) => (
                 <Card
                   key={l.id ?? l.date}
@@ -305,26 +306,41 @@ export default function Attendance() {
                   testID={`attendance-log-${l.date}`}
                 >
                   <View
-                    style={[
-                      styles.bar,
-                      {
-                        backgroundColor:
-                          (colors as any)[l.status] ?? colors.muted,
-                      },
-                    ]}
-                  />
-                  <View style={{ flex: 1, gap: 2 }}>
-                    <T variant="bodyMedium">{fmtDay(l.date)}</T>
-                    <T variant="caption">
-                      {fmtTime(l.punch_in)} →{" "}
-                      {l.punch_out ? fmtTime(l.punch_out) : "in progress"}
-                      {l.regularized ? " · regularized" : ""}
+                    style={{
+                      width: 48,
+                      height: 48,
+                      borderRadius: radius.md,
+                      backgroundColor: colors.attendancePanel,
+                      alignItems: "center",
+                      justifyContent: "center",
+                    }}
+                  >
+                    <T variant="h3" color="onSurface" style={{ lineHeight: 18 }}>
+                      {dayjs(l.date).format("DD")}
+                    </T>
+                    <T variant="caption" color="onSurface" style={{ fontSize: 11, lineHeight: 13 }}>
+                      {dayjs(l.date).format("MMM")}
                     </T>
                   </View>
+                  <View style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: spacing.md }}>
+                    <View style={{ flex: 1 }}>
+                      <T variant="caption" color="muted">In</T>
+                      <T variant="bodyMedium" color="onSurface">{fmtTime(l.punch_in)}</T>
+                    </View>
+                    <View style={{ width: 1, height: 28, backgroundColor: colors.divider }} />
+                    <View style={{ flex: 1 }}>
+                      <T variant="caption" color="muted">Out</T>
+                      <T variant="bodyMedium" color="onSurface">{l.punch_out ? fmtTime(l.punch_out) : "On shift"}</T>
+                    </View>
+                  </View>
                   <View style={{ alignItems: "flex-end", gap: 2 }}>
-                    <T variant="mono">{fmtHours(l.hours)}</T>
-                    <T variant="caption" color={l.status}>
-                      {l.status.toUpperCase()}
+                    <Ionicons
+                      name={l.status === "absent" ? "close-circle-outline" : "checkmark"}
+                      size={20}
+                      color={l.status === "absent" ? colors.error : colors.success}
+                    />
+                    <T variant="caption" color="muted" style={{ fontSize: 10 }}>
+                      {fmtHours(l.hours)}
                     </T>
                   </View>
                 </Card>

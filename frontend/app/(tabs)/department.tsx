@@ -297,45 +297,83 @@ export default function RoleDepartmentScreen() {
         {/* ======================== HR / ORG ADMIN VIEW ======================== */}
         {isHr && hrQ.data && (
           <>
-            <Card style={{ gap: spacing.md }}>
+            {/* Glacier Blue Headcount Banner matching 05-Dashboards.png */}
+            <Card style={{ gap: spacing.md, backgroundColor: colors.infoPanel, borderColor: colors.border }}>
               <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: spacing.sm }}>
-                <View>
-                  <T variant="h3">{hrQ.data.organisation?.name}</T>
-                  <T variant="caption" color="muted">
-                    {hrQ.data.total_employees} Employees · {hrQ.data.total_departments} Departments
+                <View style={{ flexDirection: "row", alignItems: "baseline", gap: spacing.sm }}>
+                  <T variant="display" style={{ color: colors.brandPrimary, fontSize: 36 }}>
+                    {hrQ.data.total_employees ?? 0}
                   </T>
+                  <T variant="h3" color="onSurface">Employees</T>
                 </View>
                 <Button small title="Open Full Web Admin Portal" icon="open-outline" onPress={() => router.push("/org-admin")} />
               </View>
-              <View style={styles.kpiRow}>
-                {[
-                  ["Present", hrQ.data.today?.present ?? 0, colors.brandPrimary],
-                  ["Absent", hrQ.data.today?.absent ?? 0, colors.error],
-                  ["Late", hrQ.data.today?.late ?? 0, colors.warning],
-                  ["On Leave", hrQ.data.today?.on_leave ?? 0, colors.info],
-                  ["On Duty", hrQ.data.today?.on_duty ?? 0, colors.brandSecondary],
-                  ["Attendance", `${hrQ.data.today?.attendance_percentage ?? 0}%`, colors.brandPrimary],
-                ].map(([lbl, val, tint]) => (
-                  <View key={lbl as string} style={[styles.kpiBox, { backgroundColor: colors.surfaceTertiary }]}>
-                    <T variant="h3" style={{ color: tint as string }}>{val}</T>
-                    <T variant="caption" color="muted">{lbl}</T>
-                  </View>
-                ))}
+              <View style={{ flexDirection: "row", alignItems: "center" }}>
+                <View style={{ flex: 1, alignItems: "center" }}>
+                  <T variant="h2" style={{ color: colors.brandPrimary }}>{hrQ.data.today?.present ?? 0}</T>
+                  <T variant="caption" color="onSurface">Present</T>
+                </View>
+                <View style={{ width: 1, height: 32, backgroundColor: colors.border }} />
+                <View style={{ flex: 1, alignItems: "center" }}>
+                  <T variant="h2" style={{ color: colors.brandPrimary }}>{hrQ.data.today?.on_leave ?? 0}</T>
+                  <T variant="caption" color="onSurface">On leave</T>
+                </View>
+                <View style={{ width: 1, height: 32, backgroundColor: colors.border }} />
+                <View style={{ flex: 1, alignItems: "center" }}>
+                  <T variant="h2" style={{ color: colors.brandPrimary }}>{hrQ.data.today?.absent ?? 0}</T>
+                  <T variant="caption" color="onSurface">Absent</T>
+                </View>
               </View>
             </Card>
 
-            {/* Department-wise Comparison */}
+            {/* 3-Tile Quick Actions matching 05-Dashboards.png */}
+            <View style={{ gap: spacing.sm }}>
+              <T variant="h3">Quick actions</T>
+              <View style={{ flexDirection: "row", gap: spacing.sm }}>
+                {[
+                  { label: "Add employee", icon: "person-add-outline" },
+                  { label: "Shifts", icon: "calendar-outline" },
+                  { label: "Payroll", icon: "layers-outline" },
+                ].map((qa) => (
+                  <Pressable
+                    key={qa.label}
+                    onPress={() => router.push("/org-admin")}
+                    style={({ pressed }) => ({
+                      flex: 1,
+                      backgroundColor: colors.surfaceSecondary,
+                      borderColor: colors.border,
+                      borderWidth: 1,
+                      borderRadius: radius.md,
+                      paddingVertical: spacing.md,
+                      paddingHorizontal: spacing.xs,
+                      alignItems: "center",
+                      gap: 6,
+                      opacity: pressed ? 0.8 : 1,
+                    })}
+                  >
+                    <Ionicons name={qa.icon as any} size={22} color={colors.onSurface} />
+                    <T variant="caption" color="onSurface" style={{ textAlign: "center" }}>{qa.label}</T>
+                  </Pressable>
+                ))}
+              </View>
+            </View>
+
+            {/* Departments List with Aqua Mint Icon Tiles matching 05-Dashboards.png */}
             <Card style={{ gap: spacing.sm }}>
-              <T variant="h3">Department-wise Attendance Comparison</T>
+              <T variant="h3">Departments</T>
               {(hrQ.data.department_comparison ?? []).map((d: any) => (
                 <View key={d.department} style={[styles.empRow, { borderBottomColor: colors.divider }]}>
+                  <View style={{ width: 38, height: 38, borderRadius: 10, backgroundColor: colors.attendancePanel, alignItems: "center", justifyContent: "center" }}>
+                    <Ionicons name="people-outline" size={18} color={colors.onSurface} />
+                  </View>
                   <View style={{ flex: 1 }}>
                     <T variant="bodyMedium">{d.department}</T>
                     <T variant="caption" color="muted">
-                      Present {d.present}/{d.total} · Absent {d.absent} · Late {d.late} · Leave {d.on_leave}
+                      Present {d.present}/{d.total} · Absent {d.absent} · Leave {d.on_leave}
                     </T>
                   </View>
-                  <T variant="h3" style={{ color: colors.brandPrimary }}>{d.attendance_percentage}%</T>
+                  <T variant="bodyMedium" style={{ color: colors.brandPrimary }}>{d.attendance_percentage}%</T>
+                  <Ionicons name="chevron-forward" size={16} color={colors.muted} />
                 </View>
               ))}
             </Card>
