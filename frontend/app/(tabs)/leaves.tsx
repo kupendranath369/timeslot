@@ -1,5 +1,5 @@
 import { Ionicons } from "@react-native-vector-icons/ionicons";
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import {
   Pressable,
@@ -12,9 +12,11 @@ import Animated, { FadeInDown } from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { api } from "@/src/api";
+import { useAuth } from "@/src/auth";
 import { ApplyLeaveSheet } from "@/src/components/ApplyLeaveSheet";
 import { CancelRequestButton } from "@/src/components/CancelRequestButton";
 import {
+  Button,
   Card,
   ChipRow,
   EmptyState,
@@ -27,6 +29,7 @@ import {
 import { fmtShort, leaveTypeLabel } from "@/src/format";
 import { usesNativeTabs } from "@/src/navigation";
 import { font, radius, spacing, useTheme } from "@/src/theme";
+import { useToast } from "@/src/toast";
 
 import { useDashboard } from "@/src/hooks";
 
@@ -34,16 +37,46 @@ type Filter = "all" | "pending" | "approved" | "rejected" | "cancelled";
 const ANNUAL = { casual: 12, sick: 10, earned: 18 };
 
 export default function Leaves() {
+  const { user } = useAuth();
   const { colors } = useTheme();
   const insets = useSafeAreaInsets();
+  const qc = useQueryClient();
+  const toast = useToast();
   const bottomChrome = usesNativeTabs ? insets.bottom : 0;
   const [filter, setFilter] = useState<Filter>("all");
   const [open, setOpen] = useState(false);
   const dash = useDashboard();
+  const canApprove =
+    user?.role === "hod" ||
+    user?.role === "manager" ||
+    user?.role === "principal" ||
+    user?.role === "hr_admin" ||
+    user?.role === "org_admin";
+
   const q = useQuery({
     queryKey: ["leaves"],
     queryFn: () => api<any>("/leaves"),
   });
+  const pendingApprovalsQ = useQuery({
+    queryKey: ["workflow-pending-leaves", user?.role],
+    queryFn: () => api<any[]>("/workflow/leaves/pending"),
+    enabled: canApprove,
+  });
+  const decideLeave = useMutation({
+    mutationFn: ({ id, action }: { id: string; action: "approve" | "reject" }) =>
+      api<any>(`/workflow/leaves/${id}/decide`, {
+        method: "POST",
+        body: { action, remarks: "" },
+      }),
+    onSuccess: (_res, vars) => {
+      qc.invalidateQueries({ queryKey: ["workflow-pending-leaves"] });
+      qc.invalidateQueries({ queryKey: ["leaves"] });
+      qc.invalidateQueries({ queryKey: ["dashboard"] });
+      toast(vars.action === "approve" ? "Leave request approved" : "Leave request rejected");
+    },
+    onError: (e: any) => toast(e?.message ?? "Could not update leave request", "error"),
+  });
+  const pendingApprovals = pendingApprovalsQ.data ?? [];
   const items = (q.data?.items ?? []).filter(
     (l: any) => filter === "all" || l.status === filter,
   );
@@ -92,6 +125,70 @@ export default function Leaves() {
           />
         ) : (
           <>
+            {/* Pending Leave Approvals Queue for Principal, HOD, and HR Admin */}
+            {canApprove && pendingApprovals.length > 0 && (
+              <View style={{ gap: spacing.sm }} testID="leaves-pending-approvals">
+                <View style={styles.between}>
+                  <T variant="h3">Pending approvals ({pendingApprovals.length})</T>
+                  <T variant="caption" color="brandPrimary" style={{ fontFamily: font.semibold }}>
+                    Action required
+                  </T>
+                </View>
+                {pendingApprovals.map((lv: any) => (
+                  <Card
+                    key={lv.id}
+                    style={{ gap: spacing.sm, backgroundColor: colors.infoPanel, borderColor: colors.border }}
+                    testID={`approval-leave-${lv.id}`}
+                  >
+                    <View style={styles.between}>
+                      <View style={{ flex: 1 }}>
+                        <T variant="h3" color="onSurface">
+                          {lv.employee?.name ?? "Employee"}
+                          {lv.employee?.employee_code ? ` (${lv.employee.employee_code})` : ""}
+                        </T>
+                        <T variant="caption" color="muted">
+                          {lv.employee?.department ?? lv.department ?? ""} · {leaveTypeLabel[lv.leave_type] ?? lv.leave_type} leave ·{" "}
+                          {lv.short_leave && lv.short_hours ? `${lv.short_hours}h` : `${lv.days}d`}
+                        </T>
+                      </View>
+                      <StatusBadge status={lv.status} />
+                    </View>
+                    <T variant="caption" color="onSurface">
+                      {lv.from_date === lv.to_date ? fmtShort(lv.from_date) : `${fmtShort(lv.from_date)} → ${fmtShort(lv.to_date)}`}
+                    </T>
+                    {!!lv.reason && (
+                      <T variant="body" color="onSurfaceTertiary">
+                        {lv.reason}
+                      </T>
+                    )}
+                    <View style={{ flexDirection: "row", gap: spacing.sm, marginTop: 4 }}>
+                      <View style={{ flex: 1 }}>
+                        <Button
+                          small
+                          title="Approve"
+                          icon="checkmark-circle-outline"
+                          loading={decideLeave.isPending}
+                          onPress={() => decideLeave.mutate({ id: lv.id, action: "approve" })}
+                          testID={`approve-leave-${lv.id}`}
+                        />
+                      </View>
+                      <View style={{ flex: 1 }}>
+                        <Button
+                          small
+                          variant="danger"
+                          title="Reject"
+                          icon="close-circle-outline"
+                          loading={decideLeave.isPending}
+                          onPress={() => decideLeave.mutate({ id: lv.id, action: "reject" })}
+                          testID={`reject-leave-${lv.id}`}
+                        />
+                      </View>
+                    </View>
+                  </Card>
+                ))}
+              </View>
+            )}
+
             {/* Aqua Mint Total Available Days Banner matching 02-Attendance-Leave-Payslips.png */}
             <View style={{ flexDirection: "row", alignItems: "center", gap: spacing.md, backgroundColor: colors.attendancePanel, paddingHorizontal: spacing.lg, paddingVertical: spacing.md, borderRadius: radius.lg, borderWidth: 1, borderColor: colors.border }}>
               <T variant="display" style={{ color: colors.brandPrimary, fontSize: 32 }}>

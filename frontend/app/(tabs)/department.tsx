@@ -57,6 +57,29 @@ export default function RoleDepartmentScreen() {
     enabled: isPrincipal,
   });
 
+  const canApproveLeaves = isHod || isHr || isPrincipal;
+  const pendingLeavesQ = useQuery({
+    queryKey: ["workflow-pending-leaves", role],
+    queryFn: () => api<any[]>("/workflow/leaves/pending"),
+    enabled: canApproveLeaves,
+  });
+  const decideLeave = useMutation({
+    mutationFn: ({ id, action }: { id: string; action: "approve" | "reject" }) =>
+      api<any>(`/workflow/leaves/${id}/decide`, {
+        method: "POST",
+        body: { action, remarks: "" },
+      }),
+    onSuccess: (_res, vars) => {
+      qc.invalidateQueries({ queryKey: ["workflow-pending-leaves"] });
+      qc.invalidateQueries({ queryKey: ["hod-dash"] });
+      qc.invalidateQueries({ queryKey: ["hr-dash"] });
+      qc.invalidateQueries({ queryKey: ["principal-dash"] });
+      toast(vars.action === "approve" ? "Leave request approved" : "Leave request rejected");
+    },
+    onError: (e: any) => toast(e?.message ?? "Could not process leave decision", "error"),
+  });
+  const pendingLeaves = pendingLeavesQ.data ?? [];
+
   const postDeptAnn = useMutation({
     mutationFn: () =>
       api("/hod/announcements", { method: "POST", body: { title: annTitle, body: annBody } }),
@@ -136,6 +159,53 @@ export default function RoleDepartmentScreen() {
               if (isPrincipal) principalQ.refetch();
             }}
           />
+        )}
+
+        {/* Pending Leave Approvals for HOD, Principal, and HR Admin */}
+        {canApproveLeaves && pendingLeaves.length > 0 && (
+          <Card style={{ gap: spacing.sm, backgroundColor: colors.infoPanel, borderColor: colors.border }} testID="dept-pending-leaves">
+            <T variant="h3">Pending leave requests ({pendingLeaves.length})</T>
+            {pendingLeaves.map((lv: any) => (
+              <View key={lv.id} style={[styles.empRow, { borderBottomColor: colors.divider, flexDirection: "column", alignItems: "stretch", gap: spacing.xs }]}>
+                <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: spacing.sm }}>
+                  <View style={{ flex: 1 }}>
+                    <T variant="bodyMedium">
+                      {lv.employee?.name ?? "Employee"} {lv.employee?.employee_code ? `(${lv.employee.employee_code})` : ""}
+                    </T>
+                    <T variant="caption" color="muted">
+                      {lv.employee?.department ?? lv.department ?? ""} · {lv.leave_type} · {lv.from_date}
+                      {lv.to_date && lv.to_date !== lv.from_date ? ` → ${lv.to_date}` : ""} ({lv.days}d)
+                    </T>
+                  </View>
+                  <StatusBadge status={lv.status} />
+                </View>
+                {!!lv.reason && <T variant="caption" color="onSurfaceTertiary">{lv.reason}</T>}
+                <View style={{ flexDirection: "row", gap: spacing.sm, marginTop: 4 }}>
+                  <View style={{ flex: 1 }}>
+                    <Button
+                      small
+                      title="Approve"
+                      icon="checkmark-circle-outline"
+                      loading={decideLeave.isPending}
+                      onPress={() => decideLeave.mutate({ id: lv.id, action: "approve" })}
+                      testID={`dept-approve-leave-${lv.id}`}
+                    />
+                  </View>
+                  <View style={{ flex: 1 }}>
+                    <Button
+                      small
+                      variant="danger"
+                      title="Reject"
+                      icon="close-circle-outline"
+                      loading={decideLeave.isPending}
+                      onPress={() => decideLeave.mutate({ id: lv.id, action: "reject" })}
+                      testID={`dept-reject-leave-${lv.id}`}
+                    />
+                  </View>
+                </View>
+              </View>
+            ))}
+          </Card>
         )}
 
         {/* ======================== HOD VIEW ======================== */}
