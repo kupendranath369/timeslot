@@ -371,19 +371,29 @@ async def current_user(request: Request) -> dict:
         claims = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALG])
     except jwt.InvalidTokenError:
         raise HTTPException(401, "Invalid or expired token")
-    user = await db.users.find_one({"id": claims.get("sub")}, NO_ID)
+    claim_oid = claims.get("org_id")
+    if claim_oid and claims.get("role") != "super_admin":
+        import asyncio as _aio
+        import inspect as _ins
+        u_call = db.users.find_one({"id": claims.get("sub")}, NO_ID)
+        o_call = db.organisations.find_one({"id": claim_oid}, _ORG_AUTH_PROJECTION)
+        if _ins.isawaitable(u_call) and _ins.isawaitable(o_call):
+            user, prefetched_org = await _aio.gather(u_call, o_call)
+        else:
+            user = await u_call if _ins.isawaitable(u_call) else u_call
+            prefetched_org = await o_call if _ins.isawaitable(o_call) else None
+    else:
+        user = await db.users.find_one({"id": claims.get("sub")}, NO_ID)
+        prefetched_org = None
     if not user or not user.get("active", True):
         raise HTTPException(401, "Invalid or expired token")
     # Invalidate previously issued sessions when password/credentials are rotated (token_version incremented)
     if int(claims.get("tv", 1)) != int(user.get("token_version", 1)):
         raise HTTPException(401, "Session expired due to credential rotation. Please sign in again.")
-    # Check organisation status for non-super-admin users
-    # Check organisation status for non-super-admin users (fail closed if missing or unknown)
     if user.get("role") != "super_admin":
         oid = org_id_of(user)
-        # Stage 4B.3: Always query org fresh (never stale cache) so suspension & policy updates
-        # propagate instantaneously across all backend workers, and attach `_org_doc` to avoid duplicate reads.
-        org = await db.organisations.find_one({"id": oid}, _ORG_AUTH_PROJECTION)
+        # Stage 4C.1: Use parallel-fetched org ONLY if its id matches the authoritative user.org_id (zero stale cache, 1 fewer RTT).
+        org = prefetched_org if (prefetched_org and prefetched_org.get("id") == oid) else await db.organisations.find_one({"id": oid}, _ORG_AUTH_PROJECTION)
         if not org:
             raise HTTPException(403, "Organisation record not found or deactivated")
         if org.get("status") == "suspended":

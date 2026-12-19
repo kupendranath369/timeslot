@@ -24,15 +24,16 @@ ENC_PREFIX = "enc:v1:"
 
 
 def _get_fernet() -> Fernet:
+    env_mode = os.environ.get("APP_ENV", "development").strip().lower()
     raw_key = (
         os.environ.get("PII_ENCRYPTION_KEY")
         or os.environ.get("BIOMETRIC_SECRET")
-        or os.environ.get("JWT_SECRET")
-        or "clockin-dev-fallback-key"
+        or ("" if env_mode == "production" else os.environ.get("JWT_SECRET") or "clockin-dev-fallback-key")
     ).strip()
+    if not raw_key:
+        raise RuntimeError("PII_ENCRYPTION_KEY (or BIOMETRIC_SECRET) must be configured in production")
     # If already a valid 32-byte urlsafe base64 Fernet key, use directly
     try:
-        Fernet(raw_key.encode("utf-8"))
         return Fernet(raw_key.encode("utf-8"))
     except Exception:
         digest = hashlib.sha256(f"clockin:pii:v1:{raw_key}".encode("utf-8")).digest()

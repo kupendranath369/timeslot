@@ -23,11 +23,32 @@ export function CampusAndEmployeeOpsPanel() {
   const [editLng, setEditLng] = useState("");
   const [editRad, setEditRad] = useState("250");
 
-  // Multi-Campus & Transfer state
+  // Multi-Campus, Transfer & Document Verification state
   const [selEmpId, setSelEmpId] = useState("");
   const [authCampusIds, setAuthCampusIds] = useState<string[]>([]);
   const [transferDept, setTransferDept] = useState("");
   const [transferReason, setTransferReason] = useState("");
+  const [docRemarks, setDocRemarks] = useState("");
+
+  const empProfileQ = useQuery({
+    queryKey: ["org-emp-profile", selEmpId],
+    queryFn: () => api<any>(`/org-admin/employees/${selEmpId}/profile`),
+    enabled: !!selEmpId,
+  });
+
+  const verifyDocMut = useMutation({
+    mutationFn: ({ docId, verified }: { docId: string; verified: boolean }) =>
+      api(`/org-admin/employees/${selEmpId}/documents/${docId}/verify`, {
+        method: "PATCH",
+        body: { verified, remarks: docRemarks || (verified ? "Verified by HR" : "Verification revoked") },
+      }),
+    onSuccess: () => {
+      setDocRemarks("");
+      qc.invalidateQueries({ queryKey: ["org-emp-profile", selEmpId] });
+      toast("Document verification status updated");
+    },
+    onError: (e: any) => toast(e.message ?? "Document verification failed", "error"),
+  });
 
   const updateBranchMut = useMutation({
     mutationFn: () =>
@@ -168,6 +189,31 @@ export function CampusAndEmployeeOpsPanel() {
               </View>
             </View>
             <Button small variant="secondary" title="Execute Transfer" icon="swap-horizontal-outline" disabled={!transferDept.trim()} loading={transferMut.isPending} onPress={() => transferMut.mutate()} />
+
+            <T variant="label" style={{ marginTop: 6 }}>Employee Document Verification</T>
+            <Field label="Verification Remarks (optional)" value={docRemarks} onChangeText={setDocRemarks} placeholder="Original ID sighted by HR" />
+            {(empProfileQ.data?.documents ?? []).length === 0 ? (
+              <T variant="caption" color="muted">No uploaded identity or qualification documents for this employee yet.</T>
+            ) : (
+              (empProfileQ.data?.documents ?? []).map((doc: any) => (
+                <View key={doc.id} style={[styles.toggleRow, { borderBottomColor: colors.divider, flexWrap: "wrap" }]} testID="hr-doc-verify-row">
+                  <View style={{ flex: 1, minWidth: 160 }}>
+                    <T variant="bodyMedium">{doc.title || doc.doc_type || "Document"}</T>
+                    <T variant="caption" color="muted">
+                      Type: {doc.doc_type || "general"} · {doc.verified ? "Verified" : "Pending Verification"}
+                    </T>
+                  </View>
+                  <StatusBadge status={doc.verified ? "Verified" : "Pending"} />
+                  <Button
+                    small
+                    variant={doc.verified ? "secondary" : "primary"}
+                    title={doc.verified ? "Revoke" : "Verify"}
+                    loading={verifyDocMut.isPending}
+                    onPress={() => verifyDocMut.mutate({ docId: doc.id, verified: !doc.verified })}
+                  />
+                </View>
+              ))
+            )}
           </View>
         )}
       </Card>
