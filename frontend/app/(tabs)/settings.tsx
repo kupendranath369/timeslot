@@ -7,6 +7,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useAuth } from "@/src/auth";
 import { AquaWave, ClockInLogo } from "@/src/components/BrandMark";
 import { NotificationBell } from "@/src/components/NotificationsSheet";
+import { EmployeePrivacyCard } from "@/src/components/Stage4B3Panels";
 import { Button, Card, Field, Segmented, T } from "@/src/components/ui";
 import { setColorScheme, spacing, THEME_KEY, useTheme, useThemePreference } from "@/src/theme";
 import { useToast } from "@/src/toast";
@@ -144,6 +145,8 @@ export default function AppSettingsScreen() {
             testID="submit-rating-button"
           />
         </Card>
+
+        <EmployeePrivacyCard />
 
         {/* About App Version */}
         <Card style={{ gap: spacing.sm, borderWidth: 1, borderColor: colors.border }}>

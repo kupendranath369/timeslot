@@ -216,7 +216,7 @@ async def update_org_attendance_policy(
     before = {**DEFAULT_EXTENDED_POLICY, **(org.get("attendance_policy") or {})}
     updates = {k: v for k, v in body.model_dump().items() if v is not None}
     after = {**before, **updates}
-    set_doc: dict[str, Any] = {"attendance_policy": after}
+    set_doc: dict[str, Any] = {"attendance_policy": after, "policy_updated_at": now_utc().isoformat()}
     if "timezone" in updates:
         set_doc["timezone"] = updates["timezone"]
     await db.organisations.update_one({"id": oid}, {"$set": set_doc})
@@ -357,6 +357,7 @@ async def update_branch_campus(
     updates = {k: v for k, v in body.model_dump().items() if v is not None}
     if updates:
         await db.offices.update_one({"id": branch_id, "org_id": oid}, {"$set": updates})
+        await db.organisations.update_one({"id": oid}, {"$set": {"policy_updated_at": now_utc().isoformat()}})
         invalidate_org_cache(oid)
         await record_audit(oid, user["id"], "campus_updated", "office", branch_id, before=before, after=updates)
     return await db.offices.find_one({"id": branch_id, "org_id": oid}, NO_ID)

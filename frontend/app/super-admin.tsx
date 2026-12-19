@@ -9,6 +9,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { api, API_BASE, authHeaders } from "@/src/api";
 import { useAuth } from "@/src/auth";
 import { AquaWave, ClockInLogo } from "@/src/components/BrandMark";
+import { SuperAdminSystemHealthPanel } from "@/src/components/Stage4B3Panels";
 import { Button, Card, Field, Segmented, StatusBadge, T } from "@/src/components/ui";
 import { fmtDate } from "@/src/format";
 import { font, radius, spacing, useTheme } from "@/src/theme";
@@ -606,6 +607,7 @@ export default function SuperAdminPortal() {
           </View>
         ) : tab === "health" ? (
           <View style={{ gap: spacing.md }}>
+            <SuperAdminSystemHealthPanel />
             <Card style={{ gap: spacing.sm }}>
               <T variant="h3">Server, API &amp; Database Health</T>
               <T variant="body">API Status: {healthQ.data?.api_status ?? "checking..."}</T>

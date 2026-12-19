@@ -93,6 +93,7 @@ async def onboard_employee(
 
     await reserve_org_employee_slot(oid)
 
+    from utils.pii_crypto import encrypt_pii_dict, encrypt_pii_str
     doc = {
         "id": new_id(),
         "org_id": oid,
@@ -116,9 +117,9 @@ async def onboard_employee(
         "confirmed_at": None if body.probation_end_date else now_utc().isoformat(),
         "phone": body.phone or "",
         "emergency_contact": body.emergency_contact or {},
-        "bank_details": body.bank_details or {},
-        "pan": body.pan or "",
-        "uan": body.uan or "",
+        "bank_details": encrypt_pii_dict(body.bank_details) if body.bank_details else {},
+        "pan": encrypt_pii_str(body.pan) if body.pan else "",
+        "uan": encrypt_pii_str(body.uan) if body.uan else "",
         "monthly_gross": body.monthly_gross,
         "leave_balance": init_bal,
         "documents": [],
@@ -218,12 +219,13 @@ async def get_employee_sensitive_info(
         emp_id,
         meta={"self_access": user["id"] == emp_id, "actor_role": user.get("role")},
     )
+    from utils.pii_crypto import decrypt_pii_dict, decrypt_pii_str
     return {
         "user_id": emp["id"],
         "employee_code": emp.get("employee_code"),
-        "bank_details": emp.get("bank_details") or {},
-        "pan": emp.get("pan") or "",
-        "uan": emp.get("uan") or "",
+        "bank_details": decrypt_pii_dict(emp.get("bank_details")),
+        "pan": decrypt_pii_str(emp.get("pan")),
+        "uan": decrypt_pii_str(emp.get("uan")),
         "emergency_contact": emp.get("emergency_contact") or {},
     }
 

@@ -201,15 +201,24 @@ def count_working_days(start: date, end: date, policy: Optional[dict] = None, ho
     return float(n)
 
 
-async def get_org_attendance_bundle(oid: str, office_id: Optional[str] = None, *, bypass_cache: bool = False) -> tuple[dict, dict, dict, dict]:
+async def get_org_attendance_bundle(
+    oid: str,
+    office_id: Optional[str] = None,
+    *,
+    bypass_cache: bool = False,
+    org_doc: Optional[dict] = None,
+) -> tuple[dict, dict, dict, dict]:
     """Returns (org, attendance_config, attendance_methods, attendance_policy)."""
-    now_m = time.monotonic()
-    cached = None if bypass_cache else _ORG_BUNDLE_CACHE.get(oid)
-    if cached and (now_m - cached[0]) < _CACHE_TTL_SEC:
-        org = cached[1]
+    if org_doc is not None:
+        org = org_doc
     else:
-        org = await db.organisations.find_one({"id": oid}, NO_ID) or {"id": oid, "name": "Clock-iN", "timezone": "Asia/Kolkata"}
-        _ORG_BUNDLE_CACHE[oid] = (now_m, org)
+        now_m = time.monotonic()
+        cached = None if bypass_cache else _ORG_BUNDLE_CACHE.get(oid)
+        if cached and (now_m - cached[0]) < _CACHE_TTL_SEC:
+            org = cached[1]
+        else:
+            org = await db.organisations.find_one({"id": oid}, NO_ID) or {"id": oid, "name": "Clock-iN", "timezone": "Asia/Kolkata"}
+            _ORG_BUNDLE_CACHE[oid] = (now_m, org)
 
     cfg = {**DEFAULT_ATTENDANCE_CONFIG, **(org.get("attendance_config") or {})}
     methods = {**DEFAULT_ATTENDANCE_METHODS, **(org.get("attendance_methods") or {})}
@@ -223,16 +232,17 @@ async def get_org_attendance_bundle(oid: str, office_id: Optional[str] = None, *
     return org, cfg, methods, policy
 
 
-async def _get_org_campuses(oid: str) -> tuple[list[dict], list[dict]]:
+async def _get_org_campuses(oid: str, ver: str = "") -> tuple[list[dict], list[dict]]:
     now_m = time.monotonic()
-    cached = _ORG_CAMPUSES_CACHE.get(oid)
+    ckey = f"{oid}:{ver}"
+    cached = _ORG_CAMPUSES_CACHE.get(ckey)
     if cached and (now_m - cached[0]) < _CACHE_TTL_SEC:
         return cached[1]
     fences, offices = await asyncio.gather(
         db.geofences.find({"org_id": oid, "active": True}, NO_ID).to_list(200),
         db.offices.find({"org_id": oid, "active": {"$ne": False}}, NO_ID).to_list(200),
     )
-    _ORG_CAMPUSES_CACHE[oid] = (now_m, (fences, offices))
+    _ORG_CAMPUSES_CACHE[ckey] = (now_m, (fences, offices))
     return fences, offices
 
 
@@ -558,8 +568,11 @@ async def record_unified_punch(
     """
     Authoritative atomic attendance punch handler (Stage 4B.2 performance-optimised).
     """
-    org, cfg, methods, policy = await get_org_attendance_bundle(oid, user.get("office_id"))
+    org, cfg, methods, policy = await get_org_attendance_bundle(
+        oid, user.get("office_id"), org_doc=user.get("_org_doc")
+    )
     enforce_attendance_channel(cfg, methods, source, method)
+    policy_ver = str(org.get("policy_updated_at") or "")
 
     async with _punch_lock(user["id"]):
         # Atomic DB-level cross-worker idempotency & replay recovery
@@ -605,7 +618,7 @@ async def record_unified_punch(
         # Parallelised pre-read batch: shift/rosters + campuses + holiday in ONE concurrent round-trip
         shift, (fences, offices), holiday_today = await asyncio.gather(
             resolve_effective_shift(oid, user, local_date_str),
-            _get_org_campuses(oid),
+            _get_org_campuses(oid, policy_ver),
             _lookup_holiday(oid, user.get("office_id"), local_date_str),
         )
         win = compute_shift_window_tz(local_now, shift)
@@ -945,14 +958,15 @@ async def record_unified_punch(
             await db.attendance.update_one({"id": rec["id"], "org_id": oid}, {"$set": update_doc})
             rec = {**rec, **update_doc}
 
-        # Persist idempotent replay pointer & audit asynchronously (never blocking punch latency)
+        # Stage 4B.3 Durability: synchronously persist idempotent replay pointer BEFORE returning 200 OK
+        # so immediate server restart or lost client response never breaks cross-worker retry recovery.
         if dedup_key:
-            _fire_and_forget(
-                db.punch_requests.update_one(
-                    {"org_id": oid, "request_id": dedup_key},
-                    {"$set": {"record_id": rec["id"], "action": resolved_action}},
-                )
+            await db.punch_requests.update_one(
+                {"org_id": oid, "request_id": dedup_key, "user_id": user["id"]},
+                {"$set": {"record_id": rec["id"], "action": resolved_action, "completed_at": server_now.isoformat()}},
             )
+        from utils.monitoring import record_attendance_metric
+        record_attendance_metric(True)
         _fire_and_forget(
             record_audit(
                 oid,
@@ -1109,4 +1123,6 @@ async def process_missed_checkouts(
         summary["actions"][action] += 1
         summary["record_ids"].append(rec["id"])
 
+    from utils.monitoring import record_job_run
+    record_job_run("missed_checkout_scheduler", "ok", f"scanned={summary['scanned']} processed={summary['processed']}")
     return summary

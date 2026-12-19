@@ -58,7 +58,7 @@ from core import (
     validate_new_password,
     verify_pw,
 )
-from routers import biometric_hw, employee_auth, employees_ext, organisations, phase_a_hrms, role_dashboards, smart_attendance, stage3_institutional, stage3c_hr_payroll, stage3d_education, super_admin
+from routers import biometric_hw, employee_auth, employees_ext, organisations, phase_a_hrms, privacy_monitoring, role_dashboards, smart_attendance, stage3_institutional, stage3c_hr_payroll, stage3d_education, super_admin
 from services.attendance_service import (
     DEFAULT_ATTENDANCE_CONFIG,
     count_working_days,
@@ -1801,6 +1801,7 @@ api.include_router(biometric_hw.router)
 api.include_router(stage3c_hr_payroll.router)
 api.include_router(stage3d_education.router)
 api.include_router(phase_a_hrms.router)
+api.include_router(privacy_monitoring.router)
 api.include_router(employee_auth.router)
 app.include_router(api)
 
@@ -1833,7 +1834,14 @@ async def rate_limit_middleware(request: Request, call_next):
             return Response(content='{"detail":"Rate limit exceeded. Try again shortly."}', status_code=429, media_type="application/json")
         bucket.append(now_ts)
         _rate_buckets[ip] = bucket
+    import time as _t
+    from utils.monitoring import record_request_latency, record_system_error
+    t0 = _t.perf_counter()
     resp = await call_next(request)
+    elapsed_ms = (_t.perf_counter() - t0) * 1000.0
+    record_request_latency(elapsed_ms, resp.status_code)
+    if resp.status_code >= 500:
+        record_system_error(request.url.path, resp.status_code, f"HTTP {resp.status_code}")
     resp.headers.setdefault("X-Content-Type-Options", "nosniff")
     resp.headers.setdefault("X-Frame-Options", "DENY")
     resp.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")

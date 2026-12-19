@@ -343,26 +343,22 @@ async def record_audit(
     )
 
 
-_ORG_STATUS_CACHE: dict[str, tuple[float, Optional[dict]]] = {}
-_ORG_STATUS_TTL_SEC = 10.0
+_ORG_AUTH_PROJECTION = {
+    "_id": 0,
+    "id": 1,
+    "name": 1,
+    "status": 1,
+    "timezone": 1,
+    "attendance_config": 1,
+    "attendance_methods": 1,
+    "attendance_policy": 1,
+    "policy_updated_at": 1,
+}
 
 
 def invalidate_org_status_cache(oid: Optional[str] = None) -> None:
-    if oid is None:
-        _ORG_STATUS_CACHE.clear()
-    else:
-        _ORG_STATUS_CACHE.pop(oid, None)
-
-
-async def _get_org_status_cached(oid: str) -> Optional[dict]:
-    import time as _t
-    now_m = _t.monotonic()
-    hit = _ORG_STATUS_CACHE.get(oid)
-    if hit and (now_m - hit[0]) < _ORG_STATUS_TTL_SEC:
-        return hit[1]
-    org = await db.organisations.find_one({"id": oid}, {"_id": 0, "status": 1, "name": 1})
-    _ORG_STATUS_CACHE[oid] = (now_m, org)
-    return org
+    """No-op hook retained for compatibility: org status is always read fresh for multi-worker safety (Stage 4B.3)."""
+    return None
 
 
 async def current_user(request: Request) -> dict:
@@ -385,7 +381,9 @@ async def current_user(request: Request) -> dict:
     # Check organisation status for non-super-admin users (fail closed if missing or unknown)
     if user.get("role") != "super_admin":
         oid = org_id_of(user)
-        org = await _get_org_status_cached(oid)
+        # Stage 4B.3: Always query org fresh (never stale cache) so suspension & policy updates
+        # propagate instantaneously across all backend workers, and attach `_org_doc` to avoid duplicate reads.
+        org = await db.organisations.find_one({"id": oid}, _ORG_AUTH_PROJECTION)
         if not org:
             raise HTTPException(403, "Organisation record not found or deactivated")
         if org.get("status") == "suspended":
@@ -395,6 +393,7 @@ async def current_user(request: Request) -> dict:
         if org.get("status") != "active":
             raise HTTPException(403, "Organisation is not active")
         user["org_id"] = oid
+        user["_org_doc"] = org
     # Honour active_role from JWT only if it is in the user's backend-authorized roles
     token_role = claims.get("role")
     auth_roles = user_roles(user)

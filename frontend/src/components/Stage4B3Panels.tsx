@@ -1,0 +1,437 @@
+import { Ionicons } from "@react-native-vector-icons/ionicons";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useState } from "react";
+import { Pressable, StyleSheet, View } from "react-native";
+
+import { api } from "@/src/api";
+import { Button, Card, Field, StatusBadge, T } from "@/src/components/ui";
+import { font, radius, spacing, useTheme } from "@/src/theme";
+import { useToast } from "@/src/toast";
+
+export function CampusAndEmployeeOpsPanel() {
+  const { colors } = useTheme();
+  const qc = useQueryClient();
+  const toast = useToast();
+
+  const branchesQ = useQuery({ queryKey: ["org-admin-branches"], queryFn: () => api<any[]>("/org-admin/branches") });
+  const empsQ = useQuery({ queryKey: ["org-admin-emps"], queryFn: () => api<any[]>("/hr/accounts") });
+  const deptsQ = useQuery({ queryKey: ["org-admin-depts"], queryFn: () => api<any[]>("/org-admin/departments") });
+
+  // Edit Campus state
+  const [editBranchId, setEditBranchId] = useState("");
+  const [editLat, setEditLat] = useState("");
+  const [editLng, setEditLng] = useState("");
+  const [editRad, setEditRad] = useState("250");
+
+  // Multi-Campus & Transfer state
+  const [selEmpId, setSelEmpId] = useState("");
+  const [authCampusIds, setAuthCampusIds] = useState<string[]>([]);
+  const [transferDept, setTransferDept] = useState("");
+  const [transferReason, setTransferReason] = useState("");
+
+  const updateBranchMut = useMutation({
+    mutationFn: () =>
+      api(`/org-admin/branches/${editBranchId}`, {
+        method: "PUT",
+        body: {
+          lat: editLat ? parseFloat(editLat) : undefined,
+          lng: editLng ? parseFloat(editLng) : undefined,
+          radius_m: editRad ? parseInt(editRad, 10) : undefined,
+        },
+      }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["org-admin-branches"] });
+      toast("Campus coordinates & radius updated");
+    },
+    onError: (e: any) => toast(e.message ?? "Campus update failed", "error"),
+  });
+
+  const assignCampusesMut = useMutation({
+    mutationFn: () =>
+      api(`/org-admin/employees/${selEmpId}/campuses`, {
+        method: "PATCH",
+        body: { office_id: authCampusIds[0] || undefined, authorized_office_ids: authCampusIds },
+      }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["org-admin-emps"] });
+      toast("Employee authorised campuses updated");
+    },
+    onError: (e: any) => toast(e.message ?? "Campus assignment failed", "error"),
+  });
+
+  const transferMut = useMutation({
+    mutationFn: () =>
+      api(`/org-admin/employees/${selEmpId}/transfer`, {
+        method: "POST",
+        body: { new_department: transferDept, reason: transferReason || "Department transfer" },
+      }),
+    onSuccess: () => {
+      setTransferReason("");
+      qc.invalidateQueries({ queryKey: ["org-admin-emps"] });
+      toast("Employee department transfer recorded");
+    },
+    onError: (e: any) => toast(e.message ?? "Transfer failed", "error"),
+  });
+
+  const toggleCampus = (id: string) => {
+    setAuthCampusIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  };
+
+  return (
+    <View style={{ gap: spacing.md }} testID="campus-employee-ops-panel">
+      <Card style={{ gap: spacing.md }}>
+        <T variant="h3">Edit Campus Location &amp; Radius</T>
+        <View style={styles.chipWrap}>
+          {(branchesQ.data ?? []).map((b: any) => {
+            const on = editBranchId === b.id;
+            return (
+              <Pressable
+                key={b.id}
+                onPress={() => {
+                  setEditBranchId(b.id);
+                  setEditLat(String(b.lat ?? ""));
+                  setEditLng(String(b.lng ?? ""));
+                  setEditRad(String(b.radius_m ?? 250));
+                }}
+                style={[styles.chip, { backgroundColor: on ? colors.brandPrimary : colors.surfaceSecondary, borderColor: on ? colors.brandPrimary : colors.border }]}
+              >
+                <T variant="caption" color={on ? colors.onBrandPrimary : "onSurface"}>{b.name} ({b.radius_m ?? 300}m)</T>
+              </Pressable>
+            );
+          })}
+        </View>
+        {!!editBranchId && (
+          <View style={{ gap: spacing.sm }}>
+            <View style={styles.gridRow}>
+              <View style={styles.gridCol}><Field label="Latitude" value={editLat} onChangeText={setEditLat} /></View>
+              <View style={styles.gridCol}><Field label="Longitude" value={editLng} onChangeText={setEditLng} /></View>
+              <View style={styles.gridCol}><Field label="Allowed Radius (m)" value={editRad} onChangeText={setEditRad} /></View>
+            </View>
+            <Button small title="Save Campus Coordinates" icon="location-outline" loading={updateBranchMut.isPending} onPress={() => updateBranchMut.mutate()} />
+          </View>
+        )}
+      </Card>
+
+      <Card style={{ gap: spacing.md }}>
+        <T variant="h3">Multi-Campus Assignment &amp; Department Transfer</T>
+        <T variant="caption" color="muted">Select an employee to assign multiple authorised campuses or transfer departments.</T>
+        <View style={styles.chipWrap}>
+          {(empsQ.data ?? []).slice(0, 12).map((e: any) => {
+            const on = selEmpId === e.id;
+            return (
+              <Pressable
+                key={e.id}
+                onPress={() => {
+                  setSelEmpId(e.id);
+                  setAuthCampusIds(e.authorized_office_ids || (e.office_id ? [e.office_id] : []));
+                  setTransferDept(e.department || "");
+                }}
+                style={[styles.chip, { backgroundColor: on ? colors.brandPrimary : colors.surfaceSecondary, borderColor: on ? colors.brandPrimary : colors.border }]}
+              >
+                <T variant="caption" color={on ? colors.onBrandPrimary : "onSurface"}>{e.name} ({e.employee_code})</T>
+              </Pressable>
+            );
+          })}
+        </View>
+
+        {!!selEmpId && (
+          <View style={{ gap: spacing.md }}>
+            <T variant="label">Authorised Campuses (Multi-Select)</T>
+            <View style={styles.chipWrap}>
+              {(branchesQ.data ?? []).map((b: any) => {
+                const on = authCampusIds.includes(b.id);
+                return (
+                  <Pressable
+                    key={b.id}
+                    onPress={() => toggleCampus(b.id)}
+                    style={[styles.chip, { backgroundColor: on ? colors.attendancePanel : colors.surfaceSecondary, borderColor: on ? colors.brandPrimary : colors.border }]}
+                  >
+                    <T variant="caption" color="onSurface">{on ? "✓ " : ""}{b.name}</T>
+                  </Pressable>
+                );
+              })}
+            </View>
+            <Button small title="Save Authorised Campuses" icon="business-outline" loading={assignCampusesMut.isPending} onPress={() => assignCampusesMut.mutate()} />
+
+            <T variant="label">Department Transfer</T>
+            <View style={styles.gridRow}>
+              <View style={styles.gridCol}>
+                <Field
+                  label="New Department"
+                  value={transferDept}
+                  onChangeText={setTransferDept}
+                  placeholder={(deptsQ.data ?? [])[0]?.name || "e.g. Electronics"}
+                />
+              </View>
+              <View style={styles.gridCol}>
+                <Field label="Transfer Reason" value={transferReason} onChangeText={setTransferReason} placeholder="Academic semester reassignment" />
+              </View>
+            </View>
+            <Button small variant="secondary" title="Execute Transfer" icon="swap-horizontal-outline" disabled={!transferDept.trim()} loading={transferMut.isPending} onPress={() => transferMut.mutate()} />
+          </View>
+        )}
+      </Card>
+    </View>
+  );
+}
+
+export function OrgPrivacyGovernancePanel() {
+  const { colors } = useTheme();
+  const qc = useQueryClient();
+  const toast = useToast();
+
+  const privQ = useQuery({ queryKey: ["org-privacy-pol"], queryFn: () => api<any>("/org-admin/privacy-policy") });
+  const reqsQ = useQuery({ queryKey: ["org-privacy-reqs"], queryFn: () => api<any[]>("/org-admin/privacy/requests") });
+
+  const [locDays, setLocDays] = useState("");
+  const [photoDays, setPhotoDays] = useState("");
+
+  const savePriv = useMutation({
+    mutationFn: () =>
+      api("/org-admin/privacy-policy", {
+        method: "PUT",
+        body: {
+          location_retention_days: parseInt(locDays || String(privQ.data?.location_retention_days ?? 180), 10),
+          photo_retention_days: parseInt(photoDays || String(privQ.data?.photo_retention_days ?? 90), 10),
+        },
+      }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["org-privacy-pol"] });
+      toast("Organisation privacy retention policy updated");
+    },
+    onError: (e: any) => toast(e.message ?? "Save failed", "error"),
+  });
+
+  const purgeMut = useMutation({
+    mutationFn: () => api<any>("/org-admin/privacy/purge-expired-full", { method: "POST" }),
+    onSuccess: (res) => toast(`Purged ${res.locations_purged} expired GPS records & ${res.photos_purged} photo refs`),
+    onError: (e: any) => toast(e.message ?? "Purge failed", "error"),
+  });
+
+  const decideReq = useMutation({
+    mutationFn: ({ id, status }: { id: string; status: string }) =>
+      api(`/org-admin/privacy/requests/${id}/decide`, { method: "POST", body: { status, remarks: `Marked ${status} by HR` } }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["org-privacy-reqs"] });
+      toast("Privacy request updated");
+    },
+    onError: (e: any) => toast(e.message ?? "Decision failed", "error"),
+  });
+
+  return (
+    <View style={{ gap: spacing.md }} testID="org-privacy-governance-panel">
+      <Card style={{ gap: spacing.md }}>
+        <View style={styles.rowBetween}>
+          <T variant="h3">Organisation Privacy &amp; Data Retention (DPDP)</T>
+          <StatusBadge status="Face Recognition: Disabled" />
+        </View>
+        <T variant="caption" color="muted">
+          Continuous GPS tracking is disabled. Location is captured only at check-in/check-out. Statutory payroll &amp; tax records are protected against accidental erasure.
+        </T>
+        <View style={styles.gridRow}>
+          <View style={styles.gridCol}>
+            <Field
+              label="GPS Retention (Days)"
+              value={locDays || String(privQ.data?.location_retention_days ?? 180)}
+              onChangeText={setLocDays}
+            />
+          </View>
+          <View style={styles.gridCol}>
+            <Field
+              label="Photo Retention (Days)"
+              value={photoDays || String(privQ.data?.photo_retention_days ?? 90)}
+              onChangeText={setPhotoDays}
+            />
+          </View>
+        </View>
+        <View style={styles.chipWrap}>
+          <Button small title="Save Retention Policy" icon="shield-checkmark-outline" loading={savePriv.isPending} onPress={() => savePriv.mutate()} />
+          <Button small variant="secondary" title="Purge Expired GPS & Photos" icon="trash-outline" loading={purgeMut.isPending} onPress={() => purgeMut.mutate()} />
+        </View>
+      </Card>
+
+      <Card style={{ gap: spacing.sm }}>
+        <T variant="h3">Employee Privacy &amp; Deletion Requests ({(reqsQ.data ?? []).length})</T>
+        {(reqsQ.data ?? []).length === 0 ? (
+          <T variant="caption" color="muted">No pending employee privacy or account deletion requests.</T>
+        ) : (
+          (reqsQ.data ?? []).map((r: any) => (
+            <View key={r.id} style={[styles.toggleRow, { borderBottomColor: colors.divider, flexWrap: "wrap" }]}>
+              <View style={{ flex: 1, minWidth: 200 }}>
+                <T variant="bodyMedium">{r.user_name || r.user_id} · {r.request_type}</T>
+                <T variant="caption" color="muted">{r.reason} · Status: {r.status}</T>
+              </View>
+              {r.status === "pending_hr_review" && (
+                <View style={styles.chipWrap}>
+                  <Button small variant="secondary" title="Retain (Statutory)" onPress={() => decideReq.mutate({ id: r.id, status: "retained_statutory" })} />
+                  <Button small title="Approve Erasure" onPress={() => decideReq.mutate({ id: r.id, status: "approved_for_erasure" })} />
+                </View>
+              )}
+            </View>
+          ))
+        )}
+      </Card>
+    </View>
+  );
+}
+
+export function EmployeePrivacyCard() {
+  const { colors } = useTheme();
+  const qc = useQueryClient();
+  const toast = useToast();
+  const [delReason, setDelReason] = useState("");
+  const [exportInfo, setExportInfo] = useState<string>("");
+
+  const noticeQ = useQuery({ queryKey: ["emp-privacy-notice"], queryFn: () => api<any>("/privacy/notice") });
+
+  const ackMut = useMutation({
+    mutationFn: () => api("/privacy/acknowledge", { method: "POST", body: { acknowledged: true } }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["emp-privacy-notice"] });
+      toast("Privacy notice acknowledged");
+    },
+    onError: (e: any) => toast(e.message ?? "Failed to acknowledge", "error"),
+  });
+
+  const exportMut = useMutation({
+    mutationFn: () => api<any>("/privacy/my-data-export"),
+    onSuccess: (res) => {
+      setExportInfo(`Exported ${res.attendance_records?.length ?? 0} attendance & ${res.leave_records?.length ?? 0} leave records at ${(res.exported_at || "").slice(0, 19)}`);
+      toast("Personal data export generated");
+    },
+    onError: (e: any) => toast(e.message ?? "Export failed", "error"),
+  });
+
+  const delMut = useMutation({
+    mutationFn: () => api("/privacy/deletion-request", { method: "POST", body: { request_type: "account_deletion", reason: delReason } }),
+    onSuccess: () => {
+      setDelReason("");
+      toast("Account deletion request submitted to HR / Data Protection Officer");
+    },
+    onError: (e: any) => toast(e.message ?? "Request failed", "error"),
+  });
+
+  const n = noticeQ.data?.notice;
+  return (
+    <Card style={{ gap: spacing.md, borderWidth: 1, borderColor: colors.border }} testID="employee-privacy-card">
+      <View style={styles.rowBetween}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: spacing.sm }}>
+          <Ionicons name="lock-closed-outline" size={20} color={colors.brandPrimary} />
+          <T variant="h3">Privacy &amp; Data Rights (DPDP)</T>
+        </View>
+        <StatusBadge status={noticeQ.data?.acknowledged ? "Acknowledged" : "Review Required"} />
+      </View>
+
+      {n && (
+        <View style={{ gap: 6 }}>
+          <T variant="caption" color="muted">Notice Version: {n.version} ({n.status})</T>
+          <T variant="caption" color="onSurface">{n.purpose}</T>
+          <T variant="caption" color="muted">{n.location_disclosure}</T>
+          <T variant="caption" color="muted">{n.statutory_retention_notice}</T>
+          <T variant="caption" color="muted">Grievance Officer: {n.grievance_contact?.email}</T>
+        </View>
+      )}
+
+      <View style={styles.chipWrap}>
+        {!noticeQ.data?.acknowledged && (
+          <Button small title="Acknowledge Notice" icon="checkmark-circle-outline" loading={ackMut.isPending} onPress={() => ackMut.mutate()} />
+        )}
+        <Button small variant="secondary" title="Export My Data" icon="download-outline" loading={exportMut.isPending} onPress={() => exportMut.mutate()} />
+      </View>
+      {!!exportInfo && <T variant="caption" color="brandPrimary">{exportInfo}</T>}
+
+      <Field
+        label="Request Account Deletion / Data Erasure"
+        value={delReason}
+        onChangeText={setDelReason}
+        placeholder="State reason (legally required payroll/tax records remain protected)"
+      />
+      <Button
+        small
+        variant="danger"
+        title="Submit Deletion Request"
+        icon="trash-outline"
+        disabled={delReason.trim().length < 5}
+        loading={delMut.isPending}
+        onPress={() => delMut.mutate()}
+      />
+    </Card>
+  );
+}
+
+export function SuperAdminSystemHealthPanel() {
+  const { colors } = useTheme();
+  const healthQ = useQuery({
+    queryKey: ["sa-system-health"],
+    queryFn: () => api<any>("/super-admin/system-health"),
+    refetchInterval: 30000,
+  });
+  const d = healthQ.data;
+
+  return (
+    <View style={{ gap: spacing.md }} testID="sa-system-health-panel">
+      <Card style={{ gap: spacing.md, backgroundColor: colors.attendancePanel }}>
+        <View style={styles.rowBetween}>
+          <T variant="h3">Live System Health &amp; Telemetry</T>
+          <StatusBadge status={d?.backend_health === "ok" ? "Healthy" : d ? "Degraded" : "Loading"} />
+        </View>
+        <View style={styles.gridRow}>
+          {[
+            { lbl: "Database", val: d ? `${d.database_connectivity} (${d.database_ping_ms ?? "—"} ms)` : "—" },
+            { lbl: "API Avg / P95", val: d?.api_response_time_avg_ms != null ? `${d.api_response_time_avg_ms} / ${d.api_response_time_p95_ms} ms` : "Collecting..." },
+            { lbl: "Active Orgs", val: String(d?.active_organisations ?? "—") },
+            { lbl: "Registered Staff", val: String(d?.registered_employees ?? "—") },
+            { lbl: "Attendance OK / Fail", val: d ? `${d.attendance_metrics?.success_count ?? 0} / ${d.attendance_metrics?.failure_count ?? 0}` : "—" },
+            { lbl: "HTTP 500 Errors", val: String(d?.http_500_count ?? 0) },
+          ].map((m) => (
+            <View key={m.lbl} style={[styles.kpiBox, { backgroundColor: colors.surfaceSecondary, borderColor: colors.border }]}>
+              <T variant="caption" color="muted">{m.lbl}</T>
+              <T variant="bodyMedium" style={{ fontFamily: font.semibold }}>{m.val}</T>
+            </View>
+          ))}
+        </View>
+      </Card>
+
+      <Card style={{ gap: spacing.sm }}>
+        <T variant="h3">Backup, Storage &amp; External Monitoring</T>
+        <T variant="body">Last Backup Status: {d?.backup?.status ?? "Not configured"}</T>
+        <T variant="caption" color="muted">
+          Last Backup Time: {d?.backup?.last_successful_backup ?? "Not configured"} {d?.backup?.file ? `(${d.backup.file})` : ""}
+        </T>
+        <T variant="caption" color="muted">
+          Database Storage: {d?.storage?.data_size_mb != null ? `${d.storage.data_size_mb} MB data / ${d.storage.storage_size_mb} MB allocated (${d.storage.collections} collections)` : "Not configured"}
+        </T>
+        <T variant="caption" color="muted">
+          Sentry Error Tracking: {d?.external_monitoring?.sentry ?? "Not configured"} · Uptime Monitor: {d?.external_monitoring?.uptime_monitor ?? "Not configured"}
+        </T>
+        <T variant="caption" color="muted">
+          Missed Checkout Scheduler: {d?.background_jobs?.missed_checkout_scheduler?.status ?? "Not run yet"} · Email Failures: {d?.email_failures ?? 0}
+        </T>
+      </Card>
+
+      <Card style={{ gap: spacing.sm }}>
+        <T variant="h3">Recent System Errors (Privacy-Scrubbed)</T>
+        {(d?.recent_errors ?? []).length === 0 ? (
+          <T variant="caption" color="muted">No recent HTTP 500 system errors recorded.</T>
+        ) : (
+          (d?.recent_errors ?? []).slice(0, 10).map((e: any, idx: number) => (
+            <View key={idx} style={[styles.toggleRow, { borderBottomColor: colors.divider }]}>
+              <T variant="caption" color="onSurface">{e.status_code} · {e.path} · {e.message}</T>
+              <T variant="caption" color="muted">{(e.at || "").slice(11, 19)}</T>
+            </View>
+          ))
+        )}
+      </Card>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  rowBetween: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: spacing.sm, flexWrap: "wrap" },
+  chipWrap: { flexDirection: "row", flexWrap: "wrap", gap: spacing.xs },
+  chip: { paddingHorizontal: 12, paddingVertical: 7, borderRadius: radius.pill, borderWidth: 1 },
+  gridRow: { flexDirection: "row", flexWrap: "wrap", gap: spacing.sm },
+  gridCol: { flex: 1, minWidth: 150 },
+  toggleRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingVertical: spacing.xs, borderBottomWidth: 1, gap: spacing.sm },
+  kpiBox: { flex: 1, minWidth: 140, padding: spacing.sm, borderRadius: radius.md, borderWidth: 1, gap: 4 },
+});
