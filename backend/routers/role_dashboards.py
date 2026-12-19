@@ -195,10 +195,12 @@ async def submit_workflow_leave(body: WorkflowLeaveIn, user: dict = Depends(curr
     elif body.half_day:
         days = 0.5
     else:
+        from services.attendance_service import get_org_attendance_bundle, is_weekly_off_date
+        _, _, _, org_pol = await get_org_attendance_bundle(oid, user.get("office_id"))
         days = 0.0
         cur = fd
         while cur <= td:
-            if cur.weekday() < 5:
+            if not is_weekly_off_date(cur, org_pol):
                 days += 1.0
             cur += timedelta(days=1)
     if days <= 0:

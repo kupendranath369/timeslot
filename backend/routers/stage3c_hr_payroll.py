@@ -49,7 +49,7 @@ class EmployeeOnboardIn(BaseModel):
     name: str = Field(..., min_length=2, max_length=120)
     email: str = Field(..., min_length=5, max_length=160)
     employee_code: str = Field(..., min_length=2, max_length=40)
-    password: str = Field(..., min_length=8, max_length=128)
+    password: str = Field(..., min_length=12, max_length=128)
     department: str = "General"
     designation: str = "Associate"
     role: Literal["employee", "hod", "manager", "hr_admin", "org_admin", "principal"] = "employee"
@@ -83,11 +83,15 @@ async def onboard_employee(
     user: dict = Depends(require_roles("hr_admin", "org_admin")),
 ):
     oid = org_id_of(user)
+    from core import release_org_employee_slot, reserve_org_employee_slot, validate_new_password
+    validate_new_password(body.password)
     email_l = body.email.strip().lower()
     code_u = body.employee_code.strip().upper()
     org = await db.organisations.find_one({"id": oid}, NO_ID) or {}
     leave_pol = _effective_leave_policies(org)
     init_bal = {k: float(v.get("annual_allocation", 0)) for k, v in leave_pol.items() if k != "lwp"}
+
+    await reserve_org_employee_slot(oid)
 
     doc = {
         "id": new_id(),
@@ -125,6 +129,7 @@ async def onboard_employee(
     try:
         await db.users.insert_one(dict(doc))
     except DuplicateKeyError:
+        await release_org_employee_slot(oid)
         raise HTTPException(409, "Employee email or employee_code already exists in this organisation")
 
     await record_audit(oid, user["id"], "employee_onboard", "user", doc["id"], after={"employee_code": code_u, "department": doc["department"], "status": doc["employment_status"]})
@@ -205,6 +210,14 @@ async def get_employee_sensitive_info(
     emp = await db.users.find_one({"id": emp_id, "org_id": oid}, NO_ID)
     if not emp:
         raise HTTPException(404, "Employee not found")
+    await record_audit(
+        oid,
+        user["id"],
+        "sensitive_pii_accessed",
+        "user",
+        emp_id,
+        meta={"self_access": user["id"] == emp_id, "actor_role": user.get("role")},
+    )
     return {
         "user_id": emp["id"],
         "employee_code": emp.get("employee_code"),
@@ -1117,7 +1130,14 @@ async def unified_report_export(
             w.writerow([r.get("scope"), r.get("department"), r.get("user_id") or "", r.get("shift_name"), r.get("effective_from"), r.get("effective_to") or ""])
     elif report_type == "overtime":
         w.writerow(["Date", "User ID", "Status", "Hours", "Overtime Hours"])
-        for a in await db.attendance.find({"org_id": oid, "date": {"$regex": f"^{month_prefix}"}, "overtime_hours": {"$gt": 0}}, NO_ID).to_list(5000):
+        ot_q: dict[str, Any] = {"org_id": oid, "date": {"$regex": f"^{month_prefix}"}, "overtime_hours": {"$gt": 0}}
+        if user.get("role") == "hod":
+            dept_uids = [
+                u["id"]
+                for u in await db.users.find({"org_id": oid, "department": user.get("department")}, {"_id": 0, "id": 1}).to_list(1000)
+            ]
+            ot_q["user_id"] = {"$in": dept_uids}
+        for a in await db.attendance.find(ot_q, NO_ID).to_list(5000):
             w.writerow([a.get("date"), a.get("user_id"), a.get("status"), a.get("hours", 0), a.get("overtime_hours", 0)])
 
     return Response(

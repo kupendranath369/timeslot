@@ -937,7 +937,18 @@ async def bulk_import_employees(file: UploadFile = File(...), user: dict = Depen
             "active": True,
             "created_at": now_utc().isoformat(),
         }
-        await db.users.insert_one(dict(doc))
+        from core import release_org_employee_slot, reserve_org_employee_slot
+        try:
+            await reserve_org_employee_slot(oid)
+        except HTTPException as lim_err:
+            errors.append({"row": idx, "email": email, "error": lim_err.detail})
+            continue
+        try:
+            await db.users.insert_one(dict(doc))
+        except Exception as ins_err:
+            await release_org_employee_slot(oid)
+            errors.append({"row": idx, "email": email, "error": str(ins_err)[:120]})
+            continue
         seen_emails.add(email)
         seen_codes.add(code)
         created.append({"row": idx, "name": name, "email": email, "employee_code": code, "activation_code": doc["activation_code"]})

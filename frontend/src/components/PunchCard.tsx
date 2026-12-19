@@ -23,14 +23,19 @@ type Office = { id: string; name: string; lat: number; lng: number; radius_m: nu
 type Settings = { shift_start: string; shift_end: string; grace_minutes: number };
 type OrgInfo = { id: string; name: string; attendance_methods?: Record<string, boolean>; attendance_policy?: Record<string, any> } | null;
 
-async function getCurrentCoords(): Promise<{ lat: number; lng: number }> {
+async function getCurrentCoords(): Promise<{ lat: number; lng: number; accuracy_m?: number }> {
   if (Platform.OS === "web") {
     if (typeof navigator === "undefined" || !navigator.geolocation) {
       throw new Error("Location is not supported by this browser");
     }
     return new Promise((resolve, reject) => {
       navigator.geolocation.getCurrentPosition(
-        (pos) => resolve({ lat: pos.coords.latitude, lng: pos.coords.longitude }),
+        (pos) =>
+          resolve({
+            lat: pos.coords.latitude,
+            lng: pos.coords.longitude,
+            accuracy_m: typeof pos.coords.accuracy === "number" ? Math.round(pos.coords.accuracy) : undefined,
+          }),
         (err) => reject(new Error(err.message || "Location permission denied. Please allow location access.")),
         { enableHighAccuracy: true, timeout: 12000, maximumAge: 15000 },
       );
@@ -41,7 +46,15 @@ async function getCurrentCoords(): Promise<{ lat: number; lng: number }> {
     throw new Error("Location permission is required for Geo Punch");
   }
   const pos = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.High });
-  return { lat: pos.coords.latitude, lng: pos.coords.longitude };
+  return {
+    lat: pos.coords.latitude,
+    lng: pos.coords.longitude,
+    accuracy_m: typeof pos.coords.accuracy === "number" ? Math.round(pos.coords.accuracy) : undefined,
+  };
+}
+
+function makeRequestId(): string {
+  return `p_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
 function formatElapsed(punchInIso?: string | null): string {
@@ -69,6 +82,7 @@ export function PunchCard({
   const qc = useQueryClient();
   const [wfh, setWfh] = useState(false);
   const [locStatus, setLocStatus] = useState<string>("");
+  const [pendingReqId, setPendingReqId] = useState<string | null>(null);
 
   const running = !!today?.punch_in && !today?.punch_out;
   const completed = !!today?.punch_in && !!today?.punch_out;
@@ -77,21 +91,33 @@ export function PunchCard({
     mutationFn: async () => {
       let lat: number | null = null;
       let lng: number | null = null;
+      let accuracy_m: number | undefined;
       if (!wfh) {
         setLocStatus("Verifying GPS location...");
         const coords = await getCurrentCoords();
         lat = coords.lat;
         lng = coords.lng;
+        accuracy_m = coords.accuracy_m;
         setLocStatus(`GPS verified (${lat.toFixed(4)}, ${lng.toFixed(4)})`);
       } else {
         setLocStatus("Work From Home mode");
       }
+      const reqId = pendingReqId || makeRequestId();
+      setPendingReqId(reqId);
       return api<{ action: "in" | "out"; record: Rec }>("/attendance/punch", {
         method: "POST",
-        body: { lat, lng, wfh },
+        body: {
+          lat,
+          lng,
+          wfh,
+          accuracy_m,
+          request_id: reqId,
+          source: Platform.OS === "web" ? "web" : "mobile",
+        },
       });
     },
     onSuccess: (res) => {
+      setPendingReqId(null);
       qc.invalidateQueries({ queryKey: ["dashboard"] });
       qc.invalidateQueries({ queryKey: ["attendance"] });
       if (res.action === "in") {
@@ -102,6 +128,15 @@ export function PunchCard({
     },
     onError: (e: any) => {
       setLocStatus("");
+      // If 409 indicates the previous attempt already succeeded on the server after a network blip, refresh state cleanly
+      if (e?.status === 409) {
+        setPendingReqId(null);
+        qc.invalidateQueries({ queryKey: ["dashboard"] });
+        qc.invalidateQueries({ queryKey: ["attendance"] });
+      } else if (e?.status && e.status >= 400 && e.status < 500) {
+        // Non-network validation error (e.g. outside geofence, approved leave) -> reset request_id for next attempt
+        setPendingReqId(null);
+      }
       toast(e.message ?? "Punch failed", "error");
     },
   });

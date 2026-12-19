@@ -30,6 +30,7 @@ from services.attendance_service import (
     DEFAULT_EXTENDED_POLICY,
     DEFAULT_PRIVACY_POLICY,
     get_org_attendance_bundle,
+    process_missed_checkouts,
     record_unified_punch,
     resolve_effective_shift,
 )
@@ -166,6 +167,9 @@ class OrgPolicyIn(BaseModel):
     timezone: Optional[str] = None
     working_days: Optional[list[str]] = None
     weekly_holidays: Optional[list[str]] = None
+    saturday_rule: Optional[Literal["all_off", "all_working", "alternate_even_off", "alternate_odd_off", "custom"]] = None
+    working_saturdays: Optional[list[int]] = None
+    off_saturdays: Optional[list[int]] = None
     shift_start: Optional[str] = None
     shift_end: Optional[str] = None
     grace_minutes: Optional[int] = Field(default=None, ge=0, le=180)
@@ -176,7 +180,12 @@ class OrgPolicyIn(BaseModel):
     break_minutes: Optional[int] = Field(default=None, ge=0, le=240)
     overtime_after_hours: Optional[float] = Field(default=None, ge=1.0, le=20.0)
     allow_overnight_shifts: Optional[bool] = None
+    allow_multi_session: Optional[bool] = None
+    enforce_assigned_campus: Optional[bool] = None
+    geofence_on_checkout: Optional[bool] = None
+    block_holiday_punch: Optional[bool] = None
     missed_checkout_action: Optional[Literal["flag_for_review", "auto_close_shift_end", "mark_half_day"]] = None
+    missed_checkout_grace_minutes: Optional[int] = Field(default=None, ge=30, le=720)
     correction_window_days: Optional[int] = Field(default=None, ge=1, le=90)
     require_offline_approval: Optional[bool] = None
     allow_self_approval: Optional[bool] = None
@@ -208,6 +217,48 @@ async def update_org_attendance_policy(
     await db.organisations.update_one({"id": oid}, {"$set": set_doc})
     await record_audit(oid, user["id"], "update_attendance_policy", "organisation", oid, before=before, after=after)
     return {"ok": True, "attendance_policy": after}
+
+
+@router.get("/org-admin/missed-checkouts")
+async def list_missed_checkouts(
+    limit: int = Query(default=100, ge=1, le=500),
+    user: dict = Depends(require_roles("org_admin", "hr_admin", "principal", "hod")),
+):
+    oid = org_id_of(user)
+    q: dict[str, Any] = {"org_id": oid, "missed_checkout": True}
+    if user["role"] == "hod":
+        dept = user.get("department")
+        dept_uids = [u["id"] for u in await db.users.find({"org_id": oid, "department": dept}, {"_id": 0, "id": 1}).to_list(500)]
+        q["user_id"] = {"$in": dept_uids}
+    recs = await db.attendance.find(q, NO_ID).sort("date", -1).limit(limit).to_list(limit)
+    uids = list({r["user_id"] for r in recs})
+    users_map = {
+        u["id"]: {"name": u.get("name"), "employee_code": u.get("employee_code"), "department": u.get("department")}
+        for u in await db.users.find({"org_id": oid, "id": {"$in": uids}}, {"_id": 0, "id": 1, "name": 1, "employee_code": 1, "department": 1}).to_list(500)
+    }
+    return [{**r, "employee": users_map.get(r["user_id"], {})} for r in recs]
+
+
+@router.post("/org-admin/missed-checkouts/run")
+async def run_org_missed_checkouts(
+    dry_run: bool = False,
+    user: dict = Depends(require_roles("org_admin", "hr_admin")),
+):
+    oid = org_id_of(user)
+    return await process_missed_checkouts(org_id=oid, dry_run=dry_run, actor_id=user["id"])
+
+
+@router.get("/org-admin/audit-logs")
+async def get_org_audit_logs(
+    limit: int = Query(default=100, ge=1, le=500),
+    action: Optional[str] = None,
+    user: dict = Depends(require_roles("org_admin", "hr_admin", "principal")),
+):
+    oid = org_id_of(user)
+    q: dict[str, Any] = {"org_id": oid}
+    if action:
+        q["action"] = action
+    return await db.audit_logs.find(q, NO_ID).sort("at", -1).limit(limit).to_list(limit)
 
 
 # ========================================================================

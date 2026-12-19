@@ -52,10 +52,14 @@ async def require_phase_a_module(oid: str, module_key: Literal["assets", "helpde
 
 
 def _has_asset_admin(user: dict) -> bool:
-    if user.get("role") in ("org_admin", "hr_admin", "principal"):
+    from core import user_roles
+    active_role = user.get("role")
+    if active_role not in set(user_roles(user)):
+        return False
+    if active_role in ("org_admin", "hr_admin", "principal"):
         return True
     perms = set(user.get("permissions") or [])
-    return "asset_manager" in perms
+    return "asset_manager" in perms and active_role != "employee"
 
 
 def _has_grievance_access(user: dict) -> bool:

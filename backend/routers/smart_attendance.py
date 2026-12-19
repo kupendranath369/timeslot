@@ -839,5 +839,9 @@ async def regularization_audit_history(rid: str, user: dict = Depends(current_us
         raise HTTPException(404, "Regularisation request not found")
     if user["role"] == "employee" and reg["user_id"] != user["id"]:
         raise HTTPException(403, "Access denied")
+    if user["role"] == "hod" and reg["user_id"] != user["id"]:
+        emp_doc = await db.users.find_one(org_filter(user, {"id": reg["user_id"]}), {"_id": 0, "department": 1})
+        if not emp_doc or emp_doc.get("department") != user.get("department"):
+            raise HTTPException(403, "Access denied: employee is outside your department")
     logs = await db.audit_logs.find(org_filter(user, {"entity_type": "regularization", "entity_id": rid}), NO_ID).sort("created_at", -1).to_list(50)
     return {"regularization": reg, "audit_history": reg.get("audit_history") or [], "audit_logs": logs}

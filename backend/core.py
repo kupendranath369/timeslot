@@ -382,10 +382,21 @@ async def current_user(request: Request) -> dict:
     return user
 
 
+def validate_new_password(password: str) -> None:
+    """Enforce standardised strong password policy for new passwords (Stage 4B.1)."""
+    if not password or len(password) < 12 or len(password) > 128:
+        raise HTTPException(400, "Password must be between 12 and 128 characters.")
+    if not any(c.isupper() for c in password) or not any(c.islower() for c in password) or not any(c.isdigit() for c in password):
+        raise HTTPException(400, "Password must include at least one uppercase letter, one lowercase letter, and one number.")
+
+
 def require_roles(*roles: str):
     async def dep(user: dict = Depends(current_user)):
         allowed = set(roles)
-        if user["role"] not in allowed and not (set(user_roles(user)) & allowed):
+        active_role = user.get("role")
+        # Stage 4B.1: Strictly enforce active role validated against backend-authorised assignments.
+        auth_roles = set(user["roles"]) if user.get("roles") else set(user_roles(user))
+        if active_role not in allowed or active_role not in auth_roles:
             raise HTTPException(403, "You don't have access to this resource")
         return user
 

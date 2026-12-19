@@ -55,10 +55,19 @@ from core import (
     reserve_org_employee_slot,
     resolve_user_or_rt,
     today_ist,
+    validate_new_password,
     verify_pw,
 )
 from routers import biometric_hw, employee_auth, employees_ext, organisations, phase_a_hrms, role_dashboards, smart_attendance, stage3_institutional, stage3c_hr_payroll, stage3d_education, super_admin
-from services.attendance_service import DEFAULT_ATTENDANCE_CONFIG, enforce_attendance_channel, get_org_attendance_bundle
+from services.attendance_service import (
+    DEFAULT_ATTENDANCE_CONFIG,
+    count_working_days,
+    enforce_attendance_channel,
+    get_active_or_today_record,
+    get_org_attendance_bundle,
+    is_weekly_off_date,
+    record_unified_punch,
+)
 from storage import build_org_key, get_storage, read_bounded_upload, validate_file_signature, validate_safe_key
 
 ROOT_DIR = Path(__file__).parent
@@ -240,14 +249,14 @@ HOLIDAYS = {
 }
 
 
-def is_off_day(d: date, hol: Optional[dict] = None) -> bool:
-    return d.weekday() >= 5 or d.isoformat() in (HOLIDAYS if hol is None else hol)
+def is_off_day(d: date, hol: Optional[dict] = None, policy: Optional[dict] = None) -> bool:
+    return is_weekly_off_date(d, policy) or d.isoformat() in (HOLIDAYS if hol is None else hol)
 
 
-def business_days(start: date, end: date, hol: Optional[dict] = None) -> float:
+def business_days(start: date, end: date, hol: Optional[dict] = None, policy: Optional[dict] = None) -> float:
     n, d = 0, start
     while d <= end:
-        if not is_off_day(d, hol):
+        if not is_off_day(d, hol, policy):
             n += 1
         d += timedelta(days=1)
     return float(n)
@@ -346,6 +355,10 @@ class PunchIn(BaseModel):
     lat: Optional[float] = None
     lng: Optional[float] = None
     force_out: bool = False
+    request_id: Optional[str] = None
+    accuracy_m: Optional[float] = None
+    is_mocked: bool = False
+    source: Literal["mobile", "web"] = "mobile"
 
 
 class RegularizeIn(BaseModel):
@@ -706,7 +719,9 @@ async def me(user: dict = Depends(current_user)):
 # ---------------------------------------------------------------- dashboard
 
 
-async def today_record(user_id: str) -> Optional[dict]:
+async def today_record(user_id: str, oid: Optional[str] = None, tz_name: str = "Asia/Kolkata") -> Optional[dict]:
+    if oid:
+        return await get_active_or_today_record(oid, user_id, tz_name)
     return await db.attendance.find_one({"user_id": user_id, "date": today_ist().isoformat()}, NO_ID)
 
 
@@ -714,12 +729,16 @@ async def today_record(user_id: str) -> Optional[dict]:
 async def dashboard_summary(user: dict = Depends(current_user)):
     uid = user["id"]
     oid = org_id_of(user)
-    settings, office, rec, anns, org = await asyncio.gather(
+    org = await db.organisations.find_one(
+        {"id": oid},
+        {"_id": 0, "id": 1, "name": 1, "category": 1, "timezone": 1, "joining_code": 1, "attendance_config": 1, "attendance_methods": 1, "attendance_policy": 1, "education_mode": 1},
+    )
+    org_tz = (org or {}).get("timezone") or ((org or {}).get("attendance_policy") or {}).get("timezone") or "Asia/Kolkata"
+    settings, office, rec, anns = await asyncio.gather(
         get_settings(oid),
         db.offices.find_one({"org_id": oid, "id": user.get("office_id", "blr")}, NO_ID),
-        today_record(uid),
+        today_record(uid, oid, org_tz),
         db.announcements.find({"org_id": oid}, NO_ID).sort("created_at", -1).limit(3).to_list(3),
-        db.organisations.find_one({"id": oid}, {"_id": 0, "id": 1, "name": 1, "category": 1, "timezone": 1, "joining_code": 1, "attendance_config": 1, "attendance_methods": 1, "attendance_policy": 1, "education_mode": 1}),
     )
     my_pending = sum(await asyncio.gather(
         db.leaves.count_documents({"org_id": oid, "user_id": uid, "status": "pending"}),
@@ -756,45 +775,26 @@ def _punch_lock(uid: str) -> asyncio.Lock:
 
 @api.post("/attendance/punch")
 async def punch(body: PunchIn, user: dict = Depends(current_user)):
+    """
+    Backward-compatible attendance punch endpoint unified onto the authoritative
+    attendance_service.record_unified_punch engine (Stage 4B.1).
+    """
     oid = org_id_of(user)
-    _, cfg, methods, _ = await get_org_attendance_bundle(oid, user.get("office_id"))
-    enforce_attendance_channel(cfg, methods, "mobile", "wfh" if body.wfh else "gps")
-    async with _punch_lock(user["id"]):
-        rec = await today_record(user["id"])
-        if rec and rec.get("punch_out"):
-            raise HTTPException(400, "You've already completed today's shift")
-        distance = None
-        office = await db.offices.find_one(org_filter(user, {"id": user.get("office_id")}), NO_ID)
-        if body.lat is not None and body.lng is not None and office:
-            distance = round(haversine_m(body.lat, body.lng, office["lat"], office["lng"]))
-        wfh = body.wfh if not rec else rec.get("mode") == "wfh"
-        if not wfh and not rec:  # geofence applies to punch-in only; punch-out is allowed from anywhere
-            if distance is None:
-                raise HTTPException(400, "Location is needed to punch from office. Turn on WFH if you're working remotely.")
-            if distance > office["radius_m"]:
-                raise HTTPException(400, f"You're {distance/1000:.1f} km from {office['name']}. Move within {office['radius_m']} m or switch to WFH.")
-        n = now_utc()
-        if not rec:
-            settings = await get_settings(oid)
-            rec = {
-                "id": new_id(), "org_id": oid, "user_id": user["id"], "date": today_ist().isoformat(), "punch_in": n.isoformat(), "punch_out": None,
-                "mode": "wfh" if wfh else "office", "in_lat": body.lat, "in_lng": body.lng, "in_distance_m": distance,
-                "status": status_for(n.astimezone(IST), wfh, settings), "hours": 0, "regularized": False,
-            }
-            try:
-                await db.attendance.insert_one(dict(rec))
-            except DuplicateKeyError:
-                raise HTTPException(409, "Duplicate concurrent attendance punch prevented")
-            rec.pop("_id", None)
-            return {"action": "in", "record": rec}
-        # Prevent accidental simultaneous double-tap punch-in from immediately punching out within 2 seconds
-        elapsed_sec = (n - datetime.fromisoformat(rec["punch_in"])).total_seconds()
-        if elapsed_sec < 2.0 and not body.force_out:
-            raise HTTPException(409, "Duplicate concurrent punch request detected; please wait before punching out")
-        hours = round(elapsed_sec / 3600, 2)
-        await db.attendance.update_one({"id": rec["id"], "org_id": oid}, {"$set": {"punch_out": n.isoformat(), "hours": hours, "out_lat": body.lat, "out_lng": body.lng}})
-        rec.update({"punch_out": n.isoformat(), "hours": hours})
-        return {"action": "out", "record": rec}
+    _, cfg, _, _ = await get_org_attendance_bundle(oid, user.get("office_id"))
+    method = "wfh" if body.wfh else ("geofence" if cfg.get("geofence", True) else "gps")
+    return await record_unified_punch(
+        oid=oid,
+        user=user,
+        action="auto",
+        source=body.source,
+        method=method,
+        request_id=body.request_id,
+        lat=body.lat,
+        lng=body.lng,
+        accuracy_m=body.accuracy_m,
+        is_mocked=body.is_mocked,
+        force_out=body.force_out,
+    )
 
 
 @api.get("/attendance/month")
@@ -819,6 +819,7 @@ async def attendance_month(month: str = Query(..., pattern=r"^\d{4}-\d{2}$"), us
             d += timedelta(days=1)
     today = today_ist()
     hol = await holiday_map(user.get("office_id"), oid)
+    _, _, _, org_policy = await get_org_attendance_bundle(oid, user.get("office_id"))
     joined = user.get("joining_date") or "2000-01-01"
     days = []
     counts = {
@@ -829,7 +830,7 @@ async def attendance_month(month: str = Query(..., pattern=r"^\d{4}-\d{2}$"), us
     d = first
     while d <= last:
         k = d.isoformat()
-        is_wknd = d.weekday() >= 5
+        is_wknd = is_weekly_off_date(d, org_policy)
         is_hol = k in hol
         if not is_wknd and not is_hol and d <= today and k >= joined:
             working_days += 1
@@ -926,8 +927,9 @@ async def apply_leave(body: LeaveIn, user: dict = Depends(current_user)):
     if body.half_day and f != t:
         raise HTTPException(400, "Half-day leave must be for a single date")
     hol = await holiday_map(user.get("office_id"), oid)
-    days = 0.5 if body.half_day else business_days(f, t, hol)
-    if body.half_day and is_off_day(f, hol):
+    _, _, _, org_policy = await get_org_attendance_bundle(oid, user.get("office_id"))
+    days = 0.5 if body.half_day else business_days(f, t, hol, org_policy)
+    if body.half_day and is_off_day(f, hol, org_policy):
         days = 0
     if days <= 0:
         raise HTTPException(400, "Selected dates fall on weekends or holidays")
@@ -955,8 +957,10 @@ async def leave_preview(from_date: str, to_date: str, half_day: bool = False, us
     f, t = parse_date(from_date), parse_date(to_date)
     if t < f:
         return {"days": 0}
-    hol = await holiday_map(user.get("office_id"), org_id_of(user))
-    return {"days": (0.5 if not is_off_day(f, hol) else 0) if half_day else business_days(f, t, hol)}
+    oid = org_id_of(user)
+    hol = await holiday_map(user.get("office_id"), oid)
+    _, _, _, org_policy = await get_org_attendance_bundle(oid, user.get("office_id"))
+    return {"days": (0.5 if not is_off_day(f, hol, org_policy) else 0) if half_day else business_days(f, t, hol, org_policy)}
 
 
 # ---------------------------------------------------------------- payslips & documents
@@ -1098,11 +1102,19 @@ COLL = {"leave": "leaves", "regularization": "regularizations", "claim": "claims
 
 
 @api.get("/approvals")
-async def approvals(user: dict = Depends(require_roles("manager", "hr_admin", "org_admin"))):
+async def approvals(user: dict = Depends(require_roles("manager", "hod", "principal", "hr_admin", "org_admin"))):
     oid = org_id_of(user)
-    q = {"org_id": oid, "status": "pending", "user_id": {"$ne": user["id"]}}
+    q: dict = {"org_id": oid, "status": "pending", "user_id": {"$ne": user["id"]}}
     if user["role"] == "manager":
         q["approver_id"] = user["id"]
+    elif user["role"] == "hod":
+        dept = user.get("department")
+        dept_uids = [
+            u["id"]
+            for u in await db.users.find({"org_id": oid, "department": dept}, {"_id": 0, "id": 1}).to_list(500)
+            if u["id"] != user["id"]
+        ]
+        q["user_id"] = {"$in": dept_uids}
     leaves, regs, claims = await asyncio.gather(
         db.leaves.find(q, NO_ID).sort("created_at", -1).to_list(200),
         db.regularizations.find(q, NO_ID).sort("created_at", -1).to_list(200),
@@ -1115,16 +1127,20 @@ async def approvals(user: dict = Depends(require_roles("manager", "hr_admin", "o
 
 
 @api.post("/approvals/{kind}/{item_id}")
-async def decide(kind: Literal["leave", "regularization", "claim"], item_id: str, body: DecisionIn, user: dict = Depends(require_roles("manager", "hr_admin", "org_admin"))):
+async def decide(kind: Literal["leave", "regularization", "claim"], item_id: str, body: DecisionIn, user: dict = Depends(require_roles("manager", "hod", "principal", "hr_admin", "org_admin"))):
     coll = db[COLL[kind]]
     oid = org_id_of(user)
     item = await coll.find_one({"id": item_id, "org_id": oid}, NO_ID)
     if not item or item["status"] != "pending":
         raise HTTPException(404, "Request not found or already processed")
-    if user["role"] == "manager" and item["approver_id"] != user["id"]:
-        raise HTTPException(403, "This request isn't assigned to you")
     if item["user_id"] == user["id"]:
         raise HTTPException(403, "You can't approve your own request")
+    if user["role"] == "manager" and item.get("approver_id") != user["id"]:
+        raise HTTPException(403, "This request isn't assigned to you")
+    if user["role"] == "hod":
+        emp_doc = await db.users.find_one({"id": item["user_id"], "org_id": oid}, {"_id": 0, "department": 1})
+        if not emp_doc or emp_doc.get("department") != user.get("department"):
+            raise HTTPException(403, "You can only approve requests within your own department")
     status = "approved" if body.action == "approve" else "rejected"
     now_iso = now_utc().isoformat()
     # Atomically claim pending item first to prevent concurrent double-approval / double-deduction
@@ -1162,6 +1178,8 @@ async def decide(kind: Literal["leave", "regularization", "claim"], item_id: str
     if kind == "regularization":
         update["$push"] = {"audit_history": {"event": status, "actor_id": user["id"], "actor_name": user["name"], "at": now_iso, "comment": body.comment}}
         await record_audit(oid, user["id"], f"regularization_{status}", "regularization", item_id, before=item.get("original_record"), after={"status": status, "comment": body.comment})
+    else:
+        await record_audit(oid, user["id"], f"{kind}_{status}", kind, item_id, after={"status": status, "comment": body.comment, "target_user_id": item["user_id"]})
     await coll.update_one({"id": item_id}, update)
     return {"ok": True, "status": status}
 
