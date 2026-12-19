@@ -11,8 +11,34 @@ import { Button, ChipRow, Field, Segmented, Sheet, T } from "@/src/components/ui
 import { useToast } from "@/src/toast";
 import { radius, spacing, useTheme } from "@/src/theme";
 
-type LeaveType = "casual" | "sick" | "earned";
+type LeaveType =
+  | "casual"
+  | "sick"
+  | "earned"
+  | "maternity"
+  | "paternity"
+  | "comp_off"
+  | "lwp"
+  | "half_day"
+  | "short_leave"
+  | "on_duty"
+  | "academic";
 type DurationMode = "full_day" | "half_day" | "short_leave";
+
+const DEFAULT_LEAVE_LABELS: Record<LeaveType, string> = {
+  casual: "Casual Leave",
+  sick: "Sick Leave",
+  earned: "Earned Leave",
+  maternity: "Maternity Leave",
+  paternity: "Paternity Leave",
+  comp_off: "Compensatory Off",
+  lwp: "Leave Without Pay",
+  half_day: "Half-Day Leave",
+  short_leave: "Short Leave",
+  on_duty: "On Duty",
+  academic: "Academic Leave",
+};
+const UNLIMITED_LEAVE_TYPES = new Set<string>(["lwp", "on_duty", "academic"]);
 
 function nextWorkday() {
   let d = dayjs().add(1, "day");
@@ -83,7 +109,7 @@ function addHours(hhmm: string, hrs: number): string {
   return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
 }
 
-export function ApplyLeaveSheet({ visible, onClose, balance }: { visible: boolean; onClose: () => void; balance: Record<LeaveType, number> }) {
+export function ApplyLeaveSheet({ visible, onClose, balance }: { visible: boolean; onClose: () => void; balance: Record<string, number> }) {
   const { colors } = useTheme();
   const toast = useToast();
   const qc = useQueryClient();
@@ -135,6 +161,32 @@ export function ApplyLeaveSheet({ visible, onClose, balance }: { visible: boolea
           : ""
     : "";
 
+  const policiesQ = useQuery({
+    queryKey: ["hr-leave-policies"],
+    queryFn: () => api<Record<string, { label?: string; enabled?: boolean; paid?: boolean; annual_allocation?: number }>>("/hr/leave-policies"),
+    enabled: visible && !!user,
+  });
+
+  const leaveOptions: { value: LeaveType; label: string }[] = (() => {
+    const pol = policiesQ.data;
+    if (!pol) {
+      return [
+        { value: "casual", label: `Casual (${balance?.casual ?? 0})` },
+        { value: "sick", label: `Sick (${balance?.sick ?? 0})` },
+        { value: "earned", label: `Earned (${balance?.earned ?? 0})` },
+      ];
+    }
+    return (Object.keys(DEFAULT_LEAVE_LABELS) as LeaveType[])
+      .filter((k) => pol[k]?.enabled !== false)
+      .map((k) => {
+        const lbl = pol[k]?.label || DEFAULT_LEAVE_LABELS[k];
+        return {
+          value: k,
+          label: UNLIMITED_LEAVE_TYPES.has(k) ? lbl : `${lbl} (${balance?.[k] ?? pol[k]?.annual_allocation ?? 0})`,
+        };
+      });
+  })();
+
   const preview = useQuery({
     queryKey: ["leave-preview", from, effectiveTo, half],
     queryFn: () => api<{ days: number }>(`/leaves/preview?from_date=${from}&to_date=${effectiveTo}&half_day=${half}`),
@@ -142,8 +194,8 @@ export function ApplyLeaveSheet({ visible, onClose, balance }: { visible: boolea
   });
 
   const days = isShort ? (shortHours > 0 ? Math.round((shortHours / 8) * 100) / 100 : 0) : (preview.data?.days ?? 0);
-  const available = balance?.[type] ?? 0;
-  const over = days > available;
+  const available = balance?.[type] ?? policiesQ.data?.[type]?.annual_allocation ?? 0;
+  const over = !UNLIMITED_LEAVE_TYPES.has(type) && days > available;
 
   const m = useMutation({
     mutationFn: () =>
@@ -197,11 +249,7 @@ export function ApplyLeaveSheet({ visible, onClose, balance }: { visible: boolea
         testID="leave-type"
         value={type}
         onChange={setType}
-        options={[
-          { key: "casual", label: `Casual · ${balance?.casual ?? 0}` },
-          { key: "sick", label: `Sick · ${balance?.sick ?? 0}` },
-          { key: "earned", label: `Earned · ${balance?.earned ?? 0}` },
-        ]}
+        options={leaveOptions.map((o) => ({ key: o.value, label: o.label }))}
       />
 
       <Segmented

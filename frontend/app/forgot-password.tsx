@@ -80,7 +80,7 @@ export default function ForgotPasswordScreen() {
             label="Employee ID"
             value={employeeId}
             onChangeText={setEmployeeId}
-            placeholder="e.g. SIT004"
+            placeholder="e.g. EMP001"
             autoCapitalize="characters"
           />
 

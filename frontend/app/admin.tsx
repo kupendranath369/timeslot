@@ -256,7 +256,7 @@ function EmployeeSheet({
             onChangeText={(v) => set("email", v)}
             autoCapitalize="none"
             keyboardType="email-address"
-            placeholder="name@timemark.in"
+            placeholder="name@institution.edu"
           />
         </>
       )}

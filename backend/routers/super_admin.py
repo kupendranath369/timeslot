@@ -439,6 +439,10 @@ async def manage_organisation(org_id: str, body: OrgAdminActionIn, user: dict = 
     # Immediate session revocation across the entire organisation upon suspension/rejection
     if body.status in ("suspended", "rejected") and prev_status != body.status:
         await db.users.update_many({"org_id": org_id}, {"$inc": {"token_version": 1}})
+    from core import invalidate_org_status_cache
+    from services.attendance_service import invalidate_org_cache
+    invalidate_org_status_cache(org_id)
+    invalidate_org_cache(org_id)
 
     action_name = "super_admin_org_updated"
     if body.status and body.status != prev_status:

@@ -343,6 +343,28 @@ async def record_audit(
     )
 
 
+_ORG_STATUS_CACHE: dict[str, tuple[float, Optional[dict]]] = {}
+_ORG_STATUS_TTL_SEC = 10.0
+
+
+def invalidate_org_status_cache(oid: Optional[str] = None) -> None:
+    if oid is None:
+        _ORG_STATUS_CACHE.clear()
+    else:
+        _ORG_STATUS_CACHE.pop(oid, None)
+
+
+async def _get_org_status_cached(oid: str) -> Optional[dict]:
+    import time as _t
+    now_m = _t.monotonic()
+    hit = _ORG_STATUS_CACHE.get(oid)
+    if hit and (now_m - hit[0]) < _ORG_STATUS_TTL_SEC:
+        return hit[1]
+    org = await db.organisations.find_one({"id": oid}, {"_id": 0, "status": 1, "name": 1})
+    _ORG_STATUS_CACHE[oid] = (now_m, org)
+    return org
+
+
 async def current_user(request: Request) -> dict:
     # Strictly require Authorization: Bearer header; general session JWTs in query params are rejected
     auth = request.headers.get("authorization", "")
@@ -363,7 +385,7 @@ async def current_user(request: Request) -> dict:
     # Check organisation status for non-super-admin users (fail closed if missing or unknown)
     if user.get("role") != "super_admin":
         oid = org_id_of(user)
-        org = await db.organisations.find_one({"id": oid}, {"_id": 0, "status": 1, "name": 1})
+        org = await _get_org_status_cached(oid)
         if not org:
             raise HTTPException(403, "Organisation record not found or deactivated")
         if org.get("status") == "suspended":

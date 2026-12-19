@@ -233,13 +233,17 @@ async def get_employee_sensitive_info(
 # ========================================================================
 
 DEFAULT_LEAVE_POLICIES: dict[str, dict[str, Any]] = {
-    "casual": {"label": "Casual Leave", "annual_allocation": 12, "monthly_accrual": 1.0, "carry_forward_max": 0, "paid": True, "requires_document": False},
-    "sick": {"label": "Sick Leave", "annual_allocation": 10, "monthly_accrual": 0.83, "carry_forward_max": 5, "paid": True, "requires_document": False},
-    "earned": {"label": "Earned Leave", "annual_allocation": 15, "monthly_accrual": 1.25, "carry_forward_max": 30, "paid": True, "requires_document": False},
-    "maternity": {"label": "Maternity Leave", "annual_allocation": 182, "monthly_accrual": 0.0, "carry_forward_max": 0, "paid": True, "requires_document": True},
-    "paternity": {"label": "Paternity Leave", "annual_allocation": 15, "monthly_accrual": 0.0, "carry_forward_max": 0, "paid": True, "requires_document": False},
-    "comp_off": {"label": "Compensatory Off", "annual_allocation": 0, "monthly_accrual": 0.0, "carry_forward_max": 5, "paid": True, "requires_document": False},
-    "lwp": {"label": "Leave Without Pay", "annual_allocation": 365, "monthly_accrual": 0.0, "carry_forward_max": 0, "paid": False, "requires_document": False},
+    "casual": {"label": "Casual Leave", "annual_allocation": 12, "monthly_accrual": 1.0, "carry_forward_max": 0, "paid": True, "requires_document": False, "enabled": True},
+    "sick": {"label": "Sick Leave", "annual_allocation": 10, "monthly_accrual": 0.83, "carry_forward_max": 5, "paid": True, "requires_document": False, "enabled": True},
+    "earned": {"label": "Earned Leave", "annual_allocation": 15, "monthly_accrual": 1.25, "carry_forward_max": 30, "paid": True, "requires_document": False, "enabled": True},
+    "maternity": {"label": "Maternity Leave", "annual_allocation": 182, "monthly_accrual": 0.0, "carry_forward_max": 0, "paid": True, "requires_document": True, "enabled": True},
+    "paternity": {"label": "Paternity Leave", "annual_allocation": 15, "monthly_accrual": 0.0, "carry_forward_max": 0, "paid": True, "requires_document": False, "enabled": True},
+    "comp_off": {"label": "Compensatory Off", "annual_allocation": 0, "monthly_accrual": 0.0, "carry_forward_max": 5, "paid": True, "requires_document": False, "enabled": True},
+    "lwp": {"label": "Leave Without Pay", "annual_allocation": 365, "monthly_accrual": 0.0, "carry_forward_max": 0, "paid": False, "requires_document": False, "enabled": True},
+    "half_day": {"label": "Half-Day Leave", "annual_allocation": 12, "monthly_accrual": 0.0, "carry_forward_max": 0, "paid": True, "requires_document": False, "enabled": True},
+    "short_leave": {"label": "Short Leave", "annual_allocation": 12, "monthly_accrual": 0.0, "carry_forward_max": 0, "paid": True, "requires_document": False, "enabled": True},
+    "on_duty": {"label": "On Duty", "annual_allocation": 30, "monthly_accrual": 0.0, "carry_forward_max": 0, "paid": True, "requires_document": False, "enabled": True},
+    "academic": {"label": "Academic Leave", "annual_allocation": 15, "monthly_accrual": 0.0, "carry_forward_max": 0, "paid": True, "requires_document": False, "enabled": True},
 }
 
 

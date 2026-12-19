@@ -954,6 +954,13 @@ async def bulk_import_employees(file: UploadFile = File(...), user: dict = Depen
         created.append({"row": idx, "name": name, "email": email, "employee_code": code, "activation_code": doc["activation_code"]})
 
     await record_audit(oid, user["id"], "employees_bulk_imported", "user", oid, after={"created": len(created), "duplicates": len(duplicates), "errors": len(errors)})
+    err_buf = io.StringIO()
+    err_w = csv.writer(err_buf)
+    err_w.writerow(["Row", "Email", "Employee Code", "Category", "Reason"])
+    for d in duplicates:
+        err_w.writerow([d.get("row"), d.get("email"), d.get("employee_code", ""), "duplicate", d.get("reason")])
+    for e in errors:
+        err_w.writerow([e.get("row"), e.get("email"), "", "error", e.get("error")])
     return {
         "total_rows": len(rows),
         "created_count": len(created),
@@ -962,4 +969,5 @@ async def bulk_import_employees(file: UploadFile = File(...), user: dict = Depen
         "created": created,
         "duplicates": duplicates,
         "errors": errors,
+        "errors_csv": err_buf.getvalue() if (duplicates or errors) else "",
     }

@@ -81,8 +81,16 @@ INDEXES: dict[str, list[IndexModel]] = {
         IndexModel([("org_id", ASCENDING), ("employee_code", ASCENDING)], name="org_employee_code_unique", unique=True, partialFilterExpression={"org_id": {"$type": "string"}}),
         IndexModel([("google_email", ASCENDING)], name="google_email"),
     ],
-    "attendance": [IndexModel([("user_id", ASCENDING), ("date", ASCENDING)], name="user_date", unique=True), IndexModel([("org_id", ASCENDING), ("date", ASCENDING)], name="org_date")],
-    "leaves": [IndexModel([("org_id", ASCENDING), ("user_id", ASCENDING), ("created_at", DESCENDING)], name="org_user_created"), IndexModel([("approver_id", ASCENDING), ("status", ASCENDING)], name="approver_status")],
+    "attendance": [
+        IndexModel([("user_id", ASCENDING), ("date", ASCENDING)], name="user_date", unique=True),
+        IndexModel([("org_id", ASCENDING), ("date", ASCENDING)], name="org_date"),
+        IndexModel([("org_id", ASCENDING), ("user_id", ASCENDING), ("punch_out", ASCENDING), ("date", DESCENDING)], name="org_user_open_date"),
+    ],
+    "leaves": [
+        IndexModel([("org_id", ASCENDING), ("user_id", ASCENDING), ("created_at", DESCENDING)], name="org_user_created"),
+        IndexModel([("org_id", ASCENDING), ("user_id", ASCENDING), ("status", ASCENDING), ("from_date", ASCENDING), ("to_date", ASCENDING)], name="org_user_status_dates"),
+        IndexModel([("approver_id", ASCENDING), ("status", ASCENDING)], name="approver_status"),
+    ],
     "regularizations": [IndexModel([("org_id", ASCENDING), ("user_id", ASCENDING), ("created_at", DESCENDING)], name="org_user_created"), IndexModel([("approver_id", ASCENDING), ("status", ASCENDING)], name="approver_status")],
     "claims": [IndexModel([("org_id", ASCENDING), ("user_id", ASCENDING), ("created_at", DESCENDING)], name="org_user_created"), IndexModel([("approver_id", ASCENDING), ("status", ASCENDING)], name="approver_status")],
     "payslips": [IndexModel([("user_id", ASCENDING), ("month", DESCENDING)], name="user_month", unique=True)],
@@ -111,7 +119,13 @@ INDEXES: dict[str, list[IndexModel]] = {
     "face_verifications": [IndexModel([("org_id", ASCENDING), ("status", ASCENDING), ("created_at", DESCENDING)], name="org_status_created")],
     "punch_requests": [IndexModel([("org_id", ASCENDING), ("request_id", ASCENDING)], name="org_punch_req", unique=True)],
     "notifications": [IndexModel([("user_id", ASCENDING), ("created_at", DESCENDING)], name="user_created_desc"), IndexModel([("org_id", ASCENDING), ("user_id", ASCENDING), ("read", ASCENDING)], name="org_user_read")],
-    "audit_logs": [IndexModel([("org_id", ASCENDING), ("created_at", DESCENDING)], name="org_created_desc")],
+    "audit_logs": [
+        IndexModel([("org_id", ASCENDING), ("created_at", DESCENDING)], name="org_created_desc"),
+        IndexModel([("org_id", ASCENDING), ("at", DESCENDING)], name="org_at_desc"),
+    ],
+    "rosters": [IndexModel([("org_id", ASCENDING), ("scope", ASCENDING), ("user_id", ASCENDING), ("effective_from", DESCENDING)], name="org_scope_user_eff")],
+    "policy_history": [IndexModel([("org_id", ASCENDING), ("at", DESCENDING)], name="org_at_desc")],
+    "designations": [IndexModel([("org_id", ASCENDING), ("name", ASCENDING)], name="org_name")],
     "departments": [IndexModel([("org_id", ASCENDING), ("name", ASCENDING)], name="org_name")],
     "offices": [IndexModel([("org_id", ASCENDING), ("id", ASCENDING)], name="org_office_id")],
     "shifts": [IndexModel([("org_id", ASCENDING), ("name", ASCENDING)], name="org_name")],
@@ -983,7 +997,7 @@ POLICIES = [
     {"id": "pol-leave", "title": "Leave Policy 2026", "category": "Policy", "body": "Every employee receives 12 Casual, 10 Sick and 18 Earned leaves per calendar year. Casual leaves cannot be carried forward. Earned leaves up to 30 days may be carried forward. Sick leave beyond 2 consecutive days needs a medical certificate. All leave is approved by your reporting manager in Clock-iN."},
     {"id": "pol-wfh", "title": "Work From Home Policy", "category": "Policy", "body": "Employees may work from home up to 2 days per week with manager consent. Mark WFH on the punch card before punching in. Be reachable during core hours 11:00–16:00 IST. Office punches must be recorded within the office geofence."},
     {"id": "pol-reimb", "title": "Reimbursement Policy", "category": "Policy", "body": "Submit claims within 30 days of the expense with a clear receipt. Monthly limits: Internet ₹1,500, Food ₹3,000 (client meetings), Travel as per actuals for approved trips, Medical up to ₹15,000 per year. Approved claims are paid with the next payroll run."},
-    {"id": "pol-coc", "title": "Code of Conduct", "category": "Policy", "body": "Clock-iN expects every colleague to act with integrity, respect and fairness. Harassment of any kind is not tolerated. Report concerns to HR in confidence at hr@timemark.in. Protect company and customer data at all times."},
+    {"id": "pol-coc", "title": "Code of Conduct", "category": "Policy", "body": "Clock-In expects every colleague to act with integrity, respect and fairness. Harassment of any kind is not tolerated. Report concerns to your organisation's HR department in confidence. Protect institutional and employee data at all times."},
 ]
 
 

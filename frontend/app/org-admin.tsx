@@ -8,12 +8,18 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { API_BASE, api, authHeaders, buildAuthorizedUrl } from "@/src/api";
 import { useAuth } from "@/src/auth";
 import { StackHeader } from "@/src/components/StackHeader";
+import {
+  AttendancePoliciesPanel,
+  AuditLogsPanel,
+  DesignationsAndCampusPanel,
+  MissedCheckoutsPanel,
+} from "@/src/components/Stage4B2HrPanels";
 import { Button, Card, Field, StatusBadge, T } from "@/src/components/ui";
 import { fmtDate } from "@/src/format";
 import { radius, spacing, useTheme } from "@/src/theme";
 import { useToast } from "@/src/toast";
 
-type Section = "policies" | "biometric" | "hr_payroll" | "employees" | "structure" | "geofences" | "reviews";
+type Section = "policies" | "attendance_policies" | "missed_checkouts" | "audit_logs" | "biometric" | "hr_payroll" | "employees" | "structure" | "geofences" | "reviews";
 
 const METHOD_LABELS: { key: string; label: string; desc: string }[] = [
   { key: "gps", label: "GPS Attendance", desc: "Capture location coordinates on check-in" },
@@ -824,6 +830,9 @@ export default function OrgAdminPortal() {
 
   const NAV: { key: Section; label: string; icon: string }[] = [
     { key: "policies", label: "Org & Methods", icon: "settings-outline" },
+    { key: "attendance_policies", label: "Attendance Policies", icon: "time-outline" },
+    { key: "missed_checkouts", label: "Missed Checkouts", icon: "alert-circle-outline" },
+    { key: "audit_logs", label: "Audit Logs", icon: "document-text-outline" },
     { key: "biometric", label: "Biometric Devices", icon: "hardware-chip-outline" },
     { key: "hr_payroll", label: "HR, Payroll & Reports", icon: "cash-outline" },
     { key: "employees", label: "Employees & Bulk", icon: "people-outline" },
@@ -883,6 +892,10 @@ export default function OrgAdminPortal() {
             );
           })}
         </View>
+
+        {section === "attendance_policies" && <AttendancePoliciesPanel />}
+        {section === "missed_checkouts" && <MissedCheckoutsPanel />}
+        {section === "audit_logs" && <AuditLogsPanel />}
 
         {/* SECTION 1: ORG & ATTENDANCE METHODS */}
         {section === "policies" && (
@@ -1325,10 +1338,7 @@ export default function OrgAdminPortal() {
                       <Button small variant="secondary" title="Approve" onPress={() => payrollRunAction.mutate({ id: run.id, act: "approve" })} />
                     )}
                     {run.status === "approved" && (
-                      <>
-                        <Button small title="Publish" onPress={() => payrollRunAction.mutate({ id: run.id, act: "publish" })} />
-                        <Button small variant="secondary" title="Publish (Demo)" onPress={() => payrollRunAction.mutate({ id: run.id, act: "publish", demo: true })} />
-                      </>
+                      <Button small title="Publish" onPress={() => payrollRunAction.mutate({ id: run.id, act: "publish" })} />
                     )}
                     {!run.locked && (
                       <Button small variant="danger" title="Lock" onPress={() => payrollRunAction.mutate({ id: run.id, act: "lock" })} />
@@ -1683,6 +1693,7 @@ export default function OrgAdminPortal() {
         {/* SECTION 3: BRANCHES, DEPARTMENTS & SHIFTS */}
         {section === "structure" && (
           <View style={{ gap: spacing.lg }}>
+            <DesignationsAndCampusPanel />
             <Card style={{ gap: spacing.sm }}>
               <T variant="h3">Branches & Campuses ({(branchesQ.data ?? []).length})</T>
               {(branchesQ.data ?? []).map((b) => (
