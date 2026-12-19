@@ -62,7 +62,7 @@ def decrypt_pii_str(val: Any) -> str:
         return val
     try:
         return _get_fernet().decrypt(val[len(ENC_PREFIX):].encode("utf-8")).decode("utf-8")
-    except InvalidToken:
+    except (InvalidToken, RuntimeError, ValueError):
         return "[UNDECRYPTABLE]"
 
 
@@ -82,6 +82,8 @@ def decrypt_pii_dict(val: Any) -> dict[str, Any]:
         return val
     if isinstance(val, str):
         raw = decrypt_pii_str(val)
+        if raw == "[UNDECRYPTABLE]":
+            return {}
         try:
             parsed = json.loads(raw)
             return parsed if isinstance(parsed, dict) else {}
@@ -92,15 +94,23 @@ def decrypt_pii_dict(val: Any) -> dict[str, Any]:
 
 def mask_pan(pan: Optional[str]) -> str:
     s = decrypt_pii_str(pan).strip()
+    if not s:
+        return ""
+    if s == "[UNDECRYPTABLE]" or is_encrypted(s):
+        return "[UNAVAILABLE]"
     if len(s) < 5:
-        return "****" if s else ""
+        return "****"
     return f"{s[:2]}{'*' * (len(s) - 4)}{s[-2:]}"
 
 
 def mask_uan(uan: Optional[str]) -> str:
     s = decrypt_pii_str(uan).strip()
+    if not s:
+        return ""
+    if s == "[UNDECRYPTABLE]" or is_encrypted(s):
+        return "[UNAVAILABLE]"
     if len(s) < 4:
-        return "****" if s else ""
+        return "****"
     return f"{'*' * (len(s) - 4)}{s[-4:]}"
 
 
@@ -112,6 +122,12 @@ def mask_phone(phone: Optional[str]) -> str:
 
 
 def mask_bank_details(bank: Any) -> dict[str, Any]:
+    if not bank:
+        return {}
+    if isinstance(bank, str) and is_encrypted(bank):
+        raw = decrypt_pii_str(bank)
+        if raw == "[UNDECRYPTABLE]":
+            return {"status": "[UNAVAILABLE]"}
     d = decrypt_pii_dict(bank)
     out = dict(d)
     acct = str(out.get("account_number") or out.get("acct") or "").strip()

@@ -324,7 +324,7 @@ async def get_my_profile(user: dict = Depends(current_user)):
             .sort("created_at", -1)
             .to_list(10)
         )
-    u_pub = public_user(user)
+    u_pub = public_user(user, include_masked_pii=True)
     if not u_pub.get("address"):
         u_pub["address"] = {
             "house_flat": "",

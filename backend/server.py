@@ -120,6 +120,7 @@ INDEXES: dict[str, list[IndexModel]] = {
     "punch_requests": [IndexModel([("org_id", ASCENDING), ("request_id", ASCENDING)], name="org_punch_req", unique=True)],
     "notifications": [IndexModel([("user_id", ASCENDING), ("created_at", DESCENDING)], name="user_created_desc"), IndexModel([("org_id", ASCENDING), ("user_id", ASCENDING), ("read", ASCENDING)], name="org_user_read")],
     "audit_logs": [
+        IndexModel([("id", ASCENDING)], name="audit_id_unique", unique=True, sparse=True),
         IndexModel([("org_id", ASCENDING), ("created_at", DESCENDING)], name="org_created_desc"),
         IndexModel([("org_id", ASCENDING), ("at", DESCENDING)], name="org_at_desc"),
     ],
@@ -299,11 +300,18 @@ def compute_payslip(user: dict, month: str, published: bool = True) -> dict:
     deductions = pf + pt + tds
     y, m = map(int, month.split("-"))
     days_in_month = (date(y + (m // 12), (m % 12) + 1, 1) - timedelta(days=1)).day
+    from utils.pii_crypto import mask_bank_details, mask_pan, mask_uan
+    masked_bank = mask_bank_details(user.get("bank_details"))
+    bank_label = (
+        f"{masked_bank.get('bank_name', 'Bank')} {masked_bank.get('account_number', '')}".strip()
+        if masked_bank.get("account_number")
+        else user.get("bank") or "Not Provided"
+    )
     return {
         "id": new_id(), "user_id": user["id"], "month": month, "month_label": month_label(month),
         "employee_name": user["name"], "employee_code": user["employee_code"], "designation": user["designation"],
-        "department": user["department"], "pan": user.get("pan", "ABCDE1234F"), "uan": user.get("uan", "100900200300"),
-        "bank": user.get("bank", "HDFC Bank ••4321"), "paid_days": days_in_month, "total_days": days_in_month,
+        "department": user["department"], "pan": mask_pan(user.get("pan")) or "Not Provided", "uan": mask_uan(user.get("uan")) or "Not Provided",
+        "bank": bank_label, "paid_days": days_in_month, "total_days": days_in_month,
         "earnings": [{"label": "Basic", "amount": basic}, {"label": "HRA", "amount": hra}, {"label": "Special Allowance", "amount": special}],
         "deductions": [{"label": "Provident Fund (PF)", "amount": pf}, {"label": "Professional Tax", "amount": pt}] + ([{"label": "Income Tax (TDS)", "amount": tds}] if tds else []),
         "gross": basic + hra + special, "total_deductions": deductions, "net_pay": basic + hra + special - deductions,
@@ -1015,9 +1023,11 @@ async def documents(user: dict = Depends(current_user)):
     ).to_list(36)
     annual_gross = float(user.get("monthly_gross", 50000)) * 12
     tds = round(sum(sum(d["amount"] for d in s["deductions"] if "TDS" in d["label"]) for s in slips) * 2)
+    from utils.pii_crypto import mask_pan
+    pan_display = mask_pan(user.get("pan")) or "Not Provided"
     form16 = {
         "id": "form16-fy2526", "title": "Form 16 · FY 2025-26", "category": "Tax",
-        "body": f"Certificate under Section 203 of the Income-tax Act, 1961 for tax deducted at source on salary.\n\nEmployer: {employer_name}\nEmployee: {user['name']} ({user.get('pan', 'Not Provided')})\nAssessment Year: 2026-27\n\nGross salary: ₹{annual_gross:,.0f}\nStandard deduction: ₹75,000\nTaxable income: ₹{max(0, annual_gross - 75000):,.0f}\nTotal tax deducted (TDS): ₹{tds:,.0f}\n\nThis is a system-generated document.",
+        "body": f"Certificate under Section 203 of the Income-tax Act, 1961 for tax deducted at source on salary.\n\nEmployer: {employer_name}\nEmployee: {user['name']} ({pan_display})\nAssessment Year: 2026-27\n\nGross salary: ₹{annual_gross:,.0f}\nStandard deduction: ₹75,000\nTaxable income: ₹{max(0, annual_gross - 75000):,.0f}\nTotal tax deducted (TDS): ₹{tds:,.0f}\n\nThis is a system-generated document.",
     }
     return [form16, *POLICIES]
 

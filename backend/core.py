@@ -284,9 +284,29 @@ def org_filter(user: dict, extra: Optional[dict] = None) -> dict:
     return q
 
 
-def public_user(u: dict, admin: bool = False) -> dict:
-    hidden = ("password_hash", "_id") if admin else ("password_hash", "_id", "activation_code")
+def public_user(u: dict, admin: bool = False, include_masked_pii: bool = False) -> dict:
+    # Stage 4C.3A Fix 1: Never expose raw plaintext or raw `enc:v1:` ciphertext for
+    # sensitive financial/tax identifiers (`pan`, `uan`, `bank_details`) in general
+    # user/profile responses. Full values are restricted exclusively to the audited
+    # `/api/hr/employees/{emp_id}/sensitive` endpoint.
+    hidden = (
+        ("password_hash", "_id", "pan", "uan", "bank_details")
+        if admin
+        else ("password_hash", "_id", "activation_code", "pan", "uan", "bank_details")
+    )
     out = {k: v for k, v in u.items() if k not in hidden}
+    # Defensive scrub: ensure no accidental `enc:v1:` ciphertext leaks through any stray field
+    for k, v in list(out.items()):
+        if isinstance(v, str) and v.startswith("enc:v1:"):
+            out.pop(k, None)
+    if admin or include_masked_pii:
+        from utils.pii_crypto import mask_bank_details, mask_pan, mask_uan
+        if u.get("pan"):
+            out["pan_masked"] = mask_pan(u.get("pan"))
+        if u.get("uan"):
+            out["uan_masked"] = mask_uan(u.get("uan"))
+        if u.get("bank_details"):
+            out["bank_details_masked"] = mask_bank_details(u.get("bank_details"))
     out["has_password"] = bool(u.get("password_hash"))
     out["roles"] = user_roles(u)
     out.setdefault("org_id", DEFAULT_ORG_ID)

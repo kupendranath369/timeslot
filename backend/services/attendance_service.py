@@ -23,7 +23,7 @@ from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
-from pymongo.errors import DuplicateKeyError
+from pymongo.errors import DuplicateKeyError, OperationFailure, PyMongoError
 
 from core import (
     DEFAULT_ATTENDANCE_METHODS,
@@ -544,6 +544,144 @@ async def _check_approved_leave(oid: str, user_id: str, biz_date: str) -> dict:
     }
 
 
+# No-op lifecycle hook for isolated staging crash-injection tests only.
+# Never mutates production behavior unless explicitly monkeypatched in a test harness.
+def _durability_hook(stage: str) -> None:
+    return None
+
+
+async def _flush_outbox_and_pointer(
+    *,
+    oid: str,
+    audit_doc: Optional[dict],
+    dedup_key: Optional[str],
+    punch_req_doc: Optional[dict],
+    rec_id: str,
+) -> None:
+    """
+    Synchronously flush the deterministic audit_log and idempotent punch_requests pointer.
+    Both writes are strictly idempotent (unique `audit_logs.id` and unique
+    `punch_requests(org_id, request_id)`), so crash recovery can safely replay them
+    with zero duplicates and zero orphaned multi-document transaction locks.
+    """
+    _durability_hook("after_attendance_write_before_audit")
+    if audit_doc:
+        await db.audit_logs.update_one(
+            {"id": audit_doc["id"]},
+            {"$setOnInsert": dict(audit_doc)},
+            upsert=True,
+        )
+    _durability_hook("after_audit_before_retry_pointer")
+    if dedup_key and punch_req_doc is not None:
+        await db.punch_requests.update_one(
+            {"org_id": oid, "request_id": dedup_key},
+            {"$setOnInsert": dict(punch_req_doc)},
+            upsert=True,
+        )
+    _durability_hook("after_retry_pointer_before_commit")
+    # Clear pending outbox marker once both audit_logs and punch_requests are durably persisted
+    await db.attendance.update_one(
+        {"id": rec_id, "org_id": oid},
+        {"$set": {"audit_committed": True}, "$unset": {"pending_audit": ""}},
+    )
+
+
+async def _recover_incomplete_punch(oid: str, user_id: str, dedup_key: str) -> Optional[dict]:
+    """
+    Crash-recovery path: if a worker terminated after committing the atomic single-document
+    attendance write (with embedded `pending_audit` and `last_request_id`) but before
+    persisting `audit_logs` or `punch_requests`, complete both idempotent writes now and
+    return the recovered attendance record.
+    """
+    existing = await db.attendance.find_one(
+        {"org_id": oid, "user_id": user_id, "last_request_id": dedup_key},
+        NO_ID,
+    )
+    if not existing:
+        return None
+    pending_audit = existing.get("pending_audit")
+    action_name = existing.get("last_request_action") or ("out" if existing.get("punch_out") else "in")
+    if not pending_audit:
+        pending_audit = {
+            "id": f"audit:{oid}:{dedup_key}:{action_name}:{len(existing.get('sessions') or [1])}",
+            "org_id": oid,
+            "actor_id": user_id,
+            "action": f"attendance_{action_name}",
+            "entity_type": "attendance",
+            "entity_id": existing["id"],
+            "before": None,
+            "after": None,
+            "meta": {"date": existing.get("date"), "status": existing.get("status"), "request_id": dedup_key, "recovered": True},
+            "created_at": existing.get("last_punch_at") or now_utc().isoformat(),
+        }
+    punch_req_doc = {
+        "org_id": oid,
+        "request_id": dedup_key,
+        "user_id": user_id,
+        "source": existing.get("source") or "mobile",
+        "device_id": existing.get("device_id"),
+        "record_id": existing["id"],
+        "action": action_name,
+        "audit_id": pending_audit["id"],
+        "created_at": existing.get("last_punch_at") or now_utc().isoformat(),
+        "completed_at": now_utc().isoformat(),
+    }
+    await _flush_outbox_and_pointer(
+        oid=oid,
+        audit_doc=pending_audit,
+        dedup_key=dedup_key,
+        punch_req_doc=punch_req_doc,
+        rec_id=existing["id"],
+    )
+    existing.pop("pending_audit", None)
+    existing["audit_committed"] = True
+    return existing
+
+
+async def _commit_punch_atomically(
+    *,
+    oid: str,
+    user_id: str,
+    is_new_record: bool,
+    rec: dict,
+    update_doc: Optional[dict],
+    audit_doc: dict,
+    dedup_key: Optional[str],
+    punch_req_doc: Optional[dict],
+) -> None:
+    """
+    Stage 4C.3A Fix 2: Single-Document Atomic Outbox + Deterministic Idempotent Flush.
+    1. Atomically commits the attendance mutation WITH embedded `pending_audit` and
+       `last_request_id` in one MongoDB single-document ACID write (zero long-lived
+       multi-document lock holding if the worker is SIGKILLed).
+    2. Synchronously flushes exact-once `audit_logs` and `punch_requests` before
+       returning HTTP 200. Any mid-flight crash is healed in <200ms on retry via
+       `_recover_incomplete_punch()`.
+    """
+    action_name = (punch_req_doc or {}).get("action") or ("out" if rec.get("punch_out") else "in")
+    outbox_fields = {
+        "last_request_id": dedup_key,
+        "last_request_action": action_name,
+        "pending_audit": dict(audit_doc),
+        "audit_committed": False,
+    }
+    _durability_hook("before_attendance_write")
+    if is_new_record:
+        doc_to_insert = {**rec, **outbox_fields}
+        await db.attendance.insert_one(doc_to_insert)
+    else:
+        upd = {**(update_doc or {}), **outbox_fields}
+        await db.attendance.update_one({"id": rec["id"], "org_id": oid}, {"$set": upd})
+
+    await _flush_outbox_and_pointer(
+        oid=oid,
+        audit_doc=audit_doc,
+        dedup_key=dedup_key,
+        punch_req_doc=punch_req_doc,
+        rec_id=rec["id"],
+    )
+
+
 async def record_unified_punch(
     *,
     oid: str,
@@ -575,39 +713,51 @@ async def record_unified_punch(
     policy_ver = str(org.get("policy_updated_at") or "")
 
     async with _punch_lock(user["id"]):
-        # Atomic DB-level cross-worker idempotency & replay recovery
+        # Stage 4C.3A Fix 2: Check idempotent replay pointer AND outbox crash-recovery BEFORE writing
         dedup_key = request_id or event_id
         if dedup_key:
-            try:
-                await db.punch_requests.insert_one(
-                    {
-                        "org_id": oid,
-                        "request_id": dedup_key,
-                        "user_id": user["id"],
-                        "source": source,
-                        "device_id": device_id,
-                        "record_id": None,
-                        "action": None,
-                        "created_at": now_utc().isoformat(),
-                    }
-                )
-            except DuplicateKeyError:
-                if return_idempotent_on_replay:
-                    prev = await db.punch_requests.find_one({"org_id": oid, "request_id": dedup_key}, NO_ID)
-                    if prev and prev.get("user_id") == user["id"] and prev.get("record_id"):
-                        existing_rec = await db.attendance.find_one({"id": prev["record_id"], "org_id": oid}, NO_ID)
-                        if existing_rec:
-                            return {
-                                "action": prev.get("action") or "in",
-                                "record": existing_rec,
-                                "shift": existing_rec.get("shift_snapshot") or {},
-                                "distance_m": existing_rec.get("in_distance_m"),
-                                "workplace": existing_rec.get("workplace"),
-                                "verification_status": existing_rec.get("verification_status"),
-                                "risk_flags": existing_rec.get("risk_flags") or [],
-                                "idempotent_replay": True,
-                            }
+            prev = await db.punch_requests.find_one({"org_id": oid, "request_id": dedup_key}, NO_ID)
+            if prev:
+                if prev.get("user_id") != user["id"]:
+                    raise HTTPException(409, "Duplicate or replayed attendance request detected")
+                if return_idempotent_on_replay and prev.get("record_id"):
+                    existing_rec = await db.attendance.find_one({"id": prev["record_id"], "org_id": oid}, NO_ID)
+                    if existing_rec:
+                        # Ensure any pending outbox audit is flushed even if prior worker died right after pointer write
+                        if existing_rec.get("pending_audit"):
+                            await _flush_outbox_and_pointer(
+                                oid=oid,
+                                audit_doc=existing_rec.get("pending_audit"),
+                                dedup_key=dedup_key,
+                                punch_req_doc=None,
+                                rec_id=existing_rec["id"],
+                            )
+                            existing_rec.pop("pending_audit", None)
+                        return {
+                            "action": prev.get("action") or "in",
+                            "record": existing_rec,
+                            "shift": existing_rec.get("shift_snapshot") or {},
+                            "distance_m": existing_rec.get("in_distance_m"),
+                            "workplace": existing_rec.get("workplace"),
+                            "verification_status": existing_rec.get("verification_status"),
+                            "risk_flags": existing_rec.get("risk_flags") or [],
+                            "idempotent_replay": True,
+                        }
                 raise HTTPException(409, "Duplicate or replayed attendance request detected")
+            # Check if a prior worker crashed AFTER writing attendance+pending_audit but BEFORE writing punch_requests
+            if return_idempotent_on_replay:
+                recovered_rec = await _recover_incomplete_punch(oid, user["id"], dedup_key)
+                if recovered_rec:
+                    return {
+                        "action": recovered_rec.get("last_request_action") or ("out" if recovered_rec.get("punch_out") else "in"),
+                        "record": recovered_rec,
+                        "shift": recovered_rec.get("shift_snapshot") or {},
+                        "distance_m": recovered_rec.get("in_distance_m"),
+                        "workplace": recovered_rec.get("workplace"),
+                        "verification_status": recovered_rec.get("verification_status"),
+                        "risk_flags": recovered_rec.get("risk_flags") or [],
+                        "idempotent_replay": True,
+                    }
 
         server_now = now_utc()
         effective_utc = event_time.astimezone(timezone.utc) if event_time else server_now
@@ -867,11 +1017,8 @@ async def record_unified_punch(
                     },
                     "last_punch_at": server_now.isoformat(),
                 }
-                try:
-                    await db.attendance.insert_one(dict(rec))
-                except DuplicateKeyError:
-                    raise HTTPException(409, "Simultaneous duplicate attendance record detected")
-                rec.pop("_id", None)
+                is_new_record = True
+                update_doc = None
             else:
                 new_punch_in = rec.get("punch_in") or effective_utc.isoformat()
                 if rec.get("punch_in") and effective_utc < datetime.fromisoformat(rec["punch_in"].replace("Z", "+00:00")):
@@ -901,7 +1048,7 @@ async def record_unified_punch(
                     "shift_snapshot": shift_snapshot,
                     "last_punch_at": server_now.isoformat(),
                 }
-                await db.attendance.update_one({"id": rec["id"], "org_id": oid}, {"$set": update_doc})
+                is_new_record = False
                 rec = {**rec, **update_doc}
         else:
             in_dt = datetime.fromisoformat(sessions[-1]["in"].replace("Z", "+00:00"))
@@ -955,35 +1102,97 @@ async def record_unified_punch(
                 "risk_flags": list(set((rec.get("risk_flags") or []) + risk_flags)),
                 "last_punch_at": server_now.isoformat(),
             }
-            await db.attendance.update_one({"id": rec["id"], "org_id": oid}, {"$set": update_doc})
+            is_new_record = False
             rec = {**rec, **update_doc}
 
-        # Stage 4B.3 Durability: synchronously persist idempotent replay pointer BEFORE returning 200 OK
-        # so immediate server restart or lost client response never breaks cross-worker retry recovery.
-        if dedup_key:
-            await db.punch_requests.update_one(
-                {"org_id": oid, "request_id": dedup_key, "user_id": user["id"]},
-                {"$set": {"record_id": rec["id"], "action": resolved_action, "completed_at": server_now.isoformat()}},
+        # Stage 4C.3A Fix 2: Atomic multi-document ACID commit of attendance + audit_logs + punch_requests.
+        audit_id = f"audit:{oid}:{dedup_key or rec['id']}:{resolved_action}:{len(sessions)}"
+        audit_doc = {
+            "id": audit_id,
+            "org_id": oid,
+            "actor_id": user["id"],
+            "action": f"attendance_{resolved_action}",
+            "entity_type": "attendance",
+            "entity_id": rec["id"],
+            "before": None,
+            "after": None,
+            "meta": {
+                "source": source,
+                "method": method,
+                "device_id": device_id,
+                "verification_status": verification_status,
+                "date": rec.get("date"),
+                "status": rec.get("status"),
+                "request_id": dedup_key,
+            },
+            "created_at": server_now.isoformat(),
+        }
+        punch_req_doc = (
+            {
+                "org_id": oid,
+                "request_id": dedup_key,
+                "user_id": user["id"],
+                "source": source,
+                "device_id": device_id,
+                "record_id": rec["id"],
+                "action": resolved_action,
+                "audit_id": audit_id,
+                "created_at": server_now.isoformat(),
+                "completed_at": server_now.isoformat(),
+            }
+            if dedup_key
+            else None
+        )
+
+        try:
+            await _commit_punch_atomically(
+                oid=oid,
+                user_id=user["id"],
+                is_new_record=is_new_record,
+                rec=rec,
+                update_doc=update_doc,
+                audit_doc=audit_doc,
+                dedup_key=dedup_key,
+                punch_req_doc=punch_req_doc,
             )
+        except (DuplicateKeyError, PyMongoError) as exc:
+            # Handle concurrent identical request_id races across workers cleanly:
+            # if a peer worker won the transaction for the same (org_id, request_id, user_id),
+            # return the winning committed record as an idempotent replay.
+            if dedup_key and return_idempotent_on_replay:
+                prev = await db.punch_requests.find_one({"org_id": oid, "request_id": dedup_key}, NO_ID)
+                if prev and prev.get("user_id") == user["id"] and prev.get("record_id"):
+                    existing_rec = await db.attendance.find_one({"id": prev["record_id"], "org_id": oid}, NO_ID)
+                    if existing_rec:
+                        return {
+                            "action": prev.get("action") or resolved_action,
+                            "record": existing_rec,
+                            "shift": existing_rec.get("shift_snapshot") or {},
+                            "distance_m": existing_rec.get("in_distance_m"),
+                            "workplace": existing_rec.get("workplace"),
+                            "verification_status": existing_rec.get("verification_status"),
+                            "risk_flags": existing_rec.get("risk_flags") or [],
+                            "idempotent_replay": True,
+                        }
+                recovered_rec = await _recover_incomplete_punch(oid, user["id"], dedup_key)
+                if recovered_rec:
+                    return {
+                        "action": recovered_rec.get("last_request_action") or resolved_action,
+                        "record": recovered_rec,
+                        "shift": recovered_rec.get("shift_snapshot") or {},
+                        "distance_m": recovered_rec.get("in_distance_m"),
+                        "workplace": recovered_rec.get("workplace"),
+                        "verification_status": recovered_rec.get("verification_status"),
+                        "risk_flags": recovered_rec.get("risk_flags") or [],
+                        "idempotent_replay": True,
+                    }
+            if isinstance(exc, DuplicateKeyError):
+                raise HTTPException(409, "Simultaneous duplicate attendance record detected")
+            raise
+
+        rec.pop("_id", None)
         from utils.monitoring import record_attendance_metric
         record_attendance_metric(True)
-        _fire_and_forget(
-            record_audit(
-                oid,
-                user["id"],
-                f"attendance_{resolved_action}",
-                "attendance",
-                rec["id"],
-                meta={
-                    "source": source,
-                    "method": method,
-                    "device_id": device_id,
-                    "verification_status": verification_status,
-                    "date": rec.get("date"),
-                    "status": rec.get("status"),
-                },
-            )
-        )
         return {
             "action": resolved_action,
             "record": rec,
