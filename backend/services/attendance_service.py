@@ -1335,3 +1335,93 @@ async def process_missed_checkouts(
     from utils.monitoring import record_job_run
     record_job_run("missed_checkout_scheduler", "ok", f"scanned={summary['scanned']} processed={summary['processed']}")
     return summary
+
+
+async def sweep_pending_attendance_audits(
+    *,
+    org_id: Optional[str] = None,
+    min_age_seconds: int = 30,
+    dry_run: bool = False,
+) -> dict:
+    """
+    Stage 4C.3B Automatic Outbox Sweeper:
+    Recovers any attendance records whose worker terminated after committing the
+    single-document attendance+pending_audit write but before flushing `audit_logs`
+    or `punch_requests` — EVEN IF the employee never retries.
+    """
+    cutoff_iso = (now_utc() - timedelta(seconds=max(0, int(min_age_seconds)))).isoformat()
+    query: dict[str, Any] = {
+        "$or": [
+            {"audit_committed": False},
+            {"pending_audit": {"$exists": True, "$ne": None}},
+        ],
+    }
+    if org_id:
+        query["org_id"] = org_id
+
+    candidates = await db.attendance.find(query, NO_ID).to_list(1000)
+    summary = {
+        "scanned": len(candidates),
+        "recovered": 0,
+        "skipped_recent": 0,
+        "dry_run": dry_run,
+        "record_ids": [],
+    }
+    for rec in candidates:
+        last_ts = rec.get("last_punch_at") or rec.get("punch_in") or ""
+        if min_age_seconds > 0 and last_ts and last_ts > cutoff_iso:
+            summary["skipped_recent"] += 1
+            continue
+        oid = rec.get("org_id")
+        uid = rec.get("user_id")
+        if not oid or not uid:
+            continue
+        dedup_key = rec.get("last_request_id")
+        action_name = rec.get("last_request_action") or ("out" if rec.get("punch_out") else "in")
+        pending_audit = rec.get("pending_audit") or {
+            "id": f"audit:{oid}:{dedup_key or rec['id']}:{action_name}:{len(rec.get('sessions') or [1])}",
+            "org_id": oid,
+            "actor_id": uid,
+            "action": f"attendance_{action_name}",
+            "entity_type": "attendance",
+            "entity_id": rec["id"],
+            "before": None,
+            "after": None,
+            "meta": {
+                "date": rec.get("date"),
+                "status": rec.get("status"),
+                "request_id": dedup_key,
+                "recovered_by": "scheduled_outbox_sweeper",
+            },
+            "created_at": last_ts or now_utc().isoformat(),
+        }
+        punch_req_doc = (
+            {
+                "org_id": oid,
+                "request_id": dedup_key,
+                "user_id": uid,
+                "source": rec.get("source") or "mobile",
+                "device_id": rec.get("device_id"),
+                "record_id": rec["id"],
+                "action": action_name,
+                "audit_id": pending_audit["id"],
+                "created_at": last_ts or now_utc().isoformat(),
+                "completed_at": now_utc().isoformat(),
+            }
+            if dedup_key
+            else None
+        )
+        if not dry_run:
+            await _flush_outbox_and_pointer(
+                oid=oid,
+                audit_doc=pending_audit,
+                dedup_key=dedup_key,
+                punch_req_doc=punch_req_doc,
+                rec_id=rec["id"],
+            )
+        summary["recovered"] += 1
+        summary["record_ids"].append(rec["id"])
+
+    from utils.monitoring import record_job_run
+    record_job_run("pending_audit_sweeper", "ok", f"scanned={summary['scanned']} recovered={summary['recovered']}")
+    return summary
