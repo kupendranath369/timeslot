@@ -176,6 +176,10 @@ async def ensure_indexes() -> None:
                 logger.error("ensure_indexes(%s.%s): %s", collection, model.document["name"], exc)
 
 
+from utils.sentry_config import capture_exception_safe, init_sentry
+
+init_sentry()
+
 app = FastAPI(
     docs_url=None if IS_PROD else "/docs",
     redoc_url=None if IS_PROD else "/redoc",
@@ -187,6 +191,9 @@ app = FastAPI(
 async def global_exception_handler(request: Request, exc: Exception):
     req_id = uuid.uuid4().hex[:12]
     logger.exception("Unhandled error req_id=%s method=%s path=%s", req_id, request.method, request.url.path)
+    from utils.monitoring import record_system_error
+    record_system_error(request.url.path, 500, type(exc).__name__, request_id=req_id)
+    capture_exception_safe(exc, request_id=req_id)
     return JSONResponse(
         status_code=500,
         content={"detail": "Internal server error", "request_id": req_id},
