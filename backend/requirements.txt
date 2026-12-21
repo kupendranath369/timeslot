@@ -16,3 +16,5 @@ requests==2.34.2
 tzdata==2026.6
 # Production S3 / Cloudflare R2 object storage:
 boto3>=1.35.0
+# Production error monitoring (error-only, strict PII scrubbing):
+sentry-sdk==3.1.0

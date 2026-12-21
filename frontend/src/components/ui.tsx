@@ -323,10 +323,7 @@ export function Sheet({
 }
 
 // ---------------------------------------------------------------- Avatar
-const AVATARS: Record<string, string> = {
-  "employee@timemark.in": "https://images.unsplash.com/photo-1527980965255-d3b416303d12?w=200&q=70",
-  "hr@timemark.in": "https://images.unsplash.com/photo-1580489944761-15a19d654956?w=200&q=70",
-};
+const AVATARS: Record<string, string> = {};
 export function Avatar({ name, email, photoUrl, size = 40 }: { name?: string; email?: string; photoUrl?: string | null; size?: number }) {
   const { colors } = useTheme();
   const isDirect = !!photoUrl && (photoUrl.startsWith("http") || photoUrl.startsWith("blob:") || photoUrl.startsWith("data:") || photoUrl.startsWith("file:"));

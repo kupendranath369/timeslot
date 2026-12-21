@@ -136,7 +136,10 @@ class LeaveWorkflowConfigIn(BaseModel):
 
 
 class WorkflowLeaveIn(BaseModel):
-    leave_type: Literal["casual", "sick", "earned"]
+    leave_type: Literal[
+        "casual", "sick", "earned", "maternity", "paternity",
+        "comp_off", "lwp", "half_day", "short_leave", "on_duty", "academic",
+    ]
     from_date: str
     to_date: str
     half_day: bool = False
@@ -195,18 +198,21 @@ async def submit_workflow_leave(body: WorkflowLeaveIn, user: dict = Depends(curr
     elif body.half_day:
         days = 0.5
     else:
+        from services.attendance_service import get_org_attendance_bundle, is_weekly_off_date
+        _, _, _, org_pol = await get_org_attendance_bundle(oid, user.get("office_id"))
         days = 0.0
         cur = fd
         while cur <= td:
-            if cur.weekday() < 5:
+            if not is_weekly_off_date(cur, org_pol):
                 days += 1.0
             cur += timedelta(days=1)
     if days <= 0:
         raise HTTPException(400, "Selected dates contain no working days")
 
-    bal = (user.get("leave_balance") or {}).get(body.leave_type, 0)
-    if days > bal:
-        raise HTTPException(400, f"Only {bal} {body.leave_type} day(s) available")
+    if body.leave_type not in ("lwp", "on_duty", "academic"):
+        bal = (user.get("leave_balance") or {}).get(body.leave_type, 0)
+        if days > bal:
+            raise HTTPException(400, f"Only {bal} {body.leave_type} day(s) available")
 
     wf = await _org_leave_workflow(oid)
     first_stage = wf[0]

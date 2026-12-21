@@ -265,6 +265,32 @@ async def _find_open_attendance_record(oid: str, user_id: str, business_date: st
 
 @router.post("/attendance/smart-punch")
 async def smart_punch(body: SmartPunchIn, user: dict = Depends(current_user)):
+    """Unified onto authoritative attendance_service.record_unified_punch (Stage 4B.2)."""
+    from services.attendance_service import record_unified_punch
+    oid = org_id_of(user)
+    if body.method == "dynamic_qr":
+        if not body.qr_token:
+            raise HTTPException(400, "QR token is required for QR attendance")
+        if not _verify_qr_token(oid, body.qr_token):
+            raise HTTPException(400, "Invalid or expired QR attendance token")
+    return await record_unified_punch(
+        oid=oid,
+        user=user,
+        action=body.action,
+        source="mobile",
+        method=body.method,
+        request_id=body.request_id,
+        device_id=getattr(body, "device_id", None),
+        lat=body.lat,
+        lng=body.lng,
+        accuracy_m=body.accuracy_m,
+        is_mocked=bool(body.is_mocked),
+        selfie_path=body.selfie_url,
+        notes=getattr(body, "notes", None),
+    )
+
+
+async def _legacy_smart_punch_unused(body: SmartPunchIn, user: dict):
     oid = org_id_of(user)
     org, cfg, methods, policy = await get_org_attendance_bundle(oid, user.get("office_id"))
     enforce_attendance_channel(cfg, methods, "mobile", body.method)
@@ -839,5 +865,9 @@ async def regularization_audit_history(rid: str, user: dict = Depends(current_us
         raise HTTPException(404, "Regularisation request not found")
     if user["role"] == "employee" and reg["user_id"] != user["id"]:
         raise HTTPException(403, "Access denied")
+    if user["role"] == "hod" and reg["user_id"] != user["id"]:
+        emp_doc = await db.users.find_one(org_filter(user, {"id": reg["user_id"]}), {"_id": 0, "department": 1})
+        if not emp_doc or emp_doc.get("department") != user.get("department"):
+            raise HTTPException(403, "Access denied: employee is outside your department")
     logs = await db.audit_logs.find(org_filter(user, {"entity_type": "regularization", "entity_id": rid}), NO_ID).sort("created_at", -1).to_list(50)
     return {"regularization": reg, "audit_history": reg.get("audit_history") or [], "audit_logs": logs}

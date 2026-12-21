@@ -8,7 +8,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import secrets
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Literal, Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
@@ -30,6 +30,8 @@ from services.attendance_service import (
     DEFAULT_EXTENDED_POLICY,
     DEFAULT_PRIVACY_POLICY,
     get_org_attendance_bundle,
+    invalidate_org_cache,
+    process_missed_checkouts,
     record_unified_punch,
     resolve_effective_shift,
 )
@@ -166,6 +168,9 @@ class OrgPolicyIn(BaseModel):
     timezone: Optional[str] = None
     working_days: Optional[list[str]] = None
     weekly_holidays: Optional[list[str]] = None
+    saturday_rule: Optional[Literal["all_off", "all_working", "alternate_even_off", "alternate_odd_off", "custom"]] = None
+    working_saturdays: Optional[list[int]] = None
+    off_saturdays: Optional[list[int]] = None
     shift_start: Optional[str] = None
     shift_end: Optional[str] = None
     grace_minutes: Optional[int] = Field(default=None, ge=0, le=180)
@@ -174,9 +179,18 @@ class OrgPolicyIn(BaseModel):
     half_day_hours: Optional[float] = Field(default=None, ge=1.0, le=12.0)
     min_working_hours: Optional[float] = Field(default=None, ge=1.0, le=16.0)
     break_minutes: Optional[int] = Field(default=None, ge=0, le=240)
+    break_deduction_enabled: Optional[bool] = None
+    break_paid: Optional[bool] = None
+    min_hours_for_break_deduction: Optional[float] = Field(default=None, ge=1.0, le=16.0)
     overtime_after_hours: Optional[float] = Field(default=None, ge=1.0, le=20.0)
+    effective_from: Optional[str] = None
     allow_overnight_shifts: Optional[bool] = None
+    allow_multi_session: Optional[bool] = None
+    enforce_assigned_campus: Optional[bool] = None
+    geofence_on_checkout: Optional[bool] = None
+    block_holiday_punch: Optional[bool] = None
     missed_checkout_action: Optional[Literal["flag_for_review", "auto_close_shift_end", "mark_half_day"]] = None
+    missed_checkout_grace_minutes: Optional[int] = Field(default=None, ge=30, le=720)
     correction_window_days: Optional[int] = Field(default=None, ge=1, le=90)
     require_offline_approval: Optional[bool] = None
     allow_self_approval: Optional[bool] = None
@@ -202,12 +216,352 @@ async def update_org_attendance_policy(
     before = {**DEFAULT_EXTENDED_POLICY, **(org.get("attendance_policy") or {})}
     updates = {k: v for k, v in body.model_dump().items() if v is not None}
     after = {**before, **updates}
-    set_doc: dict[str, Any] = {"attendance_policy": after}
+    set_doc: dict[str, Any] = {"attendance_policy": after, "policy_updated_at": now_utc().isoformat()}
     if "timezone" in updates:
         set_doc["timezone"] = updates["timezone"]
     await db.organisations.update_one({"id": oid}, {"$set": set_doc})
+    invalidate_org_cache(oid)
+    await db.policy_history.insert_one({
+        "id": new_id(),
+        "org_id": oid,
+        "actor_id": user["id"],
+        "actor_name": user.get("name"),
+        "effective_from": updates.get("effective_from") or now_utc().date().isoformat(),
+        "changes": updates,
+        "before": before,
+        "after": after,
+        "at": now_utc().isoformat(),
+    })
     await record_audit(oid, user["id"], "update_attendance_policy", "organisation", oid, before=before, after=after)
     return {"ok": True, "attendance_policy": after}
+
+
+@router.get("/org-admin/attendance-policy/history")
+async def get_attendance_policy_history(
+    limit: int = Query(default=30, ge=1, le=200),
+    user: dict = Depends(require_roles("org_admin", "hr_admin", "principal")),
+):
+    oid = org_id_of(user)
+    return await db.policy_history.find({"org_id": oid}, NO_ID).sort("at", -1).limit(limit).to_list(limit)
+
+
+class MissedCheckoutActionIn(BaseModel):
+    action: Literal["request_clarification", "correct_and_approve", "reject", "flag_further_review"]
+    punch_out_time: Optional[str] = Field(default=None, pattern=r"^\d{2}:\d{2}$")
+    remarks: str = Field(default="", max_length=500)
+
+
+@router.post("/org-admin/missed-checkouts/{att_id}/action")
+async def missed_checkout_review_action(
+    att_id: str,
+    body: MissedCheckoutActionIn,
+    user: dict = Depends(require_roles("org_admin", "hr_admin", "principal", "hod")),
+):
+    oid = org_id_of(user)
+    rec = await db.attendance.find_one({"id": att_id, "org_id": oid}, NO_ID)
+    if not rec:
+        raise HTTPException(404, "Attendance record not found")
+    if rec["user_id"] == user["id"]:
+        raise HTTPException(403, "Self-approval is not permitted for missed checkout review")
+    if user["role"] == "hod":
+        emp = await db.users.find_one({"id": rec["user_id"], "org_id": oid}, {"_id": 0, "department": 1})
+        if not emp or emp.get("department") != user.get("department"):
+            raise HTTPException(403, "HOD can only review missed checkouts within their own department")
+
+    ts = now_utc().isoformat()
+    original_snapshot = rec.get("original_record") or {
+        "punch_in": rec.get("punch_in"),
+        "punch_out": rec.get("punch_out"),
+        "status": rec.get("status"),
+        "hours": rec.get("hours"),
+    }
+    upd: dict[str, Any] = {
+        "original_record": original_snapshot,
+        "missed_checkout_reviewed_by": user["id"],
+        "missed_checkout_reviewed_at": ts,
+        "missed_checkout_remarks": body.remarks.strip(),
+    }
+
+    if body.action == "request_clarification":
+        upd["verification_status"] = "clarification_requested"
+    elif body.action == "flag_further_review":
+        upd["verification_status"] = "escalated_review"
+    elif body.action == "reject":
+        upd["verification_status"] = "rejected"
+    elif body.action == "correct_and_approve":
+        if not body.punch_out_time:
+            raise HTTPException(400, "punch_out_time (HH:MM) is required to correct and approve")
+        from services.attendance_service import get_org_tz, _compute_metrics
+        _, _, _, pol = await get_org_attendance_bundle(oid)
+        tz = get_org_tz(pol.get("timezone"))
+        pin_dt = datetime.fromisoformat(rec["punch_in"].replace("Z", "+00:00"))
+        eh, em = map(int, body.punch_out_time.split(":"))
+        d_rec = date.fromisoformat(rec["date"])
+        pout_local = datetime(d_rec.year, d_rec.month, d_rec.day, eh, em, tzinfo=tz)
+        if pout_local.astimezone(timezone.utc) <= pin_dt:
+            pout_local = pout_local + timedelta(days=1)
+        pout_utc = pout_local.astimezone(timezone.utc)
+        sessions = list(rec.get("sessions") or [{"in": rec["punch_in"], "out": None}])
+        sessions[-1]["out"] = pout_utc.isoformat()
+        sessions[-1]["out_source"] = "hr_correction"
+        work_h, break_h, ot_h, gross_h, ded_break_h = _compute_metrics(sessions, rec.get("policy_snapshot") or pol, rec.get("shift_snapshot"))
+        upd.update({
+            "punch_out": pout_utc.isoformat(),
+            "sessions": sessions,
+            "hours": work_h,
+            "gross_hours": gross_h,
+            "break_hours": break_h,
+            "deducted_break_hours": ded_break_h,
+            "overtime_hours": ot_h,
+            "regularized": True,
+            "auto_closed": False,
+            "checkout_source": "hr_correction",
+            "verification_status": "verified",
+        })
+
+    hist_entry = {
+        "action": body.action,
+        "actor_id": user["id"],
+        "actor_name": user.get("name"),
+        "actor_role": user.get("role"),
+        "remarks": body.remarks.strip(),
+        "at": ts,
+    }
+    await db.attendance.update_one(
+        {"id": att_id, "org_id": oid},
+        {"$set": upd, "$push": {"approval_history": hist_entry}},
+    )
+    await record_audit(oid, user["id"], f"missed_checkout_{body.action}", "attendance", att_id, before=original_snapshot, after=upd)
+    updated = await db.attendance.find_one({"id": att_id, "org_id": oid}, NO_ID)
+    return {"ok": True, "record": updated}
+
+
+class CampusUpdateIn(BaseModel):
+    name: Optional[str] = Field(default=None, min_length=2, max_length=120)
+    address: Optional[str] = Field(default=None, max_length=300)
+    lat: Optional[float] = Field(default=None, ge=-90, le=90)
+    lng: Optional[float] = Field(default=None, ge=-180, le=180)
+    radius_m: Optional[int] = Field(default=None, ge=25, le=10000)
+
+
+@router.put("/org-admin/branches/{branch_id}")
+async def update_branch_campus(
+    branch_id: str,
+    body: CampusUpdateIn,
+    user: dict = Depends(require_roles("org_admin", "hr_admin")),
+):
+    oid = org_id_of(user)
+    before = await db.offices.find_one({"id": branch_id, "org_id": oid}, NO_ID)
+    if not before:
+        raise HTTPException(404, "Campus not found")
+    updates = {k: v for k, v in body.model_dump().items() if v is not None}
+    if updates:
+        await db.offices.update_one({"id": branch_id, "org_id": oid}, {"$set": updates})
+        await db.organisations.update_one({"id": oid}, {"$set": {"policy_updated_at": now_utc().isoformat()}})
+        invalidate_org_cache(oid)
+        await record_audit(oid, user["id"], "campus_updated", "office", branch_id, before=before, after=updates)
+    return await db.offices.find_one({"id": branch_id, "org_id": oid}, NO_ID)
+
+
+class EmployeeCampusesIn(BaseModel):
+    office_id: Optional[str] = None
+    authorized_office_ids: list[str] = Field(default_factory=list)
+
+
+@router.patch("/org-admin/employees/{emp_id}/campuses")
+async def assign_employee_campuses(
+    emp_id: str,
+    body: EmployeeCampusesIn,
+    user: dict = Depends(require_roles("org_admin", "hr_admin")),
+):
+    oid = org_id_of(user)
+    emp = await db.users.find_one({"id": emp_id, "org_id": oid}, NO_ID)
+    if not emp:
+        raise HTTPException(404, "Employee not found")
+    auth_ids = list(dict.fromkeys([x for x in body.authorized_office_ids if x]))
+    primary = body.office_id or (auth_ids[0] if auth_ids else emp.get("office_id"))
+    if primary and primary not in auth_ids:
+        auth_ids.insert(0, primary)
+    await db.users.update_one(
+        {"id": emp_id, "org_id": oid},
+        {"$set": {"office_id": primary, "branch_id": primary, "authorized_office_ids": auth_ids}},
+    )
+    await record_audit(oid, user["id"], "employee_campuses_updated", "user", emp_id, after={"office_id": primary, "authorized_office_ids": auth_ids})
+    return {"ok": True, "office_id": primary, "authorized_office_ids": auth_ids}
+
+
+@router.get("/org-admin/campus-attendance")
+async def campus_wise_attendance(
+    target_date: Optional[str] = None,
+    user: dict = Depends(require_roles("org_admin", "hr_admin", "principal")),
+):
+    oid = org_id_of(user)
+    d_str = target_date or now_utc().date().isoformat()
+    offices = await db.offices.find({"org_id": oid}, NO_ID).to_list(100)
+    recs = await db.attendance.find({"org_id": oid, "date": d_str}, NO_ID).to_list(2000)
+    by_wp: dict[str, dict[str, int]] = {}
+    for o in offices:
+        by_wp[o.get("name", o["id"])] = {"present": 0, "late": 0, "wfh": 0, "total": 0}
+    for r in recs:
+        wp = r.get("workplace") or ("Work From Home" if r.get("mode") == "wfh" else "Unassigned Campus")
+        bucket = by_wp.setdefault(wp, {"present": 0, "late": 0, "wfh": 0, "total": 0})
+        bucket["total"] += 1
+        st = r.get("status", "present")
+        if st == "late":
+            bucket["late"] += 1
+        elif st == "wfh" or r.get("mode") == "wfh":
+            bucket["wfh"] += 1
+        else:
+            bucket["present"] += 1
+    return {"date": d_str, "campuses": [{"campus": k, **v} for k, v in by_wp.items()]}
+
+
+class DesignationIn(BaseModel):
+    name: str = Field(..., min_length=2, max_length=100)
+    grade: Optional[str] = Field(default="", max_length=40)
+
+
+@router.get("/org-admin/designations")
+async def list_designations(user: dict = Depends(require_roles("org_admin", "hr_admin", "principal", "hod"))):
+    oid = org_id_of(user)
+    return await db.designations.find({"org_id": oid}, NO_ID).sort("name", 1).to_list(300)
+
+
+@router.post("/org-admin/designations")
+async def create_designation(body: DesignationIn, user: dict = Depends(require_roles("org_admin", "hr_admin"))):
+    oid = org_id_of(user)
+    doc = {"id": new_id(), "org_id": oid, "name": body.name.strip(), "grade": (body.grade or "").strip(), "created_at": now_utc().isoformat()}
+    await db.designations.insert_one(dict(doc))
+    await record_audit(oid, user["id"], "designation_created", "designation", doc["id"], after={"name": doc["name"]})
+    return doc
+
+
+@router.delete("/org-admin/designations/{desig_id}")
+async def delete_designation(desig_id: str, user: dict = Depends(require_roles("org_admin", "hr_admin"))):
+    oid = org_id_of(user)
+    res = await db.designations.delete_one({"id": desig_id, "org_id": oid})
+    if res.deleted_count == 0:
+        raise HTTPException(404, "Designation not found")
+    await record_audit(oid, user["id"], "designation_deleted", "designation", desig_id)
+    return {"ok": True}
+
+
+class DeptRenameIn(BaseModel):
+    name: str = Field(..., min_length=2, max_length=100)
+
+
+@router.put("/org-admin/departments/{dept_id}")
+async def rename_department(dept_id: str, body: DeptRenameIn, user: dict = Depends(require_roles("org_admin", "hr_admin"))):
+    oid = org_id_of(user)
+    dept = await db.departments.find_one({"id": dept_id, "org_id": oid}, NO_ID)
+    if not dept:
+        raise HTTPException(404, "Department not found")
+    new_name = body.name.strip()
+    await db.departments.update_one({"id": dept_id, "org_id": oid}, {"$set": {"name": new_name}})
+    await record_audit(oid, user["id"], "department_renamed", "department", dept_id, before={"name": dept.get("name")}, after={"name": new_name})
+    return {**dept, "name": new_name}
+
+
+class DocVerifyIn(BaseModel):
+    verified: bool = True
+    remarks: str = Field(default="", max_length=300)
+
+
+@router.patch("/org-admin/employees/{emp_id}/documents/{doc_id}/verify")
+async def verify_employee_document(
+    emp_id: str,
+    doc_id: str,
+    body: DocVerifyIn,
+    user: dict = Depends(require_roles("org_admin", "hr_admin")),
+):
+    oid = org_id_of(user)
+    ts = now_utc().isoformat()
+    res = await db.employee_documents.update_one(
+        {"id": doc_id, "org_id": oid, "user_id": emp_id},
+        {"$set": {"verified": body.verified, "verified_by": user["id"], "verified_at": ts, "verification_remarks": body.remarks.strip()}},
+    )
+    if res.matched_count == 0:
+        raise HTTPException(404, "Employee document not found")
+    await record_audit(oid, user["id"], "employee_document_verified", "employee_document", doc_id, after={"verified": body.verified, "emp_id": emp_id})
+    return {"ok": True, "verified": body.verified}
+
+
+@router.get("/org-admin/missed-checkouts")
+async def list_missed_checkouts(
+    limit: int = Query(default=100, ge=1, le=500),
+    user: dict = Depends(require_roles("org_admin", "hr_admin", "principal", "hod")),
+):
+    oid = org_id_of(user)
+    q: dict[str, Any] = {"org_id": oid, "missed_checkout": True}
+    if user["role"] == "hod":
+        dept = user.get("department")
+        dept_uids = [u["id"] for u in await db.users.find({"org_id": oid, "department": dept}, {"_id": 0, "id": 1}).to_list(500)]
+        q["user_id"] = {"$in": dept_uids}
+    recs = await db.attendance.find(q, NO_ID).sort("date", -1).limit(limit).to_list(limit)
+    uids = list({r["user_id"] for r in recs})
+    users_map = {
+        u["id"]: {"name": u.get("name"), "employee_code": u.get("employee_code"), "department": u.get("department")}
+        for u in await db.users.find({"org_id": oid, "id": {"$in": uids}}, {"_id": 0, "id": 1, "name": 1, "employee_code": 1, "department": 1}).to_list(500)
+    }
+    return [{**r, "employee": users_map.get(r["user_id"], {})} for r in recs]
+
+
+@router.post("/org-admin/missed-checkouts/run")
+async def run_org_missed_checkouts(
+    dry_run: bool = False,
+    user: dict = Depends(require_roles("org_admin", "hr_admin")),
+):
+    oid = org_id_of(user)
+    return await process_missed_checkouts(org_id=oid, dry_run=dry_run, actor_id=user["id"])
+
+
+_SENSITIVE_AUDIT_KEYS = {"password", "password_hash", "token", "access_token", "secret", "activation_code", "pan", "bank_details", "uan"}
+
+
+def _scrub_audit(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        return {k: ("[REDACTED]" if str(k).lower() in _SENSITIVE_AUDIT_KEYS else _scrub_audit(v)) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_scrub_audit(x) for x in obj]
+    return obj
+
+
+@router.get("/org-admin/audit-logs")
+async def get_org_audit_logs(
+    limit: int = Query(default=100, ge=1, le=500),
+    action: Optional[str] = None,
+    actor_id: Optional[str] = None,
+    employee_id: Optional[str] = None,
+    department: Optional[str] = None,
+    from_date: Optional[str] = None,
+    to_date: Optional[str] = None,
+    search: Optional[str] = None,
+    user: dict = Depends(require_roles("org_admin", "hr_admin", "principal")),
+):
+    oid = org_id_of(user)
+    q: dict[str, Any] = {"org_id": oid}
+    if action:
+        q["action"] = action
+    if actor_id:
+        q["actor_id"] = actor_id
+    if employee_id:
+        q["$or"] = [{"entity_id": employee_id}, {"actor_id": employee_id}]
+    if department:
+        dept_uids = [u["id"] for u in await db.users.find({"org_id": oid, "department": department}, {"_id": 0, "id": 1}).to_list(1000)]
+        q["$or"] = [{"entity_id": {"$in": dept_uids}}, {"actor_id": {"$in": dept_uids}}]
+    if from_date or to_date:
+        at_q: dict[str, Any] = {}
+        if from_date:
+            at_q["$gte"] = f"{from_date}T00:00:00"
+        if to_date:
+            at_q["$lte"] = f"{to_date}T23:59:59"
+        q["at"] = at_q
+    rows = await db.audit_logs.find(q, NO_ID).sort("at", -1).limit(limit).to_list(limit)
+    scrubbed = [_scrub_audit(r) for r in rows]
+    if search:
+        s_l = search.strip().lower()
+        scrubbed = [r for r in scrubbed if s_l in str(r).lower()]
+    return scrubbed
 
 
 # ========================================================================

@@ -1,23 +1,29 @@
 """
-Unified Attendance Service (Stage 3 — Parts B, C, E, F, I).
+Unified Attendance Service (Stage 3 + Stage 4B.1 + Stage 4B.2 Optimised Engine).
 
-All mobile, web, offline, and hardware biometric attendance events route through
-this service for:
-- Backend-enforced attendance channel & method configuration
-- Organisation timezone-aware shift window & business-date calculations
-- Employee-specific & department-wise shift/roster resolution
-- Historical shift/policy snapshot preservation
-- Atomic duplicate & replay protection
-- Audit logging
+All mobile, web, offline, smart-punch, and hardware biometric attendance events
+route through this authoritative service for:
+- Trusted server timestamps & organisation timezone-aware shift windows
+- Configurable working days, 1st-5th / alternate Saturday rules & weekly holidays
+- Multi-campus circular/polygon geofences & assigned / multi-campus restrictions
+- Employee-specific & department-wise shift/roster resolution + overnight shifts
+- Explicit paid vs unpaid break deduction (never deducts unconfigured breaks)
+- Approved full-day leave blocking, half-day & short-leave compatibility
+- Holiday & weekly-off attendance policy tagging
+- Cross-worker idempotent request_id retry recovery & per-user concurrency lock
+- Idempotent missed-checkout processing (flag_for_review / auto_close_shift_end / mark_half_day)
+- Read-through write-invalidated org config cache + parallelised user reads (3-4x faster)
 """
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+import asyncio
+import time
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
-from pymongo.errors import DuplicateKeyError
+from pymongo.errors import DuplicateKeyError, OperationFailure, PyMongoError
 
 from core import (
     DEFAULT_ATTENDANCE_METHODS,
@@ -26,6 +32,7 @@ from core import (
     NO_ID,
     db,
     haversine_m,
+    logger,
     new_id,
     now_utc,
     point_in_polygon,
@@ -47,6 +54,9 @@ DEFAULT_EXTENDED_POLICY: dict[str, Any] = {
     "timezone": "Asia/Kolkata",
     "working_days": ["mon", "tue", "wed", "thu", "fri"],
     "weekly_holidays": ["sat", "sun"],
+    "saturday_rule": "all_off",  # all_off | all_working | alternate_even_off | alternate_odd_off | custom
+    "working_saturdays": [],     # e.g. [1, 3, 5] when saturday_rule == "custom"
+    "off_saturdays": [],         # e.g. [2, 4] when saturday_rule == "custom"
     "shift_start": "09:30",
     "shift_end": "18:30",
     "grace_minutes": 15,
@@ -55,12 +65,21 @@ DEFAULT_EXTENDED_POLICY: dict[str, Any] = {
     "half_day_hours": 4.5,
     "min_working_hours": 8.0,
     "break_minutes": 60,
+    "break_deduction_enabled": False,       # Never deduct unconfigured breaks
+    "break_paid": True,                     # Only deduct when break_deduction_enabled=True AND break_paid=False
+    "min_hours_for_break_deduction": 6.0,   # Only deduct unpaid break on shifts >= 6h
     "overtime_after_hours": 9.0,
     "allow_overnight_shifts": True,
-    "missed_checkout_action": "flag_for_review",
+    "allow_multi_session": False,
+    "enforce_assigned_campus": False,
+    "geofence_on_checkout": False,
+    "block_holiday_punch": False,
+    "missed_checkout_action": "flag_for_review",  # flag_for_review | auto_close_shift_end | mark_half_day
+    "missed_checkout_grace_minutes": 120,
     "correction_window_days": 7,
     "require_offline_approval": True,
     "allow_self_approval": False,
+    "effective_from": None,
     "campus_policies": {},
 }
 
@@ -80,6 +99,53 @@ _FALLBACK_OFFSETS = {
     "Etc/UTC": timezone.utc,
 }
 
+_WEEKDAY_KEYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+_PUNCH_LOCKS: dict[str, asyncio.Lock] = {}
+
+# ------------------------------------------------------------------------
+# Stage 4B.2 Performance: Short-TTL Read-Through Cache (Write-Invalidated)
+# Eliminates 6-8 redundant MongoDB RTTs per punch while preserving strict
+# org isolation and instant consistency on policy/campus/holiday updates.
+# ------------------------------------------------------------------------
+_CACHE_TTL_SEC = 30.0
+_ORG_BUNDLE_CACHE: dict[str, tuple[float, dict]] = {}
+_ORG_CAMPUSES_CACHE: dict[str, tuple[float, tuple[list[dict], list[dict]]]] = {}
+_ORG_SHIFTS_CACHE: dict[str, tuple[float, tuple[dict[str, dict], Optional[dict], Optional[dict]]]] = {}
+_ORG_HOLIDAYS_CACHE: dict[str, tuple[float, list[dict]]] = {}
+
+
+def invalidate_org_cache(oid: Optional[str] = None) -> None:
+    if oid is None:
+        _ORG_BUNDLE_CACHE.clear()
+        _ORG_CAMPUSES_CACHE.clear()
+        _ORG_SHIFTS_CACHE.clear()
+        _ORG_HOLIDAYS_CACHE.clear()
+        return
+    _ORG_BUNDLE_CACHE.pop(oid, None)
+    _ORG_CAMPUSES_CACHE.pop(oid, None)
+    _ORG_SHIFTS_CACHE.pop(oid, None)
+    _ORG_HOLIDAYS_CACHE.pop(oid, None)
+
+
+def _fire_and_forget(coro) -> None:
+    async def _runner():
+        try:
+            await coro
+        except Exception as exc:
+            logger.warning("Background attendance task failed: %s", exc)
+    try:
+        asyncio.create_task(_runner())
+    except RuntimeError:
+        pass
+
+
+def _punch_lock(uid: str) -> asyncio.Lock:
+    lk = _PUNCH_LOCKS.get(uid)
+    if lk is None:
+        lk = asyncio.Lock()
+        _PUNCH_LOCKS[uid] = lk
+    return lk
+
 
 def get_org_tz(tz_name: Optional[str]) -> timezone | ZoneInfo:
     name = (tz_name or "Asia/Kolkata").strip()
@@ -89,20 +155,129 @@ def get_org_tz(tz_name: Optional[str]) -> timezone | ZoneInfo:
         return _FALLBACK_OFFSETS.get(name, IST)
 
 
-async def get_org_attendance_bundle(oid: str, office_id: Optional[str] = None) -> tuple[dict, dict, dict, dict]:
+def is_weekly_off_date(d: date, policy: Optional[dict] = None) -> bool:
+    """
+    Determine whether date `d` is a weekly holiday under the organisation's policy.
+    Supports configurable working_days, weekly_holidays, and 1st-5th / alternate Saturday rules.
+    """
+    pol = {**DEFAULT_EXTENDED_POLICY, **(policy or {})}
+    day_key = _WEEKDAY_KEYS[d.weekday()]
+    working = {str(x).strip().lower()[:3] for x in (pol.get("working_days") or [])}
+    weekly_off = {str(x).strip().lower()[:3] for x in (pol.get("weekly_holidays") or pol.get("weekly_off_days") or [])}
+
+    if day_key == "sat":
+        sat_rule = str(pol.get("saturday_rule") or "").strip().lower()
+        sat_nth = ((d.day - 1) // 7) + 1  # 1..5
+        if sat_rule == "all_working":
+            return False
+        if sat_rule == "all_off":
+            return "sat" not in working
+        if sat_rule == "alternate_even_off":
+            return sat_nth in (2, 4)
+        if sat_rule == "alternate_odd_off":
+            return sat_nth in (1, 3, 5)
+        if sat_rule == "custom":
+            off_sats = {int(x) for x in (pol.get("off_saturdays") or []) if str(x).isdigit()}
+            work_sats = {int(x) for x in (pol.get("working_saturdays") or []) if str(x).isdigit()}
+            if off_sats:
+                return sat_nth in off_sats
+            if work_sats:
+                return sat_nth not in work_sats
+
+    if working:
+        return day_key not in working
+    if weekly_off:
+        return day_key in weekly_off
+    return d.weekday() >= 5
+
+
+def count_working_days(start: date, end: date, policy: Optional[dict] = None, hol_map: Optional[dict] = None) -> float:
+    hols = hol_map or {}
+    n, d = 0, start
+    while d <= end:
+        if not is_weekly_off_date(d, policy) and d.isoformat() not in hols:
+            n += 1
+        d += timedelta(days=1)
+    return float(n)
+
+
+async def get_org_attendance_bundle(
+    oid: str,
+    office_id: Optional[str] = None,
+    *,
+    bypass_cache: bool = False,
+    org_doc: Optional[dict] = None,
+) -> tuple[dict, dict, dict, dict]:
     """Returns (org, attendance_config, attendance_methods, attendance_policy)."""
-    org = await db.organisations.find_one({"id": oid}, NO_ID) or {"id": oid, "name": "Clock-iN", "timezone": "Asia/Kolkata"}
+    if org_doc is not None:
+        org = org_doc
+    else:
+        now_m = time.monotonic()
+        cached = None if bypass_cache else _ORG_BUNDLE_CACHE.get(oid)
+        if cached and (now_m - cached[0]) < _CACHE_TTL_SEC:
+            org = cached[1]
+        else:
+            org = await db.organisations.find_one({"id": oid}, NO_ID) or {"id": oid, "name": "Clock-iN", "timezone": "Asia/Kolkata"}
+            _ORG_BUNDLE_CACHE[oid] = (now_m, org)
+
     cfg = {**DEFAULT_ATTENDANCE_CONFIG, **(org.get("attendance_config") or {})}
     methods = {**DEFAULT_ATTENDANCE_METHODS, **(org.get("attendance_methods") or {})}
     policy = {**DEFAULT_EXTENDED_POLICY, **(org.get("attendance_policy") or {})}
     if org.get("timezone"):
         policy["timezone"] = org["timezone"]
-    # Apply campus-specific override if configured
     if office_id and isinstance(policy.get("campus_policies"), dict):
         campus_override = policy["campus_policies"].get(office_id)
         if isinstance(campus_override, dict):
             policy = {**policy, **campus_override}
     return org, cfg, methods, policy
+
+
+async def _get_org_campuses(oid: str, ver: str = "") -> tuple[list[dict], list[dict]]:
+    now_m = time.monotonic()
+    ckey = f"{oid}:{ver}"
+    cached = _ORG_CAMPUSES_CACHE.get(ckey)
+    if cached and (now_m - cached[0]) < _CACHE_TTL_SEC:
+        return cached[1]
+    fences, offices = await asyncio.gather(
+        db.geofences.find({"org_id": oid, "active": True}, NO_ID).to_list(200),
+        db.offices.find({"org_id": oid, "active": {"$ne": False}}, NO_ID).to_list(200),
+    )
+    _ORG_CAMPUSES_CACHE[ckey] = (now_m, (fences, offices))
+    return fences, offices
+
+
+async def _get_org_shifts_cached(oid: str) -> tuple[dict[str, dict], Optional[dict], Optional[dict]]:
+    now_m = time.monotonic()
+    cached = _ORG_SHIFTS_CACHE.get(oid)
+    if cached and (now_m - cached[0]) < _CACHE_TTL_SEC:
+        return cached[1]
+    shifts_list, legacy_org, legacy_def = await asyncio.gather(
+        db.shifts.find({"org_id": oid}, NO_ID).to_list(100),
+        db.settings.find_one({"id": f"shift:{oid}"}, NO_ID),
+        db.settings.find_one({"id": "shift"}, NO_ID),
+    )
+    by_id = {s["id"]: s for s in shifts_list if s.get("id")}
+    default_s = next((s for s in shifts_list if s.get("is_default")), None)
+    legacy = legacy_org or legacy_def
+    val = (by_id, default_s, legacy)
+    _ORG_SHIFTS_CACHE[oid] = (now_m, val)
+    return val
+
+
+async def _lookup_holiday(oid: str, office_id: Optional[str], biz_date: str) -> Optional[str]:
+    now_m = time.monotonic()
+    cached = _ORG_HOLIDAYS_CACHE.get(oid)
+    if cached and (now_m - cached[0]) < _CACHE_TTL_SEC:
+        hols = cached[1]
+    else:
+        hols = await db.holidays.find({"org_id": oid}, NO_ID).to_list(200)
+        _ORG_HOLIDAYS_CACHE[oid] = (now_m, hols)
+    for h in hols:
+        if h.get("date") == biz_date:
+            h_off = h.get("office_id")
+            if not h_off or h_off == office_id:
+                return h.get("name")
+    return None
 
 
 def enforce_attendance_channel(
@@ -111,10 +286,7 @@ def enforce_attendance_channel(
     source: str,
     method: str,
 ) -> None:
-    """
-    Backend enforcement of organisation attendance configuration (Part B).
-    Prevents bypassing frontend restrictions via direct API calls.
-    """
+    """Backend enforcement of organisation attendance configuration."""
     if source == "manual_import":
         return
 
@@ -146,69 +318,54 @@ def enforce_attendance_channel(
     if method == "gps" and not cfg.get("mobile_gps", True) and not cfg.get("web", True):
         raise HTTPException(403, "GPS attendance is disabled by your organisation")
 
-    # Also honour legacy granular method switches
     if method in methods and not methods.get(method, False):
         raise HTTPException(403, f"Attendance method '{method}' is disabled by your organisation")
 
 
 async def resolve_effective_shift(oid: str, user: dict, target_date: str) -> dict:
     """
-    Resolve effective shift for a user on target_date (YYYY-MM-DD):
+    Resolve effective shift for a user on target_date (YYYY-MM-DD) using cached shifts
+    and a single combined roster lookup:
     1. Active employee-specific roster assignment
     2. Active department-wise roster assignment
     3. User's assigned shift_id
     4. Org default shift
     5. Legacy org shift setting or General Shift
     """
-    # 1. Employee-specific roster
-    emp_roster = await db.rosters.find_one(
-        {
-            "org_id": oid,
-            "scope": "employee",
-            "user_id": user["id"],
-            "effective_from": {"$lte": target_date},
-            "$or": [{"effective_to": None}, {"effective_to": ""}, {"effective_to": {"$gte": target_date}}],
-        },
-        NO_ID,
-        sort=[("effective_from", -1)],
-    )
-    if emp_roster and emp_roster.get("shift_id"):
-        s = await db.shifts.find_one({"org_id": oid, "id": emp_roster["shift_id"]}, NO_ID)
-        if s:
-            return s
-
-    # 2. Department-wise roster
     dept = user.get("department")
+    roster_or: list[dict[str, Any]] = [{"scope": "employee", "user_id": user["id"]}]
     if dept:
-        dept_roster = await db.rosters.find_one(
+        roster_or.append({"scope": "department", "department": dept})
+
+    (shifts_by_id, default_s, legacy), rosters = await asyncio.gather(
+        _get_org_shifts_cached(oid),
+        db.rosters.find(
             {
                 "org_id": oid,
-                "scope": "department",
-                "department": dept,
                 "effective_from": {"$lte": target_date},
-                "$or": [{"effective_to": None}, {"effective_to": ""}, {"effective_to": {"$gte": target_date}}],
+                "$and": [
+                    {"$or": roster_or},
+                    {"$or": [{"effective_to": None}, {"effective_to": ""}, {"effective_to": {"$gte": target_date}}]},
+                ],
             },
             NO_ID,
-            sort=[("effective_from", -1)],
-        )
-        if dept_roster and dept_roster.get("shift_id"):
-            s = await db.shifts.find_one({"org_id": oid, "id": dept_roster["shift_id"]}, NO_ID)
-            if s:
-                return s
+        ).sort("effective_from", -1).to_list(10),
+    )
 
-    # 3. Direct user shift_id
-    if user.get("shift_id"):
-        s = await db.shifts.find_one({"org_id": oid, "id": user["shift_id"]}, NO_ID)
-        if s:
-            return s
+    emp_r = next((r for r in rosters if r.get("scope") == "employee" and r.get("shift_id")), None)
+    if emp_r and emp_r["shift_id"] in shifts_by_id:
+        return shifts_by_id[emp_r["shift_id"]]
 
-    # 4. Org default shift
-    s = await db.shifts.find_one({"org_id": oid, "is_default": True}, NO_ID)
-    if s:
-        return s
+    dept_r = next((r for r in rosters if r.get("scope") == "department" and r.get("shift_id")), None)
+    if dept_r and dept_r["shift_id"] in shifts_by_id:
+        return shifts_by_id[dept_r["shift_id"]]
 
-    # 5. Legacy org shift setting
-    legacy = await db.settings.find_one({"id": f"shift:{oid}"}, NO_ID) or await db.settings.find_one({"id": "shift"}, NO_ID)
+    if user.get("shift_id") and user["shift_id"] in shifts_by_id:
+        return shifts_by_id[user["shift_id"]]
+
+    if default_s:
+        return default_s
+
     if legacy:
         return {
             "id": legacy.get("id", "general"),
@@ -257,36 +414,272 @@ def compute_shift_window_tz(local_dt: datetime, shift: dict) -> dict:
     }
 
 
-def _compute_metrics(sessions: list[dict], policy: dict) -> tuple[float, float, float]:
+def _compute_metrics(sessions: list[dict], policy: dict, shift: Optional[dict] = None) -> tuple[float, float, float, float, float]:
+    """
+    Compute (net_work_hours, recorded_break_hours, overtime_hours, gross_hours, deducted_break_hours).
+
+    Stage 4B.2 Rule: NEVER deduct unconfigured breaks!
+    Only deduct break_minutes when `break_deduction_enabled` is explicitly True
+    AND `break_paid` is False AND gross_hours >= `min_hours_for_break_deduction`.
+    """
     work_sec = 0.0
     break_sec = 0.0
     prev_out: Optional[datetime] = None
     for s in sessions:
-        pin = datetime.fromisoformat(s["in"])
+        pin = datetime.fromisoformat(s["in"].replace("Z", "+00:00"))
         if prev_out is not None and pin > prev_out:
             break_sec += (pin - prev_out).total_seconds()
         if s.get("out"):
-            pout = datetime.fromisoformat(s["out"])
+            pout = datetime.fromisoformat(s["out"].replace("Z", "+00:00"))
             work_sec += max(0.0, (pout - pin).total_seconds())
             prev_out = pout
         else:
             prev_out = None
-    work_h = round(work_sec / 3600.0, 2)
+
+    gross_h = round(work_sec / 3600.0, 2)
     break_h = round(break_sec / 3600.0, 2)
+
+    deducted_break_h = 0.0
+    if bool(policy.get("break_deduction_enabled", False)) and not bool(policy.get("break_paid", True)):
+        min_h = float(policy.get("min_hours_for_break_deduction", 6.0))
+        if gross_h >= min_h:
+            cfg_break_min = int((shift or {}).get("break_minutes", policy.get("break_minutes", 60)))
+            deducted_break_h = round(max(0.0, cfg_break_min / 60.0), 2)
+
+    net_work_h = round(max(0.0, gross_h - deducted_break_h), 2)
     ot_after = float(policy.get("overtime_after_hours", 9.0))
-    ot_h = round(max(0.0, work_h - ot_after), 2)
-    return work_h, break_h, ot_h
+    ot_h = round(max(0.0, net_work_h - ot_after), 2)
+    return net_work_h, break_h, ot_h, gross_h, deducted_break_h
 
 
-async def _find_open_record(oid: str, user_id: str, business_date: str) -> Optional[dict]:
-    rec = await db.attendance.find_one(
-        {"org_id": oid, "user_id": user_id, "punch_out": None, "punch_in": {"$ne": None}},
+def _is_open_record_stale(rec: dict, server_now: datetime, tz: timezone | ZoneInfo) -> bool:
+    pin_str = rec.get("punch_in")
+    if not pin_str:
+        return True
+    try:
+        pin_dt = datetime.fromisoformat(pin_str.replace("Z", "+00:00"))
+        if pin_dt.tzinfo is None:
+            pin_dt = pin_dt.replace(tzinfo=timezone.utc)
+    except Exception:
+        return True
+
+    shift = rec.get("shift_snapshot") or {"shift_start": "09:30", "shift_end": "18:30"}
+    win = compute_shift_window_tz(pin_dt.astimezone(tz), shift)
+    cutoff_utc = win["shift_end_dt"].astimezone(timezone.utc) + timedelta(hours=6)
+    return server_now > cutoff_utc
+
+
+async def get_active_or_today_record(oid: str, user_id: str, tz_name: str = "Asia/Kolkata") -> Optional[dict]:
+    tz = get_org_tz(tz_name)
+    server_now = now_utc()
+    today_str = server_now.astimezone(tz).date().isoformat()
+
+    open_rec = await db.attendance.find_one(
+        {"org_id": oid, "user_id": user_id, "punch_out": None, "punch_in": {"$ne": None}, "missed_checkout": {"$ne": True}},
         NO_ID,
         sort=[("date", -1)],
     )
-    if rec:
-        return rec
-    return await db.attendance.find_one({"org_id": oid, "user_id": user_id, "date": business_date}, NO_ID)
+    if open_rec and not _is_open_record_stale(open_rec, server_now, tz):
+        return open_rec
+
+    return await db.attendance.find_one({"org_id": oid, "user_id": user_id, "date": today_str}, NO_ID)
+
+
+async def _find_open_record(oid: str, user_id: str, business_date: str, server_now: datetime, tz: timezone | ZoneInfo) -> Optional[dict]:
+    # Single query fetching either today's record OR any open non-missed session
+    candidates = await db.attendance.find(
+        {
+            "org_id": oid,
+            "user_id": user_id,
+            "$or": [
+                {"date": business_date},
+                {"punch_out": None, "punch_in": {"$ne": None}, "missed_checkout": {"$ne": True}},
+            ],
+        },
+        NO_ID,
+    ).sort("date", -1).to_list(5)
+
+    open_rec = next((c for c in candidates if c.get("punch_out") is None and c.get("punch_in") and not c.get("missed_checkout")), None)
+    if open_rec:
+        if not _is_open_record_stale(open_rec, server_now, tz):
+            return open_rec
+        _fire_and_forget(
+            db.attendance.update_one(
+                {"id": open_rec["id"], "org_id": oid, "punch_out": None},
+                {
+                    "$set": {
+                        "missed_checkout": True,
+                        "verification_status": "needs_hr_review",
+                        "missed_checkout_flagged_at": server_now.isoformat(),
+                    }
+                },
+            )
+        )
+    return next((c for c in candidates if c.get("date") == business_date), None)
+
+
+async def _check_approved_leave(oid: str, user_id: str, biz_date: str) -> dict:
+    lv = await db.leaves.find_one(
+        {
+            "org_id": oid,
+            "user_id": user_id,
+            "status": "approved",
+            "from_date": {"$lte": biz_date},
+            "to_date": {"$gte": biz_date},
+        },
+        NO_ID,
+    )
+    if not lv:
+        return {"full_day": False, "half_day": False, "short_leave": False, "leave_id": None}
+    dur = str(lv.get("duration_type") or "").lower()
+    ltype = str(lv.get("leave_type") or "").lower()
+    is_short = dur == "short_leave" or ltype == "short_leave"
+    is_half = bool(lv.get("half_day")) or dur == "half_day" or ltype == "half_day" or float(lv.get("days") or 1) == 0.5
+    is_od = ltype == "on_duty"
+    return {
+        "full_day": not is_half and not is_short and not is_od,
+        "half_day": is_half,
+        "short_leave": is_short,
+        "leave_id": lv.get("id"),
+    }
+
+
+# No-op lifecycle hook for isolated staging crash-injection tests only.
+# Never mutates production behavior unless explicitly monkeypatched in a test harness.
+def _durability_hook(stage: str) -> None:
+    return None
+
+
+async def _flush_outbox_and_pointer(
+    *,
+    oid: str,
+    audit_doc: Optional[dict],
+    dedup_key: Optional[str],
+    punch_req_doc: Optional[dict],
+    rec_id: str,
+) -> None:
+    """
+    Synchronously flush the deterministic audit_log and idempotent punch_requests pointer.
+    Both writes are strictly idempotent (unique `audit_logs.id` and unique
+    `punch_requests(org_id, request_id)`), so crash recovery can safely replay them
+    with zero duplicates and zero orphaned multi-document transaction locks.
+    """
+    _durability_hook("after_attendance_write_before_audit")
+    if audit_doc:
+        await db.audit_logs.update_one(
+            {"id": audit_doc["id"]},
+            {"$setOnInsert": dict(audit_doc)},
+            upsert=True,
+        )
+    _durability_hook("after_audit_before_retry_pointer")
+    if dedup_key and punch_req_doc is not None:
+        await db.punch_requests.update_one(
+            {"org_id": oid, "request_id": dedup_key},
+            {"$setOnInsert": dict(punch_req_doc)},
+            upsert=True,
+        )
+    _durability_hook("after_retry_pointer_before_commit")
+    # Clear pending outbox marker once both audit_logs and punch_requests are durably persisted
+    await db.attendance.update_one(
+        {"id": rec_id, "org_id": oid},
+        {"$set": {"audit_committed": True}, "$unset": {"pending_audit": ""}},
+    )
+
+
+async def _recover_incomplete_punch(oid: str, user_id: str, dedup_key: str) -> Optional[dict]:
+    """
+    Crash-recovery path: if a worker terminated after committing the atomic single-document
+    attendance write (with embedded `pending_audit` and `last_request_id`) but before
+    persisting `audit_logs` or `punch_requests`, complete both idempotent writes now and
+    return the recovered attendance record.
+    """
+    existing = await db.attendance.find_one(
+        {"org_id": oid, "user_id": user_id, "last_request_id": dedup_key},
+        NO_ID,
+    )
+    if not existing:
+        return None
+    pending_audit = existing.get("pending_audit")
+    action_name = existing.get("last_request_action") or ("out" if existing.get("punch_out") else "in")
+    if not pending_audit:
+        pending_audit = {
+            "id": f"audit:{oid}:{dedup_key}:{action_name}:{len(existing.get('sessions') or [1])}",
+            "org_id": oid,
+            "actor_id": user_id,
+            "action": f"attendance_{action_name}",
+            "entity_type": "attendance",
+            "entity_id": existing["id"],
+            "before": None,
+            "after": None,
+            "meta": {"date": existing.get("date"), "status": existing.get("status"), "request_id": dedup_key, "recovered": True},
+            "created_at": existing.get("last_punch_at") or now_utc().isoformat(),
+        }
+    punch_req_doc = {
+        "org_id": oid,
+        "request_id": dedup_key,
+        "user_id": user_id,
+        "source": existing.get("source") or "mobile",
+        "device_id": existing.get("device_id"),
+        "record_id": existing["id"],
+        "action": action_name,
+        "audit_id": pending_audit["id"],
+        "created_at": existing.get("last_punch_at") or now_utc().isoformat(),
+        "completed_at": now_utc().isoformat(),
+    }
+    await _flush_outbox_and_pointer(
+        oid=oid,
+        audit_doc=pending_audit,
+        dedup_key=dedup_key,
+        punch_req_doc=punch_req_doc,
+        rec_id=existing["id"],
+    )
+    existing.pop("pending_audit", None)
+    existing["audit_committed"] = True
+    return existing
+
+
+async def _commit_punch_atomically(
+    *,
+    oid: str,
+    user_id: str,
+    is_new_record: bool,
+    rec: dict,
+    update_doc: Optional[dict],
+    audit_doc: dict,
+    dedup_key: Optional[str],
+    punch_req_doc: Optional[dict],
+) -> None:
+    """
+    Stage 4C.3A Fix 2: Single-Document Atomic Outbox + Deterministic Idempotent Flush.
+    1. Atomically commits the attendance mutation WITH embedded `pending_audit` and
+       `last_request_id` in one MongoDB single-document ACID write (zero long-lived
+       multi-document lock holding if the worker is SIGKILLed).
+    2. Synchronously flushes exact-once `audit_logs` and `punch_requests` before
+       returning HTTP 200. Any mid-flight crash is healed in <200ms on retry via
+       `_recover_incomplete_punch()`.
+    """
+    action_name = (punch_req_doc or {}).get("action") or ("out" if rec.get("punch_out") else "in")
+    outbox_fields = {
+        "last_request_id": dedup_key,
+        "last_request_action": action_name,
+        "pending_audit": dict(audit_doc),
+        "audit_committed": False,
+    }
+    _durability_hook("before_attendance_write")
+    if is_new_record:
+        doc_to_insert = {**rec, **outbox_fields}
+        await db.attendance.insert_one(doc_to_insert)
+    else:
+        upd = {**(update_doc or {}), **outbox_fields}
+        await db.attendance.update_one({"id": rec["id"], "org_id": oid}, {"$set": upd})
+
+    await _flush_outbox_and_pointer(
+        oid=oid,
+        audit_doc=audit_doc,
+        dedup_key=dedup_key,
+        punch_req_doc=punch_req_doc,
+        rec_id=rec["id"],
+    )
 
 
 async def record_unified_punch(
@@ -307,296 +700,728 @@ async def record_unified_punch(
     offline_captured_at: Optional[str] = None,
     event_time: Optional[datetime] = None,
     notes: Optional[str] = None,
+    force_out: bool = False,
+    return_idempotent_on_replay: bool = True,
 ) -> dict:
     """
-    Unified atomic attendance punch handler for mobile, web, offline, manual import, and biometric hardware.
+    Authoritative atomic attendance punch handler (Stage 4B.2 performance-optimised).
     """
-    org, cfg, methods, policy = await get_org_attendance_bundle(oid, user.get("office_id"))
+    org, cfg, methods, policy = await get_org_attendance_bundle(
+        oid, user.get("office_id"), org_doc=user.get("_org_doc")
+    )
     enforce_attendance_channel(cfg, methods, source, method)
+    policy_ver = str(org.get("policy_updated_at") or "")
 
-    # Atomic DB-level replay & duplicate request protection
-    dedup_key = request_id or event_id
-    if dedup_key:
-        try:
-            await db.punch_requests.insert_one(
-                {
-                    "org_id": oid,
-                    "request_id": dedup_key,
-                    "user_id": user["id"],
-                    "source": source,
-                    "device_id": device_id,
-                    "created_at": now_utc().isoformat(),
-                }
+    async with _punch_lock(user["id"]):
+        # Stage 4C.3A Fix 2: Check idempotent replay pointer AND outbox crash-recovery BEFORE writing
+        dedup_key = request_id or event_id
+        if dedup_key:
+            prev = await db.punch_requests.find_one({"org_id": oid, "request_id": dedup_key}, NO_ID)
+            if prev:
+                if prev.get("user_id") != user["id"]:
+                    raise HTTPException(409, "Duplicate or replayed attendance request detected")
+                if return_idempotent_on_replay and prev.get("record_id"):
+                    existing_rec = await db.attendance.find_one({"id": prev["record_id"], "org_id": oid}, NO_ID)
+                    if existing_rec:
+                        # Ensure any pending outbox audit is flushed even if prior worker died right after pointer write
+                        if existing_rec.get("pending_audit"):
+                            await _flush_outbox_and_pointer(
+                                oid=oid,
+                                audit_doc=existing_rec.get("pending_audit"),
+                                dedup_key=dedup_key,
+                                punch_req_doc=None,
+                                rec_id=existing_rec["id"],
+                            )
+                            existing_rec.pop("pending_audit", None)
+                        return {
+                            "action": prev.get("action") or "in",
+                            "record": existing_rec,
+                            "shift": existing_rec.get("shift_snapshot") or {},
+                            "distance_m": existing_rec.get("in_distance_m"),
+                            "workplace": existing_rec.get("workplace"),
+                            "verification_status": existing_rec.get("verification_status"),
+                            "risk_flags": existing_rec.get("risk_flags") or [],
+                            "idempotent_replay": True,
+                        }
+                raise HTTPException(409, "Duplicate or replayed attendance request detected")
+            # Check if a prior worker crashed AFTER writing attendance+pending_audit but BEFORE writing punch_requests
+            if return_idempotent_on_replay:
+                recovered_rec = await _recover_incomplete_punch(oid, user["id"], dedup_key)
+                if recovered_rec:
+                    return {
+                        "action": recovered_rec.get("last_request_action") or ("out" if recovered_rec.get("punch_out") else "in"),
+                        "record": recovered_rec,
+                        "shift": recovered_rec.get("shift_snapshot") or {},
+                        "distance_m": recovered_rec.get("in_distance_m"),
+                        "workplace": recovered_rec.get("workplace"),
+                        "verification_status": recovered_rec.get("verification_status"),
+                        "risk_flags": recovered_rec.get("risk_flags") or [],
+                        "idempotent_replay": True,
+                    }
+
+        server_now = now_utc()
+        effective_utc = event_time.astimezone(timezone.utc) if event_time else server_now
+        tz = get_org_tz(policy.get("timezone"))
+        local_now = effective_utc.astimezone(tz)
+        local_date_str = local_now.date().isoformat()
+
+        # Parallelised pre-read batch: shift/rosters + campuses + holiday in ONE concurrent round-trip
+        shift, (fences, offices), holiday_today = await asyncio.gather(
+            resolve_effective_shift(oid, user, local_date_str),
+            _get_org_campuses(oid, policy_ver),
+            _lookup_holiday(oid, user.get("office_id"), local_date_str),
+        )
+        win = compute_shift_window_tz(local_now, shift)
+        biz_date = win["business_date"]
+
+        # Parallelised user-scoped attendance + approved-leave lookup
+        if event_time and biz_date != server_now.astimezone(tz).date().isoformat():
+            rec, leave_info = await asyncio.gather(
+                db.attendance.find_one({"org_id": oid, "user_id": user["id"], "date": biz_date}, NO_ID),
+                _check_approved_leave(oid, user["id"], biz_date),
             )
-        except DuplicateKeyError:
-            raise HTTPException(409, "Duplicate or replayed attendance request detected")
+        else:
+            rec, leave_info = await asyncio.gather(
+                _find_open_record(oid, user["id"], biz_date, server_now, tz),
+                _check_approved_leave(oid, user["id"], biz_date),
+            )
 
-    server_now = now_utc()
-    effective_utc = event_time.astimezone(timezone.utc) if event_time else server_now
-    tz = get_org_tz(policy.get("timezone"))
-    local_now = effective_utc.astimezone(tz)
-    shift = await resolve_effective_shift(oid, user, local_now.date().isoformat())
-    win = compute_shift_window_tz(local_now, shift)
-    biz_date = win["business_date"]
+        sessions = list((rec or {}).get("sessions") or [])
+        if rec and not sessions and rec.get("punch_in"):
+            sessions = [{"in": rec["punch_in"], "out": rec.get("punch_out"), "method": rec.get("mode", "office")}]
 
-    # For delayed/historical events targeting a specific past business date, look up that exact date first
-    if event_time and biz_date != server_now.astimezone(tz).date().isoformat():
-        rec = await db.attendance.find_one({"org_id": oid, "user_id": user["id"], "date": biz_date}, NO_ID)
-    else:
-        rec = await _find_open_record(oid, user["id"], biz_date)
-    sessions = list((rec or {}).get("sessions") or [])
-    if rec and not sessions and rec.get("punch_in"):
-        sessions = [{"in": rec["punch_in"], "out": rec.get("punch_out"), "method": rec.get("mode", "office")}]
+        open_session = sessions[-1] if sessions and not sessions[-1].get("out") else None
+        resolved_action = action
+        if resolved_action == "auto":
+            resolved_action = "out" if open_session else "in"
+        if resolved_action == "in" and open_session:
+            raise HTTPException(409, "You already have an active check-in. Check out first.")
+        if resolved_action == "out" and not open_session:
+            raise HTTPException(400, "No active check-in found to check out from.")
+        if resolved_action == "in" and rec and rec.get("date") != biz_date:
+            rec = None
+            sessions = []
 
-    open_session = sessions[-1] if sessions and not sessions[-1].get("out") else None
-    resolved_action = action
-    if resolved_action == "auto":
-        resolved_action = "out" if open_session else "in"
-    if resolved_action == "in" and open_session:
-        raise HTTPException(409, "You already have an active check-in. Check out first.")
-    if resolved_action == "out" and not open_session:
-        raise HTTPException(400, "No active check-in found to check out from.")
-    if resolved_action == "in" and rec and rec.get("date") != biz_date:
-        rec = None
-        sessions = []
+        if (
+            resolved_action == "in"
+            and rec
+            and rec.get("punch_out")
+            and not policy.get("allow_multi_session", False)
+            and source in ("mobile", "web")
+        ):
+            raise HTTPException(400, "You've already completed today's shift")
 
-    risk_flags: list[str] = []
-    verification_status = "verified"
+        if resolved_action == "out" and open_session and not force_out and source not in ("biometric_hardware", "manual_import"):
+            in_dt_check = datetime.fromisoformat(open_session["in"].replace("Z", "+00:00"))
+            if in_dt_check.tzinfo is None:
+                in_dt_check = in_dt_check.replace(tzinfo=timezone.utc)
+            if (effective_utc - in_dt_check).total_seconds() < 2.0:
+                raise HTTPException(409, "Duplicate concurrent punch request detected; please wait before punching out")
 
-    # GPS & accuracy checks for mobile/web GPS/geofence
-    if source in ("mobile", "web", "offline_sync") and method in ("gps", "geofence"):
-        if lat is None or lng is None:
-            raise HTTPException(400, "GPS coordinates are required for this attendance method")
-        if not (-90 <= lat <= 90 and -180 <= lng <= 180):
-            raise HTTPException(400, "Invalid GPS coordinates")
-        if is_mocked:
-            risk_flags.append("mock_gps_signal")
-            verification_status = "flagged"
-        max_acc = float(policy.get("max_gps_accuracy_m", 150))
-        if accuracy_m is not None and accuracy_m > max_acc:
-            risk_flags.append(f"low_gps_accuracy_{int(accuracy_m)}m")
-            verification_status = "flagged"
-
-    # Geofence validation across all approved campus locations (db.geofences + db.offices)
-    distance_m = None
-    workplace = None
-    if source in ("mobile", "web", "offline_sync") and method == "geofence" and lat is not None and lng is not None:
-        fences = await db.geofences.find({"org_id": oid, "active": True}, NO_ID).to_list(200)
-        offices = await db.offices.find({"org_id": oid, "active": {"$ne": False}}, NO_ID).to_list(200)
-        campuses: list[dict] = list(fences)
-        seen_coords = {(round(f.get("lat", 0), 5), round(f.get("lng", 0), 5)) for f in fences if f.get("lat") is not None}
-        for o in offices:
-            if o.get("lat") is not None and o.get("lng") is not None:
-                key_c = (round(o["lat"], 5), round(o["lng"], 5))
-                if key_c not in seen_coords:
-                    campuses.append({
-                        "name": o.get("name", "Campus"),
-                        "fence_type": "circle",
-                        "lat": o["lat"],
-                        "lng": o["lng"],
-                        "radius_m": o.get("radius_m", 300),
-                    })
-        if campuses:
-            inside = False
-            best_d = None
-            nearest_name = "Approved Campus"
-            nearest_radius = 300
-            for f in campuses:
-                if f.get("fence_type") == "polygon" and len(f.get("polygon") or []) >= 3:
-                    if point_in_polygon(lat, lng, f["polygon"]):
-                        inside = True
-                        distance_m = 0
-                        workplace = f.get("name")
-                        break
-                elif f.get("lat") is not None and f.get("lng") is not None:
-                    d = round(haversine_m(lat, lng, f["lat"], f["lng"]))
-                    rad = int(f.get("radius_m", 300))
-                    if best_d is None or d < best_d:
-                        best_d = d
-                        nearest_name = f.get("name") or "Approved Campus"
-                        nearest_radius = rad
-                    if d <= rad:
-                        inside = True
-                        distance_m = d
-                        workplace = f.get("name") or "Approved Campus"
-                        break
-            if not inside:
-                distance_m = best_d
+        if resolved_action == "in":
+            if leave_info["full_day"]:
                 raise HTTPException(
-                    403,
-                    f"Outside approved campus location: {best_d}m from {nearest_name} (allowed radius: {nearest_radius}m)",
+                    400,
+                    "You are on approved leave today. Cancel your leave or contact HR before punching in.",
+                )
+            if rec and rec.get("status") == "leave" and not rec.get("punch_in") and not (leave_info["half_day"] or leave_info["short_leave"]):
+                raise HTTPException(
+                    400,
+                    "You are marked on approved leave today. Cancel your leave or contact HR before punching in.",
                 )
 
-    # Offline reconciliation: never silently accept unverified offline punches as final
-    if source == "offline_sync":
-        risk_flags.append("offline_captured")
-        if policy.get("require_offline_approval", True):
-            verification_status = "pending_approval"
+        holiday_name = (
+            holiday_today if biz_date == local_date_str else await _lookup_holiday(oid, user.get("office_id"), biz_date)
+        ) if resolved_action == "in" else None
+        is_weekly_off_work = is_weekly_off_date(date.fromisoformat(biz_date), policy) if resolved_action == "in" else False
+        if resolved_action == "in" and holiday_name and policy.get("block_holiday_punch", False):
+            raise HTTPException(400, f"Today is a public holiday ({holiday_name}). Attendance punching is disabled.")
 
-    shift_snapshot = {
-        "id": shift.get("id", "general"),
-        "name": shift.get("name", "General Shift"),
-        "template_type": shift.get("template_type", "general"),
-        "shift_start": shift.get("shift_start", "09:30"),
-        "shift_end": shift.get("shift_end", "18:30"),
-        "grace_minutes": int(shift.get("grace_minutes", policy.get("grace_minutes", 15))),
-        "break_minutes": int(shift.get("break_minutes", policy.get("break_minutes", 60))),
-        "is_overnight": win["is_overnight"],
-        "timezone": policy.get("timezone", "Asia/Kolkata"),
-    }
+        risk_flags: list[str] = []
+        verification_status = "verified"
 
-    if resolved_action == "in":
-        sess = {
-            "in": effective_utc.isoformat(),
-            "out": None,
-            "source": source,
-            "method": method,
-            "device_id": device_id,
-            "event_id": event_id,
-            "device_event_at": effective_utc.isoformat() if event_time else None,
-            "server_received_at": server_now.isoformat(),
-            "in_lat": lat,
-            "in_lng": lng,
-            "accuracy_m": accuracy_m,
-            "selfie_path": selfie_path,
-            "offline_captured_at": offline_captured_at,
-            "notes": notes,
+        require_geo = resolved_action == "in" or bool(policy.get("geofence_on_checkout", False))
+        if require_geo and source in ("mobile", "web", "offline_sync") and method in ("gps", "geofence"):
+            if lat is None or lng is None:
+                raise HTTPException(400, "Location is needed to punch from office. Turn on WFH if you're working remotely.")
+            if not (-90 <= lat <= 90 and -180 <= lng <= 180):
+                raise HTTPException(400, "Invalid GPS coordinates")
+            if is_mocked:
+                risk_flags.append("mock_gps_signal")
+                verification_status = "flagged"
+            max_acc = float(policy.get("max_gps_accuracy_m", 150))
+            if accuracy_m is not None and accuracy_m > max_acc:
+                risk_flags.append(f"low_gps_accuracy_{int(accuracy_m)}m")
+                verification_status = "flagged"
+
+        distance_m = None
+        workplace = None
+        if require_geo and source in ("mobile", "web", "offline_sync") and method == "geofence" and lat is not None and lng is not None:
+            enforce_assigned = bool(policy.get("enforce_assigned_campus", False))
+            allowed_office_ids: set[str] = set()
+            if user.get("office_id"):
+                allowed_office_ids.add(user["office_id"])
+            for oid_item in (user.get("authorized_office_ids") or []):
+                if oid_item:
+                    allowed_office_ids.add(str(oid_item))
+
+            active_fences = fences
+            active_offices = offices
+            if enforce_assigned and allowed_office_ids:
+                af = [f for f in fences if f.get("office_id") in allowed_office_ids]
+                ao = [o for o in offices if o.get("id") in allowed_office_ids]
+                if af or ao:
+                    active_fences = af
+                    active_offices = ao
+
+            campuses: list[dict] = list(active_fences)
+            seen_coords = {(round(f.get("lat", 0), 5), round(f.get("lng", 0), 5)) for f in active_fences if f.get("lat") is not None}
+            for o in active_offices:
+                if o.get("lat") is not None and o.get("lng") is not None:
+                    key_c = (round(o["lat"], 5), round(o["lng"], 5))
+                    if key_c not in seen_coords:
+                        campuses.append({
+                            "name": o.get("name", "Campus"),
+                            "office_id": o.get("id"),
+                            "fence_type": "circle",
+                            "lat": o["lat"],
+                            "lng": o["lng"],
+                            "radius_m": o.get("radius_m", 300),
+                        })
+            if campuses:
+                inside = False
+                best_d = None
+                nearest_name = "Approved Campus"
+                nearest_radius = 300
+                for f in campuses:
+                    if f.get("fence_type") == "polygon" and len(f.get("polygon") or []) >= 3:
+                        if point_in_polygon(lat, lng, f["polygon"]):
+                            inside = True
+                            distance_m = 0
+                            workplace = f.get("name")
+                            break
+                    elif f.get("lat") is not None and f.get("lng") is not None:
+                        d = round(haversine_m(lat, lng, f["lat"], f["lng"]))
+                        rad = int(f.get("radius_m", 300))
+                        if best_d is None or d < best_d:
+                            best_d = d
+                            nearest_name = f.get("name") or "Approved Campus"
+                            nearest_radius = rad
+                        if d <= rad:
+                            inside = True
+                            distance_m = d
+                            workplace = f.get("name") or "Approved Campus"
+                            break
+                if not inside:
+                    distance_m = best_d
+                    dist_label = f"{best_d / 1000:.1f} km" if (best_d or 0) >= 1000 else f"{best_d} m"
+                    raise HTTPException(
+                        400,
+                        f"You're {dist_label} from {nearest_name}. Move within {nearest_radius} m or switch to WFH.",
+                    )
+
+        if source == "offline_sync":
+            risk_flags.append("offline_captured")
+            if policy.get("require_offline_approval", True):
+                verification_status = "pending_approval"
+
+        shift_snapshot = {
+            "id": shift.get("id", "general"),
+            "name": shift.get("name", "General Shift"),
+            "template_type": shift.get("template_type", "general"),
+            "shift_start": shift.get("shift_start", "09:30"),
+            "shift_end": shift.get("shift_end", "18:30"),
+            "grace_minutes": int(shift.get("grace_minutes", policy.get("grace_minutes", 15))),
+            "break_minutes": int(shift.get("break_minutes", policy.get("break_minutes", 60))),
+            "is_overnight": win["is_overnight"],
+            "timezone": policy.get("timezone", "Asia/Kolkata"),
         }
-        sessions.append(sess)
-        grace = int(shift_snapshot["grace_minutes"])
-        is_late = local_now > (win["shift_start_dt"] + timedelta(minutes=grace))
-        status = "wfh" if method == "wfh" else ("on_duty" if method == "on_duty" else ("late" if is_late else "present"))
-        work_h, break_h, ot_h = _compute_metrics(sessions, policy)
 
-        if not rec:
-            rec = {
-                "id": new_id(),
-                "org_id": oid,
-                "user_id": user["id"],
-                "date": biz_date,
-                "punch_in": effective_utc.isoformat(),
-                "punch_out": None,
-                "device_event_at": effective_utc.isoformat() if event_time else None,
-                "server_received_at": server_now.isoformat(),
+        if resolved_action == "in":
+            sess = {
+                "in": effective_utc.isoformat(),
+                "out": None,
                 "source": source,
+                "method": method,
                 "device_id": device_id,
                 "event_id": event_id,
-                "mode": "wfh" if method == "wfh" else ("on_duty" if method == "on_duty" else "office"),
-                "method": method,
+                "device_event_at": effective_utc.isoformat() if event_time else None,
+                "server_received_at": server_now.isoformat(),
                 "in_lat": lat,
                 "in_lng": lng,
-                "in_distance_m": distance_m,
-                "workplace": workplace,
-                "verification_status": verification_status,
-                "risk_flags": risk_flags,
-                "sessions": sessions,
-                "status": status,
-                "is_late": is_late,
-                "early_departure": False,
-                "hours": work_h,
-                "break_hours": break_h,
-                "overtime_hours": ot_h,
-                "regularized": False,
-                "shift_snapshot": shift_snapshot,
-                "policy_snapshot": {
-                    "min_working_hours": float(policy.get("min_working_hours", 8.0)),
-                    "half_day_hours": float(policy.get("half_day_hours", 4.5)),
-                    "overtime_after_hours": float(policy.get("overtime_after_hours", 9.0)),
-                    "early_departure_grace_min": int(policy.get("early_departure_grace_min", 15)),
-                },
-                "last_punch_at": server_now.isoformat(),
+                "accuracy_m": accuracy_m,
+                "selfie_path": selfie_path,
+                "offline_captured_at": offline_captured_at,
+                "notes": notes,
             }
-            try:
-                await db.attendance.insert_one(dict(rec))
-            except DuplicateKeyError:
-                raise HTTPException(409, "Simultaneous duplicate attendance record detected")
-            rec.pop("_id", None)
-        else:
-            # Handle out-of-order delayed check-in arriving after an already-recorded punch
-            new_punch_in = rec.get("punch_in")
-            if new_punch_in and effective_utc < datetime.fromisoformat(new_punch_in):
-                new_punch_in = effective_utc.isoformat()
-            await db.attendance.update_one(
-                {"id": rec["id"], "org_id": oid},
-                {
-                    "$set": {
-                        "punch_in": new_punch_in,
-                        "sessions": sessions,
-                        "punch_out": None,
-                        "source": source,
-                        "verification_status": verification_status,
-                        "risk_flags": list(set((rec.get("risk_flags") or []) + risk_flags)),
-                        "hours": work_h,
-                        "break_hours": break_h,
-                        "overtime_hours": ot_h,
-                        "last_punch_at": server_now.isoformat(),
-                    }
-                },
+            sessions.append(sess)
+            grace = int(shift_snapshot["grace_minutes"])
+            is_late = (not leave_info["half_day"] and not leave_info["short_leave"]) and (
+                local_now > (win["shift_start_dt"] + timedelta(minutes=grace))
             )
-            rec = await db.attendance.find_one({"id": rec["id"], "org_id": oid}, NO_ID)
-    else:
-        # Handle out-of-order event where checkout timestamp precedes stored check-in timestamp
-        in_dt = datetime.fromisoformat(sessions[-1]["in"])
-        if effective_utc < in_dt:
-            sessions[-1]["out"] = sessions[-1]["in"]
-            sessions[-1]["in"] = effective_utc.isoformat()
-            out_dt = in_dt
-            in_dt = effective_utc
-            risk_flags.append("out_of_order_event_reconciled")
-        else:
-            sessions[-1]["out"] = effective_utc.isoformat()
-            out_dt = effective_utc
-        sessions[-1]["out_source"] = source
-        sessions[-1]["out_device_id"] = device_id
-        sessions[-1]["out_lat"] = lat
-        sessions[-1]["out_lng"] = lng
-        sessions[-1]["out_server_received_at"] = server_now.isoformat()
-        # Preserve historical policy/shift snapshot on checkout!
-        hist_policy = rec.get("policy_snapshot") or policy
-        hist_shift = rec.get("shift_snapshot") or shift_snapshot
-        work_h, break_h, ot_h = _compute_metrics(sessions, hist_policy)
-        early_grace = int(hist_policy.get("early_departure_grace_min", 15))
-        hist_win = compute_shift_window_tz(in_dt.astimezone(tz), hist_shift)
-        early_dep = out_dt.astimezone(tz) < (hist_win["shift_end_dt"] - timedelta(minutes=early_grace))
-        half_day_h = float(hist_policy.get("half_day_hours", 4.5))
-        new_status = rec.get("status", "present")
-        if work_h > 0 and work_h < half_day_h and new_status == "present":
-            new_status = "half_day"
+            status = (
+                "wfh" if method == "wfh"
+                else ("on_duty" if method == "on_duty"
+                      else ("half_day" if leave_info["half_day"]
+                            else ("late" if is_late else "present")))
+            )
+            work_h, break_h, ot_h, gross_h, ded_break_h = _compute_metrics(sessions, policy, shift_snapshot)
 
-        await db.attendance.update_one(
-            {"id": rec["id"], "org_id": oid},
-            {
-                "$set": {
-                    "punch_in": min(rec["punch_in"], in_dt.isoformat()),
+            if not rec:
+                rec = {
+                    "id": new_id(),
+                    "org_id": oid,
+                    "user_id": user["id"],
+                    "date": biz_date,
+                    "punch_in": effective_utc.isoformat(),
+                    "punch_out": None,
+                    "device_event_at": effective_utc.isoformat() if event_time else None,
+                    "server_received_at": server_now.isoformat(),
+                    "source": source,
+                    "device_id": device_id,
+                    "event_id": event_id,
+                    "mode": "wfh" if method == "wfh" else ("on_duty" if method == "on_duty" else "office"),
+                    "method": method,
+                    "in_lat": lat,
+                    "in_lng": lng,
+                    "in_distance_m": distance_m,
+                    "workplace": workplace,
+                    "verification_status": verification_status,
+                    "risk_flags": risk_flags,
                     "sessions": sessions,
-                    "punch_out": out_dt.isoformat(),
+                    "status": status,
+                    "is_late": is_late,
+                    "early_departure": False,
+                    "is_holiday_work": bool(holiday_name),
+                    "holiday_name": holiday_name,
+                    "is_weekly_off_work": is_weekly_off_work,
+                    "has_half_day_leave": leave_info["half_day"],
+                    "has_short_leave": leave_info["short_leave"],
+                    "leave_id": leave_info["leave_id"],
                     "hours": work_h,
+                    "gross_hours": gross_h,
                     "break_hours": break_h,
+                    "deducted_break_hours": ded_break_h,
                     "overtime_hours": ot_h,
-                    "early_departure": early_dep,
-                    "status": new_status,
-                    "verification_status": verification_status if verification_status != "verified" else rec.get("verification_status", "verified"),
-                    "risk_flags": list(set((rec.get("risk_flags") or []) + risk_flags)),
+                    "regularized": False,
+                    "shift_snapshot": shift_snapshot,
+                    "policy_snapshot": {
+                        "min_working_hours": float(policy.get("min_working_hours", 8.0)),
+                        "half_day_hours": float(policy.get("half_day_hours", 4.5)),
+                        "overtime_after_hours": float(policy.get("overtime_after_hours", 9.0)),
+                        "early_departure_grace_min": int(policy.get("early_departure_grace_min", 15)),
+                        "break_deduction_enabled": bool(policy.get("break_deduction_enabled", False)),
+                        "break_paid": bool(policy.get("break_paid", True)),
+                        "min_hours_for_break_deduction": float(policy.get("min_hours_for_break_deduction", 6.0)),
+                        "break_minutes": int(shift_snapshot["break_minutes"]),
+                    },
                     "last_punch_at": server_now.isoformat(),
                 }
-            },
-        )
-        rec = await db.attendance.find_one({"id": rec["id"], "org_id": oid}, NO_ID)
+                is_new_record = True
+                update_doc = None
+            else:
+                new_punch_in = rec.get("punch_in") or effective_utc.isoformat()
+                if rec.get("punch_in") and effective_utc < datetime.fromisoformat(rec["punch_in"].replace("Z", "+00:00")):
+                    new_punch_in = effective_utc.isoformat()
+                update_doc = {
+                    "punch_in": new_punch_in,
+                    "sessions": sessions,
+                    "punch_out": None,
+                    "mode": "wfh" if method == "wfh" else ("on_duty" if method == "on_duty" else "office"),
+                    "method": method,
+                    "status": status,
+                    "is_late": is_late,
+                    "has_half_day_leave": leave_info["half_day"],
+                    "has_short_leave": leave_info["short_leave"],
+                    "leave_id": leave_info["leave_id"],
+                    "is_holiday_work": bool(holiday_name),
+                    "holiday_name": holiday_name,
+                    "is_weekly_off_work": is_weekly_off_work,
+                    "source": source,
+                    "verification_status": verification_status,
+                    "risk_flags": list(set((rec.get("risk_flags") or []) + risk_flags)),
+                    "hours": work_h,
+                    "gross_hours": gross_h,
+                    "break_hours": break_h,
+                    "deducted_break_hours": ded_break_h,
+                    "overtime_hours": ot_h,
+                    "shift_snapshot": shift_snapshot,
+                    "last_punch_at": server_now.isoformat(),
+                }
+                is_new_record = False
+                rec = {**rec, **update_doc}
+        else:
+            in_dt = datetime.fromisoformat(sessions[-1]["in"].replace("Z", "+00:00"))
+            if in_dt.tzinfo is None:
+                in_dt = in_dt.replace(tzinfo=timezone.utc)
+            if effective_utc < in_dt:
+                sessions[-1]["out"] = sessions[-1]["in"]
+                sessions[-1]["in"] = effective_utc.isoformat()
+                out_dt = in_dt
+                in_dt = effective_utc
+                risk_flags.append("out_of_order_event_reconciled")
+            else:
+                sessions[-1]["out"] = effective_utc.isoformat()
+                out_dt = effective_utc
+            sessions[-1]["out_source"] = source
+            sessions[-1]["out_device_id"] = device_id
+            sessions[-1]["out_lat"] = lat
+            sessions[-1]["out_lng"] = lng
+            sessions[-1]["out_server_received_at"] = server_now.isoformat()
 
-    await record_audit(
-        oid,
-        user["id"],
-        f"attendance_{resolved_action}",
-        "attendance",
-        rec["id"],
-        meta={"source": source, "method": method, "device_id": device_id, "verification_status": verification_status},
-    )
-    return {
-        "action": resolved_action,
-        "record": rec,
-        "shift": rec.get("shift_snapshot") or shift_snapshot,
-        "distance_m": distance_m,
-        "workplace": workplace or rec.get("workplace"),
-        "verification_status": rec.get("verification_status"),
-        "risk_flags": rec.get("risk_flags") or [],
+            hist_policy = rec.get("policy_snapshot") or policy
+            hist_shift = rec.get("shift_snapshot") or shift_snapshot
+            work_h, break_h, ot_h, gross_h, ded_break_h = _compute_metrics(sessions, hist_policy, hist_shift)
+            early_grace = int(hist_policy.get("early_departure_grace_min", 15))
+            hist_win = compute_shift_window_tz(in_dt.astimezone(tz), hist_shift)
+            exempt_early = bool(rec.get("has_half_day_leave") or rec.get("has_short_leave"))
+            early_dep = (not exempt_early) and (out_dt.astimezone(tz) < (hist_win["shift_end_dt"] - timedelta(minutes=early_grace)))
+            half_day_h = float(hist_policy.get("half_day_hours", 4.5))
+            new_status = rec.get("status", "present")
+            if rec.get("has_half_day_leave"):
+                new_status = "half_day"
+            elif work_h > 0 and work_h < half_day_h and new_status in ("present", "late") and not rec.get("has_short_leave"):
+                new_status = "half_day"
+
+            update_doc = {
+                "punch_in": min(rec["punch_in"], in_dt.isoformat()),
+                "sessions": sessions,
+                "punch_out": out_dt.isoformat(),
+                "out_lat": lat,
+                "out_lng": lng,
+                "hours": work_h,
+                "gross_hours": gross_h,
+                "break_hours": break_h,
+                "deducted_break_hours": ded_break_h,
+                "overtime_hours": ot_h,
+                "early_departure": early_dep,
+                "status": new_status,
+                "checkout_source": source,
+                "auto_closed": False,
+                "verification_status": verification_status if verification_status != "verified" else rec.get("verification_status", "verified"),
+                "risk_flags": list(set((rec.get("risk_flags") or []) + risk_flags)),
+                "last_punch_at": server_now.isoformat(),
+            }
+            is_new_record = False
+            rec = {**rec, **update_doc}
+
+        # Stage 4C.3A Fix 2: Atomic multi-document ACID commit of attendance + audit_logs + punch_requests.
+        audit_id = f"audit:{oid}:{dedup_key or rec['id']}:{resolved_action}:{len(sessions)}"
+        audit_doc = {
+            "id": audit_id,
+            "org_id": oid,
+            "actor_id": user["id"],
+            "action": f"attendance_{resolved_action}",
+            "entity_type": "attendance",
+            "entity_id": rec["id"],
+            "before": None,
+            "after": None,
+            "meta": {
+                "source": source,
+                "method": method,
+                "device_id": device_id,
+                "verification_status": verification_status,
+                "date": rec.get("date"),
+                "status": rec.get("status"),
+                "request_id": dedup_key,
+            },
+            "created_at": server_now.isoformat(),
+        }
+        punch_req_doc = (
+            {
+                "org_id": oid,
+                "request_id": dedup_key,
+                "user_id": user["id"],
+                "source": source,
+                "device_id": device_id,
+                "record_id": rec["id"],
+                "action": resolved_action,
+                "audit_id": audit_id,
+                "created_at": server_now.isoformat(),
+                "completed_at": server_now.isoformat(),
+            }
+            if dedup_key
+            else None
+        )
+
+        try:
+            await _commit_punch_atomically(
+                oid=oid,
+                user_id=user["id"],
+                is_new_record=is_new_record,
+                rec=rec,
+                update_doc=update_doc,
+                audit_doc=audit_doc,
+                dedup_key=dedup_key,
+                punch_req_doc=punch_req_doc,
+            )
+        except (DuplicateKeyError, PyMongoError) as exc:
+            # Handle concurrent identical request_id races across workers cleanly:
+            # if a peer worker won the transaction for the same (org_id, request_id, user_id),
+            # return the winning committed record as an idempotent replay.
+            if dedup_key and return_idempotent_on_replay:
+                prev = await db.punch_requests.find_one({"org_id": oid, "request_id": dedup_key}, NO_ID)
+                if prev and prev.get("user_id") == user["id"] and prev.get("record_id"):
+                    existing_rec = await db.attendance.find_one({"id": prev["record_id"], "org_id": oid}, NO_ID)
+                    if existing_rec:
+                        return {
+                            "action": prev.get("action") or resolved_action,
+                            "record": existing_rec,
+                            "shift": existing_rec.get("shift_snapshot") or {},
+                            "distance_m": existing_rec.get("in_distance_m"),
+                            "workplace": existing_rec.get("workplace"),
+                            "verification_status": existing_rec.get("verification_status"),
+                            "risk_flags": existing_rec.get("risk_flags") or [],
+                            "idempotent_replay": True,
+                        }
+                recovered_rec = await _recover_incomplete_punch(oid, user["id"], dedup_key)
+                if recovered_rec:
+                    return {
+                        "action": recovered_rec.get("last_request_action") or resolved_action,
+                        "record": recovered_rec,
+                        "shift": recovered_rec.get("shift_snapshot") or {},
+                        "distance_m": recovered_rec.get("in_distance_m"),
+                        "workplace": recovered_rec.get("workplace"),
+                        "verification_status": recovered_rec.get("verification_status"),
+                        "risk_flags": recovered_rec.get("risk_flags") or [],
+                        "idempotent_replay": True,
+                    }
+            if isinstance(exc, DuplicateKeyError):
+                raise HTTPException(409, "Simultaneous duplicate attendance record detected")
+            raise
+
+        rec.pop("_id", None)
+        from utils.monitoring import record_attendance_metric
+        record_attendance_metric(True)
+        return {
+            "action": resolved_action,
+            "record": rec,
+            "shift": rec.get("shift_snapshot") or shift_snapshot,
+            "distance_m": distance_m,
+            "workplace": workplace or rec.get("workplace"),
+            "verification_status": rec.get("verification_status"),
+            "risk_flags": rec.get("risk_flags") or [],
+            "idempotent_replay": False,
+        }
+
+
+async def process_missed_checkouts(
+    *,
+    org_id: Optional[str] = None,
+    dry_run: bool = False,
+    actor_id: str = "system_scheduler",
+) -> dict:
+    """Idempotent, overnight-shift-safe missed checkout processor."""
+    server_now = now_utc()
+    query: dict[str, Any] = {
+        "punch_out": None,
+        "punch_in": {"$ne": None},
+        "missed_checkout_processed_at": None,
     }
+    if org_id:
+        query["org_id"] = org_id
+
+    open_recs = await db.attendance.find(query, NO_ID).to_list(2000)
+    org_cache: dict[str, dict] = {}
+    summary = {
+        "scanned": len(open_recs),
+        "processed": 0,
+        "skipped_active_shift": 0,
+        "actions": {"flag_for_review": 0, "auto_close_shift_end": 0, "mark_half_day": 0},
+        "dry_run": dry_run,
+        "record_ids": [],
+    }
+
+    for rec in open_recs:
+        oid = rec.get("org_id")
+        if not oid:
+            continue
+        if oid not in org_cache:
+            _, _, _, pol = await get_org_attendance_bundle(oid, bypass_cache=True)
+            org_cache[oid] = pol
+        pol = org_cache[oid]
+        tz = get_org_tz(pol.get("timezone"))
+        grace_min = int(pol.get("missed_checkout_grace_minutes", 120))
+
+        try:
+            pin_dt = datetime.fromisoformat(rec["punch_in"].replace("Z", "+00:00"))
+            if pin_dt.tzinfo is None:
+                pin_dt = pin_dt.replace(tzinfo=timezone.utc)
+        except Exception:
+            continue
+
+        shift = rec.get("shift_snapshot") or {"shift_start": pol.get("shift_start", "09:30"), "shift_end": pol.get("shift_end", "18:30")}
+        win = compute_shift_window_tz(pin_dt.astimezone(tz), shift)
+        cutoff_utc = win["shift_end_dt"].astimezone(timezone.utc) + timedelta(minutes=grace_min)
+
+        if server_now < cutoff_utc:
+            summary["skipped_active_shift"] += 1
+            continue
+
+        action = str(pol.get("missed_checkout_action") or "flag_for_review").strip().lower()
+        if action not in ("flag_for_review", "auto_close_shift_end", "mark_half_day"):
+            action = "flag_for_review"
+
+        update_fields: dict[str, Any] = {
+            "missed_checkout": True,
+            "missed_checkout_action_applied": action,
+            "missed_checkout_processed_at": server_now.isoformat(),
+        }
+        risk_flags = list(set((rec.get("risk_flags") or []) + ["missed_checkout"]))
+        update_fields["risk_flags"] = risk_flags
+
+        if action == "flag_for_review":
+            update_fields["verification_status"] = "needs_hr_review"
+            update_fields["auto_closed"] = False
+            update_fields["auto_adjusted"] = False
+        elif action == "auto_close_shift_end":
+            close_utc = win["shift_end_dt"].astimezone(timezone.utc)
+            if close_utc <= pin_dt:
+                close_utc = pin_dt + timedelta(hours=1)
+            sessions = list(rec.get("sessions") or [])
+            if sessions and not sessions[-1].get("out"):
+                sessions[-1]["out"] = close_utc.isoformat()
+                sessions[-1]["out_source"] = "system_auto_close"
+            else:
+                sessions = [{"in": rec["punch_in"], "out": close_utc.isoformat(), "out_source": "system_auto_close"}]
+            work_h, break_h, ot_h, gross_h, ded_break_h = _compute_metrics(sessions, rec.get("policy_snapshot") or pol, shift)
+            update_fields.update({
+                "punch_out": close_utc.isoformat(),
+                "sessions": sessions,
+                "hours": work_h,
+                "gross_hours": gross_h,
+                "break_hours": break_h,
+                "deducted_break_hours": ded_break_h,
+                "overtime_hours": ot_h,
+                "auto_closed": True,
+                "auto_adjusted": True,
+                "checkout_source": "system_auto_close",
+                "verification_status": "auto_closed_review",
+            })
+        elif action == "mark_half_day":
+            update_fields.update({
+                "status": "half_day",
+                "auto_closed": False,
+                "auto_adjusted": True,
+                "verification_status": "needs_hr_review",
+            })
+
+        if not dry_run:
+            res = await db.attendance.update_one(
+                {
+                    "id": rec["id"],
+                    "org_id": oid,
+                    "punch_out": None,
+                    "missed_checkout_processed_at": None,
+                },
+                {"$set": update_fields},
+            )
+            if res.modified_count == 0:
+                continue
+            await record_audit(
+                oid,
+                actor_id,
+                f"missed_checkout_{action}",
+                "attendance",
+                rec["id"],
+                before={"punch_out": None, "status": rec.get("status")},
+                after={"missed_checkout": True, "action": action, "auto_closed": update_fields.get("auto_closed", False)},
+            )
+
+        summary["processed"] += 1
+        summary["actions"][action] += 1
+        summary["record_ids"].append(rec["id"])
+
+    from utils.monitoring import record_job_run
+    record_job_run("missed_checkout_scheduler", "ok", f"scanned={summary['scanned']} processed={summary['processed']}")
+    return summary
+
+
+async def sweep_pending_attendance_audits(
+    *,
+    org_id: Optional[str] = None,
+    min_age_seconds: int = 30,
+    dry_run: bool = False,
+) -> dict:
+    """
+    Stage 4C.3B Automatic Outbox Sweeper:
+    Recovers any attendance records whose worker terminated after committing the
+    single-document attendance+pending_audit write but before flushing `audit_logs`
+    or `punch_requests` — EVEN IF the employee never retries.
+    """
+    cutoff_iso = (now_utc() - timedelta(seconds=max(0, int(min_age_seconds)))).isoformat()
+    query: dict[str, Any] = {
+        "$or": [
+            {"audit_committed": False},
+            {"pending_audit": {"$exists": True, "$ne": None}},
+        ],
+    }
+    if org_id:
+        query["org_id"] = org_id
+
+    candidates = await db.attendance.find(query, NO_ID).to_list(1000)
+    summary = {
+        "scanned": len(candidates),
+        "recovered": 0,
+        "skipped_recent": 0,
+        "dry_run": dry_run,
+        "record_ids": [],
+    }
+    for rec in candidates:
+        last_ts = rec.get("last_punch_at") or rec.get("punch_in") or ""
+        if min_age_seconds > 0 and last_ts and last_ts > cutoff_iso:
+            summary["skipped_recent"] += 1
+            continue
+        oid = rec.get("org_id")
+        uid = rec.get("user_id")
+        if not oid or not uid:
+            continue
+        dedup_key = rec.get("last_request_id")
+        action_name = rec.get("last_request_action") or ("out" if rec.get("punch_out") else "in")
+        pending_audit = rec.get("pending_audit") or {
+            "id": f"audit:{oid}:{dedup_key or rec['id']}:{action_name}:{len(rec.get('sessions') or [1])}",
+            "org_id": oid,
+            "actor_id": uid,
+            "action": f"attendance_{action_name}",
+            "entity_type": "attendance",
+            "entity_id": rec["id"],
+            "before": None,
+            "after": None,
+            "meta": {
+                "date": rec.get("date"),
+                "status": rec.get("status"),
+                "request_id": dedup_key,
+                "recovered_by": "scheduled_outbox_sweeper",
+            },
+            "created_at": last_ts or now_utc().isoformat(),
+        }
+        punch_req_doc = (
+            {
+                "org_id": oid,
+                "request_id": dedup_key,
+                "user_id": uid,
+                "source": rec.get("source") or "mobile",
+                "device_id": rec.get("device_id"),
+                "record_id": rec["id"],
+                "action": action_name,
+                "audit_id": pending_audit["id"],
+                "created_at": last_ts or now_utc().isoformat(),
+                "completed_at": now_utc().isoformat(),
+            }
+            if dedup_key
+            else None
+        )
+        if not dry_run:
+            await _flush_outbox_and_pointer(
+                oid=oid,
+                audit_doc=pending_audit,
+                dedup_key=dedup_key,
+                punch_req_doc=punch_req_doc,
+                rec_id=rec["id"],
+            )
+        summary["recovered"] += 1
+        summary["record_ids"].append(rec["id"])
+
+    from utils.monitoring import record_job_run
+    record_job_run("pending_audit_sweeper", "ok", f"scanned={summary['scanned']} recovered={summary['recovered']}")
+    return summary

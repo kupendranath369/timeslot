@@ -324,7 +324,7 @@ async def get_my_profile(user: dict = Depends(current_user)):
             .sort("created_at", -1)
             .to_list(10)
         )
-    u_pub = public_user(user)
+    u_pub = public_user(user, include_masked_pii=True)
     if not u_pub.get("address"):
         u_pub["address"] = {
             "house_flat": "",
@@ -937,12 +937,30 @@ async def bulk_import_employees(file: UploadFile = File(...), user: dict = Depen
             "active": True,
             "created_at": now_utc().isoformat(),
         }
-        await db.users.insert_one(dict(doc))
+        from core import release_org_employee_slot, reserve_org_employee_slot
+        try:
+            await reserve_org_employee_slot(oid)
+        except HTTPException as lim_err:
+            errors.append({"row": idx, "email": email, "error": lim_err.detail})
+            continue
+        try:
+            await db.users.insert_one(dict(doc))
+        except Exception as ins_err:
+            await release_org_employee_slot(oid)
+            errors.append({"row": idx, "email": email, "error": str(ins_err)[:120]})
+            continue
         seen_emails.add(email)
         seen_codes.add(code)
         created.append({"row": idx, "name": name, "email": email, "employee_code": code, "activation_code": doc["activation_code"]})
 
     await record_audit(oid, user["id"], "employees_bulk_imported", "user", oid, after={"created": len(created), "duplicates": len(duplicates), "errors": len(errors)})
+    err_buf = io.StringIO()
+    err_w = csv.writer(err_buf)
+    err_w.writerow(["Row", "Email", "Employee Code", "Category", "Reason"])
+    for d in duplicates:
+        err_w.writerow([d.get("row"), d.get("email"), d.get("employee_code", ""), "duplicate", d.get("reason")])
+    for e in errors:
+        err_w.writerow([e.get("row"), e.get("email"), "", "error", e.get("error")])
     return {
         "total_rows": len(rows),
         "created_count": len(created),
@@ -951,4 +969,5 @@ async def bulk_import_employees(file: UploadFile = File(...), user: dict = Depen
         "created": created,
         "duplicates": duplicates,
         "errors": errors,
+        "errors_csv": err_buf.getvalue() if (duplicates or errors) else "",
     }

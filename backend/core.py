@@ -284,9 +284,29 @@ def org_filter(user: dict, extra: Optional[dict] = None) -> dict:
     return q
 
 
-def public_user(u: dict, admin: bool = False) -> dict:
-    hidden = ("password_hash", "_id") if admin else ("password_hash", "_id", "activation_code")
+def public_user(u: dict, admin: bool = False, include_masked_pii: bool = False) -> dict:
+    # Stage 4C.3A Fix 1: Never expose raw plaintext or raw `enc:v1:` ciphertext for
+    # sensitive financial/tax identifiers (`pan`, `uan`, `bank_details`) in general
+    # user/profile responses. Full values are restricted exclusively to the audited
+    # `/api/hr/employees/{emp_id}/sensitive` endpoint.
+    hidden = (
+        ("password_hash", "_id", "pan", "uan", "bank_details")
+        if admin
+        else ("password_hash", "_id", "activation_code", "pan", "uan", "bank_details")
+    )
     out = {k: v for k, v in u.items() if k not in hidden}
+    # Defensive scrub: ensure no accidental `enc:v1:` ciphertext leaks through any stray field
+    for k, v in list(out.items()):
+        if isinstance(v, str) and v.startswith("enc:v1:"):
+            out.pop(k, None)
+    if admin or include_masked_pii:
+        from utils.pii_crypto import mask_bank_details, mask_pan, mask_uan
+        if u.get("pan"):
+            out["pan_masked"] = mask_pan(u.get("pan"))
+        if u.get("uan"):
+            out["uan_masked"] = mask_uan(u.get("uan"))
+        if u.get("bank_details"):
+            out["bank_details_masked"] = mask_bank_details(u.get("bank_details"))
     out["has_password"] = bool(u.get("password_hash"))
     out["roles"] = user_roles(u)
     out.setdefault("org_id", DEFAULT_ORG_ID)
@@ -343,6 +363,24 @@ async def record_audit(
     )
 
 
+_ORG_AUTH_PROJECTION = {
+    "_id": 0,
+    "id": 1,
+    "name": 1,
+    "status": 1,
+    "timezone": 1,
+    "attendance_config": 1,
+    "attendance_methods": 1,
+    "attendance_policy": 1,
+    "policy_updated_at": 1,
+}
+
+
+def invalidate_org_status_cache(oid: Optional[str] = None) -> None:
+    """No-op hook retained for compatibility: org status is always read fresh for multi-worker safety (Stage 4B.3)."""
+    return None
+
+
 async def current_user(request: Request) -> dict:
     # Strictly require Authorization: Bearer header; general session JWTs in query params are rejected
     auth = request.headers.get("authorization", "")
@@ -353,17 +391,29 @@ async def current_user(request: Request) -> dict:
         claims = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALG])
     except jwt.InvalidTokenError:
         raise HTTPException(401, "Invalid or expired token")
-    user = await db.users.find_one({"id": claims.get("sub")}, NO_ID)
+    claim_oid = claims.get("org_id")
+    if claim_oid and claims.get("role") != "super_admin":
+        import asyncio as _aio
+        import inspect as _ins
+        u_call = db.users.find_one({"id": claims.get("sub")}, NO_ID)
+        o_call = db.organisations.find_one({"id": claim_oid}, _ORG_AUTH_PROJECTION)
+        if _ins.isawaitable(u_call) and _ins.isawaitable(o_call):
+            user, prefetched_org = await _aio.gather(u_call, o_call)
+        else:
+            user = await u_call if _ins.isawaitable(u_call) else u_call
+            prefetched_org = await o_call if _ins.isawaitable(o_call) else None
+    else:
+        user = await db.users.find_one({"id": claims.get("sub")}, NO_ID)
+        prefetched_org = None
     if not user or not user.get("active", True):
         raise HTTPException(401, "Invalid or expired token")
     # Invalidate previously issued sessions when password/credentials are rotated (token_version incremented)
     if int(claims.get("tv", 1)) != int(user.get("token_version", 1)):
         raise HTTPException(401, "Session expired due to credential rotation. Please sign in again.")
-    # Check organisation status for non-super-admin users
-    # Check organisation status for non-super-admin users (fail closed if missing or unknown)
     if user.get("role") != "super_admin":
         oid = org_id_of(user)
-        org = await db.organisations.find_one({"id": oid}, {"_id": 0, "status": 1, "name": 1})
+        # Stage 4C.1: Use parallel-fetched org ONLY if its id matches the authoritative user.org_id (zero stale cache, 1 fewer RTT).
+        org = prefetched_org if (prefetched_org and prefetched_org.get("id") == oid) else await db.organisations.find_one({"id": oid}, _ORG_AUTH_PROJECTION)
         if not org:
             raise HTTPException(403, "Organisation record not found or deactivated")
         if org.get("status") == "suspended":
@@ -373,6 +423,7 @@ async def current_user(request: Request) -> dict:
         if org.get("status") != "active":
             raise HTTPException(403, "Organisation is not active")
         user["org_id"] = oid
+        user["_org_doc"] = org
     # Honour active_role from JWT only if it is in the user's backend-authorized roles
     token_role = claims.get("role")
     auth_roles = user_roles(user)
@@ -382,10 +433,21 @@ async def current_user(request: Request) -> dict:
     return user
 
 
+def validate_new_password(password: str) -> None:
+    """Enforce standardised strong password policy for new passwords (Stage 4B.1)."""
+    if not password or len(password) < 12 or len(password) > 128:
+        raise HTTPException(400, "Password must be between 12 and 128 characters.")
+    if not any(c.isupper() for c in password) or not any(c.islower() for c in password) or not any(c.isdigit() for c in password):
+        raise HTTPException(400, "Password must include at least one uppercase letter, one lowercase letter, and one number.")
+
+
 def require_roles(*roles: str):
     async def dep(user: dict = Depends(current_user)):
         allowed = set(roles)
-        if user["role"] not in allowed and not (set(user_roles(user)) & allowed):
+        active_role = user.get("role")
+        # Stage 4B.1: Strictly enforce active role validated against backend-authorised assignments.
+        auth_roles = set(user["roles"]) if user.get("roles") else set(user_roles(user))
+        if active_role not in allowed or active_role not in auth_roles:
             raise HTTPException(403, "You don't have access to this resource")
         return user
 
