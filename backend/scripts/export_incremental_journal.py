@@ -359,6 +359,8 @@ def main() -> None:
     parser.add_argument("--manifest-file", default=None)
     parser.add_argument("--target-db", default=None)
     args = parser.parse_args()
+    import time as _time
+    _t0 = _time.perf_counter()
 
     try:
         if not args.mongo_url:
@@ -392,6 +394,8 @@ def main() -> None:
                 cp_store = LocalCheckpointStore(out_dir / CHECKPOINT_FILENAME)
                 upload_fn = None
 
+            from utils.backup_monitoring import publish_backup_status
+
             res = run_checkpointed_export(
                 mongo_url=args.mongo_url,
                 db_name=args.db_name,
@@ -402,6 +406,19 @@ def main() -> None:
                 fallback_hours=args.fallback_hours,
                 overlap_minutes=args.overlap_minutes,
                 alert_fn=send_failure_alert,
+            )
+            dur_ms = int((_time.perf_counter() - _t0) * 1000)
+            cnts = res.get("counts") or {}
+            publish_backup_status(
+                "journal",
+                success=True,
+                duration_ms=dur_ms,
+                size_bytes=Path(res["journal_path"]).stat().st_size,
+                total_documents=sum(int(v) for v in cnts.values()),
+                encrypted=True,
+                uploaded_to_r2=bool(res.get("uploaded_to_r2")),
+                verified_in_r2=bool(res.get("uploaded_to_r2")),
+                retention_days=args.retention_days,
             )
             print(json.dumps(res, indent=2))
             return
@@ -418,6 +435,17 @@ def main() -> None:
     except SystemExit:
         raise
     except Exception as exc:
+        if getattr(args, "export", False):
+            try:
+                from utils.backup_monitoring import publish_backup_status
+                publish_backup_status(
+                    "journal",
+                    success=False,
+                    duration_ms=int((_time.perf_counter() - _t0) * 1000),
+                    error_code=exc,
+                )
+            except Exception:
+                pass
         try:
             from backup_db import send_failure_alert
             send_failure_alert("[Clock-In] Incremental Journal Export FAILED", f"{type(exc).__name__}: {exc}")

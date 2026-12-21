@@ -405,6 +405,76 @@ export function EmployeePrivacyCard() {
   );
 }
 
+function formatIST(iso?: string | null): string {
+  if (!iso) return "Not configured";
+  try {
+    const dt = new Date(iso);
+    if (Number.isNaN(dt.getTime())) return String(iso);
+    return (
+      new Intl.DateTimeFormat("en-IN", {
+        timeZone: "Asia/Kolkata",
+        day: "2-digit",
+        month: "short",
+        year: "numeric",
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: true,
+      }).format(dt) + " IST"
+    );
+  } catch {
+    return String(iso);
+  }
+}
+
+function formatBytes(bytes?: number | null): string {
+  if (bytes == null || Number.isNaN(bytes)) return "—";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function formatAgeHours(hours?: number | null): string {
+  if (hours == null || Number.isNaN(hours)) return "—";
+  if (hours < 1) return `${Math.max(1, Math.round(hours * 60))} min ago`;
+  return `${hours.toFixed(1)} hrs ago`;
+}
+
+function BackupHealthBadge({ status, severity }: { status?: string; severity?: string }) {
+  const label = status || "Not configured";
+  const sev =
+    severity ||
+    (label === "Healthy"
+      ? "green"
+      : label === "Warning"
+        ? "amber"
+        : label === "Failed" || label === "Stale"
+          ? "red"
+          : "grey");
+  const palette: Record<string, { bg: string; fg: string; border: string }> = {
+    green: { bg: "#ECFDF5", fg: "#047857", border: "#A7F3D0" },
+    amber: { bg: "#FFFBEB", fg: "#B45309", border: "#FDE68A" },
+    red: { bg: "#FEF2F2", fg: "#B91C1C", border: "#FECACA" },
+    grey: { bg: "#F1F5F9", fg: "#475569", border: "#CBD5E1" },
+  };
+  const p = palette[sev] || palette.grey;
+  return (
+    <View
+      style={{
+        paddingHorizontal: 10,
+        paddingVertical: 4,
+        borderRadius: radius.pill,
+        backgroundColor: p.bg,
+        borderWidth: 1,
+        borderColor: p.border,
+      }}
+    >
+      <T variant="caption" style={{ color: p.fg, fontFamily: font.semibold }}>
+        {label}
+      </T>
+    </View>
+  );
+}
+
 export function SuperAdminSystemHealthPanel() {
   const { colors } = useTheme();
   const healthQ = useQuery({
@@ -413,6 +483,9 @@ export function SuperAdminSystemHealthPanel() {
     refetchInterval: 30000,
   });
   const d = healthQ.data;
+  const bk = d?.backup;
+  const stBk = d?.private_storage_backup;
+  const jrBk = d?.incremental_journal;
 
   return (
     <View style={{ gap: spacing.md }} testID="sa-system-health-panel">
@@ -438,21 +511,109 @@ export function SuperAdminSystemHealthPanel() {
         </View>
       </Card>
 
-      <Card style={{ gap: spacing.sm }}>
-        <T variant="h3">Backup, Storage &amp; External Monitoring</T>
-        <T variant="body">Last Backup Status: {d?.backup?.status ?? "Not configured"}</T>
-        <T variant="caption" color="muted">
-          Last Backup Time: {d?.backup?.last_successful_backup ?? "Not configured"} {d?.backup?.file ? `(${d.backup.file})` : ""}
-        </T>
-        <T variant="caption" color="muted">
-          Database Storage: {d?.storage?.data_size_mb != null ? `${d.storage.data_size_mb} MB data / ${d.storage.storage_size_mb} MB allocated (${d.storage.collections} collections)` : "Not configured"}
-        </T>
-        <T variant="caption" color="muted">
-          Sentry Error Tracking: {d?.external_monitoring?.sentry ?? "Not configured"} · Uptime Monitor: {d?.external_monitoring?.uptime_monitor ?? "Not configured"}
-        </T>
-        <T variant="caption" color="muted">
-          Missed Checkout Scheduler: {d?.background_jobs?.missed_checkout_scheduler?.status ?? "Not run yet"} · Email Failures: {d?.email_failures ?? 0}
-        </T>
+      <Card style={{ gap: spacing.md }} testID="sa-backup-monitoring-card">
+        <View style={styles.rowBetween}>
+          <T variant="h3">Backup, Storage &amp; External Monitoring</T>
+          <BackupHealthBadge status={bk?.status} severity={bk?.severity} />
+        </View>
+
+        {bk?.last_failed_backup ? (
+          <View
+            style={{
+              padding: spacing.sm,
+              borderRadius: radius.md,
+              backgroundColor: "#FEF2F2",
+              borderWidth: 1,
+              borderColor: "#FECACA",
+              gap: 2,
+            }}
+            testID="sa-backup-failure-banner"
+          >
+            <T variant="caption" style={{ color: "#B91C1C", fontFamily: font.semibold }}>
+              Latest Failed Backup Attempt: {formatIST(bk.last_failed_backup.at)}
+            </T>
+            <T variant="caption" style={{ color: "#991B1B" }}>
+              Error code: {bk.last_failed_backup.error_code ?? "UnknownError"}
+            </T>
+          </View>
+        ) : null}
+
+        <View style={styles.gridRow}>
+          {[
+            { lbl: "Last Successful Backup", val: formatIST(bk?.last_successful_backup) },
+            {
+              lbl: "Last Attempted Backup",
+              val: bk?.last_attempt?.at
+                ? `${formatIST(bk.last_attempt.at)} (${bk.last_attempt.status})`
+                : "Not configured",
+            },
+            { lbl: "Backup Age", val: formatAgeHours(bk?.backup_age_hours) },
+            { lbl: "Backup Size", val: formatBytes(bk?.size_bytes) },
+            {
+              lbl: "Collections & Documents",
+              val:
+                bk?.collection_count != null || bk?.total_documents != null
+                  ? `${bk?.collection_count ?? "—"} collections · ${bk?.total_documents ?? "—"} docs`
+                  : "—",
+            },
+            {
+              lbl: "R2 Verification",
+              val:
+                bk?.verified_in_r2 === true
+                  ? "Verified in R2"
+                  : bk?.uploaded_to_r2 === true
+                    ? "Uploaded (unverified)"
+                    : "Not configured",
+            },
+            {
+              lbl: "Encryption Status",
+              val:
+                bk?.encrypted === true
+                  ? "Fernet Encrypted"
+                  : bk?.encrypted === false
+                    ? "Unencrypted"
+                    : "Not configured",
+            },
+            { lbl: "Next Scheduled Backup", val: formatIST(bk?.next_scheduled_backup) },
+          ].map((m) => (
+            <View key={m.lbl} style={[styles.kpiBox, { backgroundColor: colors.surfaceSecondary, borderColor: colors.border }]}>
+              <T variant="caption" color="muted">{m.lbl}</T>
+              <T variant="caption" style={{ fontFamily: font.semibold, color: colors.onSurface }}>{m.val}</T>
+            </View>
+          ))}
+        </View>
+
+        <View style={{ gap: spacing.xs, borderTopWidth: 1, borderTopColor: colors.divider, paddingTop: spacing.sm }}>
+          <View style={styles.rowBetween}>
+            <T variant="caption" style={{ fontFamily: font.semibold }}>Private Storage Backup</T>
+            <BackupHealthBadge status={stBk?.status} severity={stBk?.severity} />
+          </View>
+          <T variant="caption" color="muted">
+            Last success: {formatIST(stBk?.last_successful_backup)}
+            {stBk?.file_count != null ? ` · ${stBk.file_count} files (${formatBytes(stBk.size_bytes)})` : ""}
+          </T>
+
+          <View style={[styles.rowBetween, { marginTop: spacing.xs }]}>
+            <T variant="caption" style={{ fontFamily: font.semibold }}>Incremental Attendance Journal</T>
+            <BackupHealthBadge status={jrBk?.status} severity={jrBk?.severity} />
+          </View>
+          <T variant="caption" color="muted">
+            Last success: {formatIST(jrBk?.last_successful_backup)}
+            {jrBk?.total_documents != null ? ` · ${jrBk.total_documents} events` : ""}
+          </T>
+        </View>
+
+        <View style={{ gap: 4, borderTopWidth: 1, borderTopColor: colors.divider, paddingTop: spacing.sm }}>
+          <T variant="caption" color="muted">
+            Database Storage: {d?.storage?.data_size_mb != null ? `${d.storage.data_size_mb} MB data / ${d.storage.storage_size_mb} MB allocated (${d.storage.collections} collections)` : "Not configured"}
+          </T>
+          <T variant="caption" color="muted">
+            Sentry Error Tracking: {d?.external_monitoring?.sentry ?? "Not configured"} · Uptime Monitor: {d?.external_monitoring?.uptime_monitor ?? "Not configured"}
+          </T>
+          <T variant="caption" color="muted">
+            Missed Checkout Scheduler: {d?.background_jobs?.missed_checkout_scheduler?.status ?? "Not run yet"} · Email Failures: {d?.email_failures ?? 0}
+          </T>
+        </View>
       </Card>
 
       <Card style={{ gap: spacing.sm }}>

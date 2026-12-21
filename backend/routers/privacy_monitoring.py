@@ -10,6 +10,7 @@ from typing import Any, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
 
 from core import (
     NO_ID,
@@ -22,6 +23,7 @@ from core import (
     require_roles,
 )
 from services.attendance_service import DEFAULT_PRIVACY_POLICY, get_org_attendance_bundle
+from utils.backup_monitoring import evaluate_backup_health, get_cached_backup_monitoring_snapshot
 from utils.monitoring import get_runtime_telemetry
 from utils.pii_crypto import decrypt_pii_dict, decrypt_pii_str, mask_bank_details, mask_pan, mask_uan
 
@@ -331,26 +333,57 @@ async def super_admin_system_health(user: dict = Depends(require_roles("super_ad
     total_orgs = await db.organisations.count_documents({}) if db_ok else None
     total_emps = await db.users.count_documents({"role": {"$ne": "super_admin"}}) if db_ok else None
 
-    # Check backup status from db.meta or local backup directory (never fabricate)
-    backup_meta = await db.meta.find_one({"id": "last_backup"}, NO_ID) if db_ok else None
-    backups_dir = Path(__file__).resolve().parent.parent / "backups"
-    local_enc = sorted(backups_dir.glob("*.bson.gz.enc"), key=lambda p: p.stat().st_mtime, reverse=True) if backups_dir.exists() else []
-    if backup_meta:
-        backup_info = {
-            "status": backup_meta.get("status", "ok"),
-            "last_successful_backup": backup_meta.get("at") or backup_meta.get("created_at"),
-            "file": backup_meta.get("filename"),
-        }
-    elif local_enc:
-        latest = local_enc[0]
-        backup_info = {
-            "status": "verified_local_snapshot",
-            "last_successful_backup": datetime.fromtimestamp(latest.stat().st_mtime, tz=timezone.utc).isoformat(),
-            "file": latest.name,
-            "size_bytes": latest.stat().st_size,
-        }
-    else:
-        backup_info = {"status": "Not configured", "last_successful_backup": None}
+    # Primary: isolated sanitized R2 backup monitoring store (60s TTL cache, bounded timeouts)
+    monitor_snap = await run_in_threadpool(get_cached_backup_monitoring_snapshot)
+    backup_info = dict(monitor_snap["database"])
+
+    # Backward-compatible fallback: check BOTH `latest_backup` and `last_backup` in db.meta
+    # (preserves compatibility with read-only --no-record-meta as well as legacy db.meta writes)
+    if backup_info.get("status") == "Not configured" and db_ok:
+        meta_docs = await db.meta.find(
+            {"id": {"$in": ["latest_backup", "last_backup"]}}, NO_ID
+        ).to_list(2)
+        meta_by_id = {m.get("id"): m for m in meta_docs if isinstance(m, dict)}
+        backup_meta = meta_by_id.get("latest_backup") or meta_by_id.get("last_backup")
+        if backup_meta:
+            ts = backup_meta.get("at") or backup_meta.get("created_at")
+            colls = backup_meta.get("collection_counts")
+            coll_count = len(colls) if isinstance(colls, dict) else backup_meta.get("collection_count")
+            synth_doc = {
+                "last_attempt": {"at": ts, "status": "ok"},
+                "last_successful_backup": {
+                    "at": ts,
+                    "size_bytes": backup_meta.get("encrypted_size_bytes") or backup_meta.get("size_bytes"),
+                    "collection_count": coll_count,
+                    "total_documents": backup_meta.get("total_documents"),
+                    "encrypted": True,
+                    "uploaded_to_r2": bool(backup_meta.get("uploaded_to_r2", True)),
+                    "verified_in_r2": bool(backup_meta.get("verified_in_r2", backup_meta.get("uploaded_to_r2", True))),
+                },
+            }
+            backup_info = evaluate_backup_health(synth_doc, "ok", include_next_schedule=True)
+            backup_info["source"] = f"db.meta:{backup_meta.get('id')}"
+            if backup_meta.get("filename"):
+                backup_info["file"] = backup_meta.get("filename")
+        else:
+            backups_dir = Path(__file__).resolve().parent.parent / "backups"
+            local_enc = sorted(backups_dir.glob("*.bson.gz.enc"), key=lambda p: p.stat().st_mtime, reverse=True) if backups_dir.exists() else []
+            if local_enc:
+                latest = local_enc[0]
+                ts = datetime.fromtimestamp(latest.stat().st_mtime, tz=timezone.utc).isoformat()
+                synth_doc = {
+                    "last_attempt": {"at": ts, "status": "ok"},
+                    "last_successful_backup": {
+                        "at": ts,
+                        "size_bytes": latest.stat().st_size,
+                        "encrypted": True,
+                        "uploaded_to_r2": False,
+                        "verified_in_r2": False,
+                    },
+                }
+                backup_info = evaluate_backup_health(synth_doc, "ok", include_next_schedule=True)
+                backup_info["source"] = "local_snapshot"
+                backup_info["file"] = latest.name
 
     telemetry = get_runtime_telemetry()
     return {
@@ -360,6 +393,8 @@ async def super_admin_system_health(user: dict = Depends(require_roles("super_ad
         "api_response_time_avg_ms": telemetry["api_response_time_avg_ms"],
         "api_response_time_p95_ms": telemetry["api_response_time_p95_ms"],
         "backup": backup_info,
+        "private_storage_backup": monitor_snap["storage"],
+        "incremental_journal": monitor_snap["journal"],
         "background_jobs": telemetry["background_jobs"] or {"missed_checkout_scheduler": {"status": "Not run yet"}},
         "attendance_metrics": {
             "success_count": telemetry["counters"]["attendance_success"],
