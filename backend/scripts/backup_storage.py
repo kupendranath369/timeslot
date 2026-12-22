@@ -189,6 +189,10 @@ def main() -> None:
             print(json.dumps(res, indent=2))
             return
 
+        import time as _time
+        from utils.backup_monitoring import publish_backup_status
+
+        t0 = _time.perf_counter()
         out_dir = Path(args.output_dir) if args.output_dir else Path(tempfile.mkdtemp(prefix="clockin_file_bkp_"))
         if args.source == "r2":
             res = backup_r2_storage(out_dir)
@@ -211,10 +215,27 @@ def main() -> None:
             res["r2_prefix"] = prefix
             res["pruned_old_objects"] = pruned
 
+        dur_ms = int((_time.perf_counter() - t0) * 1000)
+        publish_backup_status(
+            "storage",
+            success=True,
+            duration_ms=dur_ms,
+            size_bytes=Path(res["archive_path"]).stat().st_size,
+            file_count=res.get("file_count", 0),
+            encrypted=True,
+            uploaded_to_r2=bool(res.get("uploaded_to_r2")),
+            verified_in_r2=bool(res.get("uploaded_to_r2")),
+            retention_days=args.retention_days,
+        )
         print(json.dumps(res, indent=2))
     except SystemExit:
         raise
     except Exception as exc:
+        try:
+            from utils.backup_monitoring import publish_backup_status
+            publish_backup_status("storage", success=False, duration_ms=0, error_code=exc)
+        except Exception:
+            pass
         try:
             from backup_db import send_failure_alert
             send_failure_alert("[Clock-In] Employee Storage Backup FAILED", f"{type(exc).__name__}: {exc}")

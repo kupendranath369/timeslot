@@ -424,6 +424,10 @@ def main() -> None:
         send_failure_alert("[Clock-In] Backup FAILED: Missing DB Configuration", msg)
         raise SystemExit(f"ERROR: {msg}")
 
+    import time as _time
+    from utils.backup_monitoring import publish_backup_status
+
+    t0 = _time.perf_counter()
     try:
         res = run_backup(
             mongo_url=args.mongo_url,
@@ -433,9 +437,26 @@ def main() -> None:
             retention_days=args.retention_days,
             record_meta=not args.no_record_meta,
         )
-        print(json.dumps(res["manifest"], indent=2))
+        dur_ms = int((_time.perf_counter() - t0) * 1000)
+        man = res["manifest"]
+        # Publish sanitized status ONLY after backup & R2 verification succeeded (non-fatal)
+        publish_backup_status(
+            "database",
+            success=True,
+            duration_ms=dur_ms,
+            size_bytes=man.get("size_bytes"),
+            collection_count=len(man.get("collection_counts") or {}),
+            total_documents=man.get("total_documents"),
+            encrypted=True,
+            uploaded_to_r2=bool(man.get("uploaded_to_r2")),
+            verified_in_r2=bool(man.get("verified_in_r2")),
+            retention_days=args.retention_days,
+        )
+        print(json.dumps(man, indent=2))
     except Exception as exc:
+        dur_ms = int((_time.perf_counter() - t0) * 1000)
         err_text = f"{type(exc).__name__}: {exc}"
+        publish_backup_status("database", success=False, duration_ms=dur_ms, error_code=exc)
         if not args.no_record_meta and os.environ.get("MONGO_URL"):
             _record_meta_status(
                 os.environ["MONGO_URL"],

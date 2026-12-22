@@ -1,0 +1,397 @@
+"""
+Clock-In — Isolated Sanitized Backup Monitoring Module (Stage 4C.3D.1).
+
+Security Isolation Guarantees:
+- Uses dedicated, separate monitoring credentials (`BACKUP_MONITOR_S3_*`) targeting a
+  separate private monitoring bucket (e.g. `clockin-backup-status`) — NEVER grants the
+  production Web Service access to `clockin-db-backups` encrypted snapshots,
+  `clockin-prod-private` employee files, `BACKUP_ENCRYPTION_KEY`, or `BACKUP_MONGO_URL`.
+- Stores strictly sanitized aggregate metadata only (status, timestamps, duration,
+  size_bytes, collection_count, total_documents, verification booleans, sanitized
+  error_code). NEVER stores PII, database contents, credentials, or raw tracebacks.
+- Preserves prior `last_successful_backup` when a subsequent backup attempt fails.
+- Reporting failures are non-fatal and never damage existing backups.
+- Implements a 60-second TTL in-memory cache with bounded R2 timeouts (3s connect / 4s read).
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Optional
+
+logger = logging.getLogger("clockin.backup_monitor")
+
+CACHE_TTL_SECONDS = 60.0
+WARN_AGE_HOURS = 26.0
+CRIT_AGE_HOURS = 48.0
+
+STATUS_KEYS = {
+    "database": "status/database_backup.json",
+    "storage": "status/storage_backup.json",
+    "journal": "status/incremental_journal.json",
+}
+
+_CACHE: dict[str, Any] = {"fetched_at": 0.0, "data": None}
+
+
+def clear_monitoring_cache() -> None:
+    _CACHE["fetched_at"] = 0.0
+    _CACHE["data"] = None
+
+
+def sanitize_error_code(err: Any) -> str:
+    """Return a short, privacy-safe error identifier (never raw exception details/PII)."""
+    raw = type(err).__name__ if isinstance(err, BaseException) else str(err or "UnknownError")
+    cleaned = re.sub(r"[^A-Za-z0-9_]", "", raw)[:48]
+    return cleaned or "UnknownError"
+
+
+def compute_next_daily_backup_utc(now: Optional[datetime] = None) -> str:
+    """Next daily 2:00 AM IST (= 20:30 UTC) scheduled backup timestamp in ISO-8601 UTC."""
+    ref = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    candidate = ref.replace(hour=20, minute=30, second=0, microsecond=0)
+    if candidate <= ref:
+        candidate += timedelta(days=1)
+    return candidate.isoformat()
+
+
+def _parse_iso(ts: Optional[str]) -> Optional[datetime]:
+    if not ts or not isinstance(ts, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except Exception:
+        return None
+
+
+class LocalMonitorStore:
+    """File-backed monitoring store for isolated local/CI testing (zero network calls)."""
+
+    def __init__(self, root_dir: Path) -> None:
+        self.root = root_dir
+
+    def is_configured(self) -> bool:
+        return True
+
+    def get_json(self, key: str) -> tuple[Optional[dict[str, Any]], str]:
+        p = self.root / key
+        if not p.exists():
+            return None, "missing"
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                return None, "corrupt"
+            return data, "ok"
+        except Exception:
+            return None, "corrupt"
+
+    def put_json(self, key: str, payload: dict[str, Any]) -> None:
+        p = self.root / key
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        tmp.replace(p)
+
+
+class R2MonitorStore:
+    """
+    Separate Cloudflare R2 client scoped exclusively to BACKUP_MONITOR_S3_* credentials.
+    Enforces bounded timeouts (3s connect, 4s read, max 1 attempt) so R2 outages never
+    hang the Super Admin System Health endpoint.
+    """
+
+    def __init__(self) -> None:
+        self.bucket = (os.environ.get("BACKUP_MONITOR_S3_BUCKET") or "").strip()
+        self.endpoint = (os.environ.get("BACKUP_MONITOR_S3_ENDPOINT_URL") or "").strip().rstrip("/")
+        self.access_key = (os.environ.get("BACKUP_MONITOR_S3_ACCESS_KEY_ID") or "").strip()
+        self.secret_key = (os.environ.get("BACKUP_MONITOR_S3_SECRET_ACCESS_KEY") or "").strip()
+        self.region = (os.environ.get("BACKUP_MONITOR_S3_REGION") or "auto").strip()
+        self._client = None
+
+    def is_configured(self) -> bool:
+        return all((self.bucket, self.endpoint, self.access_key, self.secret_key))
+
+    def _get_client(self):
+        if self._client is None:
+            import boto3
+            from botocore.config import Config
+
+            self._client = boto3.client(
+                "s3",
+                endpoint_url=self.endpoint,
+                aws_access_key_id=self.access_key,
+                aws_secret_access_key=self.secret_key,
+                region_name=self.region,
+                config=Config(
+                    signature_version="s3v4",
+                    s3={"addressing_style": "path"},
+                    connect_timeout=3,
+                    read_timeout=4,
+                    retries={"max_attempts": 1},
+                ),
+            )
+        return self._client
+
+    def get_json(self, key: str) -> tuple[Optional[dict[str, Any]], str]:
+        if not self.is_configured():
+            return None, "not_configured"
+        try:
+            resp = self._get_client().get_object(Bucket=self.bucket, Key=key)
+            raw = resp["Body"].read()
+        except Exception as exc:
+            err_code = str(getattr(exc, "response", {}).get("Error", {}).get("Code", ""))
+            if err_code in ("NoSuchKey", "404") or "NoSuchKey" in str(exc):
+                return None, "missing"
+            logger.warning("Backup monitor R2 read unavailable (%s)", type(exc).__name__)
+            return None, "unavailable"
+        try:
+            data = json.loads(raw.decode("utf-8"))
+            if not isinstance(data, dict):
+                return None, "corrupt"
+            return data, "ok"
+        except Exception:
+            return None, "corrupt"
+
+    def put_json(self, key: str, payload: dict[str, Any]) -> None:
+        if not self.is_configured():
+            raise RuntimeError("Backup monitoring R2 credentials not configured")
+        body = json.dumps(payload, indent=2).encode("utf-8")
+        self._get_client().put_object(
+            Bucket=self.bucket,
+            Key=key,
+            Body=body,
+            ContentType="application/json",
+        )
+
+
+def get_default_monitor_store() -> Optional[Any]:
+    local_dir = (os.environ.get("BACKUP_MONITOR_LOCAL_DIR") or "").strip()
+    if local_dir:
+        return LocalMonitorStore(Path(local_dir))
+    r2 = R2MonitorStore()
+    if r2.is_configured():
+        return r2
+    return None
+
+
+def publish_backup_status(
+    kind: str,
+    *,
+    success: bool,
+    duration_ms: int,
+    size_bytes: Optional[int] = None,
+    collection_count: Optional[int] = None,
+    total_documents: Optional[int] = None,
+    file_count: Optional[int] = None,
+    encrypted: bool = False,
+    uploaded_to_r2: bool = False,
+    verified_in_r2: bool = False,
+    retention_days: Optional[int] = None,
+    error_code: Any = None,
+    store: Optional[Any] = None,
+) -> bool:
+    """
+    Publish sanitized aggregate backup status to the isolated monitoring store.
+    - Preserves prior `last_successful_backup` on failed attempts.
+    - Publishes `last_successful_backup` ONLY when `success=True`.
+    - Non-fatal: returns False on any monitoring store error without raising.
+    """
+    key = STATUS_KEYS.get(kind)
+    if not key:
+        return False
+    active_store = store if store is not None else get_default_monitor_store()
+    if active_store is None:
+        return False
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    try:
+        existing, status = active_store.get_json(key)
+        doc: dict[str, Any] = dict(existing) if (status == "ok" and isinstance(existing, dict)) else {}
+        doc["schema_version"] = 1
+        doc["kind"] = kind
+        doc["updated_at"] = now_iso
+
+        attempt_record: dict[str, Any] = {
+            "at": now_iso,
+            "status": "ok" if success else "failed",
+            "duration_ms": max(0, int(duration_ms)),
+        }
+        if not success:
+            attempt_record["error_code"] = sanitize_error_code(error_code)
+
+        doc["last_attempt"] = attempt_record
+
+        if success:
+            success_block: dict[str, Any] = {
+                "at": now_iso,
+                "duration_ms": max(0, int(duration_ms)),
+                "encrypted": bool(encrypted),
+                "uploaded_to_r2": bool(uploaded_to_r2),
+                "verified_in_r2": bool(verified_in_r2),
+            }
+            if size_bytes is not None:
+                success_block["size_bytes"] = int(size_bytes)
+            if collection_count is not None:
+                success_block["collection_count"] = int(collection_count)
+            if total_documents is not None:
+                success_block["total_documents"] = int(total_documents)
+            if file_count is not None:
+                success_block["file_count"] = int(file_count)
+            if retention_days is not None:
+                success_block["retention_days"] = int(retention_days)
+            doc["last_successful_backup"] = success_block
+        else:
+            # Preserve any existing `last_successful_backup` untouched!
+            doc["last_failed_backup"] = {
+                "at": now_iso,
+                "duration_ms": max(0, int(duration_ms)),
+                "error_code": sanitize_error_code(error_code),
+            }
+
+        active_store.put_json(key, doc)
+        return True
+    except Exception as exc:
+        logger.warning("Failed to publish %s backup status (non-fatal): %s", kind, type(exc).__name__)
+        return False
+
+
+def evaluate_backup_health(
+    doc: Optional[dict[str, Any]],
+    fetch_status: str,
+    *,
+    now: Optional[datetime] = None,
+    warn_hours: float = WARN_AGE_HOURS,
+    crit_hours: float = CRIT_AGE_HOURS,
+    include_next_schedule: bool = True,
+) -> dict[str, Any]:
+    """
+    Evaluate a monitoring status document into one of the 6 canonical states:
+    Healthy | Warning | Stale | Failed | Not configured | Monitoring unavailable.
+    Never reports an unavailable or corrupt source as Healthy.
+    """
+    ref_now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    base: dict[str, Any] = {
+        "status": "Not configured",
+        "severity": "grey",
+        "last_successful_backup": None,
+        "last_attempt": None,
+        "last_failed_backup": None,
+        "backup_age_hours": None,
+        "duration_ms": None,
+        "size_bytes": None,
+        "collection_count": None,
+        "total_documents": None,
+        "file_count": None,
+        "encrypted": None,
+        "uploaded_to_r2": None,
+        "verified_in_r2": None,
+        "next_scheduled_backup": compute_next_daily_backup_utc(ref_now) if include_next_schedule else None,
+        "source": "r2_monitor" if fetch_status != "not_configured" else "none",
+    }
+
+    if fetch_status == "not_configured":
+        return base
+    if fetch_status in ("unavailable", "corrupt"):
+        base["status"] = "Monitoring unavailable"
+        base["severity"] = "grey"
+        base["reason"] = "corrupt_manifest" if fetch_status == "corrupt" else "monitor_unreachable"
+        return base
+    if fetch_status == "missing" or not isinstance(doc, dict):
+        base["status"] = "Not configured"
+        base["severity"] = "grey"
+        base["reason"] = "manifest_missing"
+        return base
+
+    last_ok = doc.get("last_successful_backup") if isinstance(doc.get("last_successful_backup"), dict) else None
+    last_att = doc.get("last_attempt") if isinstance(doc.get("last_attempt"), dict) else None
+    last_fail = doc.get("last_failed_backup") if isinstance(doc.get("last_failed_backup"), dict) else None
+
+    base["last_attempt"] = last_att
+    base["last_failed_backup"] = last_fail
+
+    ok_dt = _parse_iso(last_ok.get("at")) if last_ok else None
+    fail_dt = _parse_iso(last_fail.get("at")) if last_fail else None
+
+    if last_ok and ok_dt:
+        age_hours = round(max(0.0, (ref_now - ok_dt).total_seconds() / 3600.0), 2)
+        base.update({
+            "last_successful_backup": last_ok.get("at"),
+            "backup_age_hours": age_hours,
+            "duration_ms": last_ok.get("duration_ms"),
+            "size_bytes": last_ok.get("size_bytes"),
+            "collection_count": last_ok.get("collection_count"),
+            "total_documents": last_ok.get("total_documents"),
+            "file_count": last_ok.get("file_count"),
+            "encrypted": last_ok.get("encrypted"),
+            "uploaded_to_r2": last_ok.get("uploaded_to_r2"),
+            "verified_in_r2": last_ok.get("verified_in_r2"),
+        })
+        verified_ok = bool(last_ok.get("encrypted")) and bool(last_ok.get("uploaded_to_r2")) and bool(last_ok.get("verified_in_r2"))
+        newer_failure = bool(fail_dt and fail_dt > ok_dt)
+
+        if age_hours > crit_hours or not verified_ok:
+            base["status"] = "Failed" if newer_failure else "Stale"
+            base["severity"] = "red"
+        elif age_hours > warn_hours or newer_failure:
+            base["status"] = "Warning"
+            base["severity"] = "amber"
+        else:
+            base["status"] = "Healthy"
+            base["severity"] = "green"
+    elif last_fail:
+        base["status"] = "Failed"
+        base["severity"] = "red"
+    else:
+        base["status"] = "Monitoring unavailable"
+        base["severity"] = "grey"
+        base["reason"] = "corrupt_manifest"
+
+    return base
+
+
+def get_cached_backup_monitoring_snapshot(
+    store: Optional[Any] = None,
+    *,
+    force_refresh: bool = False,
+    now_monotonic: Optional[float] = None,
+) -> dict[str, Any]:
+    """
+    Fetch & evaluate database, private storage, and incremental journal monitoring
+    statuses with a 60-second in-memory cache.
+    """
+    mono = now_monotonic if now_monotonic is not None else time.monotonic()
+    if (
+        store is None
+        and not force_refresh
+        and _CACHE["data"] is not None
+        and (mono - _CACHE["fetched_at"]) < CACHE_TTL_SECONDS
+    ):
+        return _CACHE["data"]
+
+    active_store = store if store is not None else get_default_monitor_store()
+    if active_store is None:
+        snap = {
+            "database": evaluate_backup_health(None, "not_configured", include_next_schedule=True),
+            "storage": evaluate_backup_health(None, "not_configured", include_next_schedule=True),
+            "journal": evaluate_backup_health(None, "not_configured", include_next_schedule=False),
+        }
+    else:
+        db_doc, db_st = active_store.get_json(STATUS_KEYS["database"])
+        st_doc, st_st = active_store.get_json(STATUS_KEYS["storage"])
+        jr_doc, jr_st = active_store.get_json(STATUS_KEYS["journal"])
+        snap = {
+            "database": evaluate_backup_health(db_doc, db_st, warn_hours=26.0, crit_hours=48.0, include_next_schedule=True),
+            "storage": evaluate_backup_health(st_doc, st_st, warn_hours=26.0, crit_hours=48.0, include_next_schedule=True),
+            "journal": evaluate_backup_health(jr_doc, jr_st, warn_hours=2.0, crit_hours=6.0, include_next_schedule=False),
+        }
+
+    if store is None:
+        _CACHE["fetched_at"] = mono
+        _CACHE["data"] = snap
+    return snap
