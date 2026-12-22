@@ -314,10 +314,10 @@ class Stage4C3D3IncrementalJournalTests(unittest.TestCase):
         self.assertEqual(unconf["status"], "Not configured")
         self.assertIsNone(unconf["next_scheduled_backup"])
 
-        # When journal IS configured & healthy, next_scheduled_backup MUST be populated
+        # When journal IS configured & healthy (with explicit integrity + continuity evidence), next_scheduled_backup MUST be populated
         ok_doc = {
             "last_attempt": {"at": "2026-12-22T14:15:00+00:00", "status": "ok"},
-            "last_successful_backup": {"at": "2026-12-22T14:15:00+00:00", "encrypted": True, "uploaded_to_r2": True, "verified_in_r2": True, "total_documents": 12},
+            "last_successful_backup": {"at": "2026-12-22T14:15:00+00:00", "encrypted": True, "uploaded_to_r2": True, "verified_in_r2": True, "continuity_verified": True, "total_documents": 12},
         }
         conf = evaluate_backup_health(ok_doc, "ok", now=ref1, warn_hours=2.0, crit_hours=6.0, include_next_schedule=True, schedule_mode="hourly")
         self.assertEqual(conf["status"], "Healthy")

@@ -815,7 +815,7 @@ async def safe_delete_on_duty_placeholders(
             else:
                 await database.deletion_tombstones.update_one(
                     tomb_key,
-                    {"$set": {"state": "committed", "committed_at": now_iso}},
+                    {"$set": {"state": "committed", "committed_at": now_iso, "deleted_at": now_iso}},
                 )
 
     return {"deleted_count": deleted_count, "preserved_concurrent": preserved_concurrent}
