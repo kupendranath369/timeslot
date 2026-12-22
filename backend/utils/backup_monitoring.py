@@ -149,6 +149,18 @@ def compute_next_daily_backup_utc(now: Optional[datetime] = None) -> str:
     return candidate.isoformat()
 
 
+def compute_next_hourly_journal_utc(now: Optional[datetime] = None, *, minute: int = 15) -> str:
+    """
+    Next hourly incremental journal run at `15 * * * *` UTC (= 45 minutes past every hour IST).
+    Always returns an ISO-8601 UTC timestamp strictly after `now`.
+    """
+    ref = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    candidate = ref.replace(minute=minute, second=0, microsecond=0)
+    if candidate <= ref:
+        candidate += timedelta(hours=1)
+    return candidate.isoformat()
+
+
 def _parse_iso(ts: Optional[str]) -> Optional[datetime]:
     if not ts or not isinstance(ts, str):
         return None
@@ -281,6 +293,8 @@ def publish_backup_status_detailed(
     encrypted: bool = False,
     uploaded_to_r2: bool = False,
     verified_in_r2: bool = False,
+    continuity_verified: Optional[bool] = None,
+    recovery_verified: Optional[bool] = None,
     retention_days: Optional[int] = None,
     error_code: Any = None,
     store: Optional[Any] = None,
@@ -377,6 +391,10 @@ def publish_backup_status_detailed(
                 success_block["file_count"] = int(file_count)
             if retention_days is not None:
                 success_block["retention_days"] = int(retention_days)
+            if continuity_verified is not None:
+                success_block["continuity_verified"] = bool(continuity_verified)
+            if recovery_verified is not None:
+                success_block["recovery_verified"] = bool(recovery_verified)
             doc["last_successful_backup"] = success_block
         else:
             # Preserve any existing `last_successful_backup` untouched!
@@ -415,6 +433,8 @@ def publish_backup_status(
     encrypted: bool = False,
     uploaded_to_r2: bool = False,
     verified_in_r2: bool = False,
+    continuity_verified: Optional[bool] = None,
+    recovery_verified: Optional[bool] = None,
     retention_days: Optional[int] = None,
     error_code: Any = None,
     store: Optional[Any] = None,
@@ -431,6 +451,8 @@ def publish_backup_status(
         encrypted=encrypted,
         uploaded_to_r2=uploaded_to_r2,
         verified_in_r2=verified_in_r2,
+        continuity_verified=continuity_verified,
+        recovery_verified=recovery_verified,
         retention_days=retention_days,
         error_code=error_code,
         store=store,
@@ -446,13 +468,21 @@ def evaluate_backup_health(
     warn_hours: float = WARN_AGE_HOURS,
     crit_hours: float = CRIT_AGE_HOURS,
     include_next_schedule: bool = True,
+    schedule_mode: str = "daily",
 ) -> dict[str, Any]:
     """
     Evaluate a monitoring status document into one of the 6 canonical states:
     Healthy | Warning | Stale | Failed | Not configured | Monitoring unavailable.
     Never reports an unavailable or corrupt source as Healthy.
+    For hourly schedules, `next_scheduled_backup` is populated ONLY when the job is
+    actually configured/active (never fabricating a scheduled job before enablement).
     """
     ref_now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    initial_next = (
+        compute_next_daily_backup_utc(ref_now)
+        if (include_next_schedule and schedule_mode == "daily")
+        else None
+    )
     base: dict[str, Any] = {
         "status": "Not configured",
         "severity": "grey",
@@ -468,7 +498,10 @@ def evaluate_backup_health(
         "encrypted": None,
         "uploaded_to_r2": None,
         "verified_in_r2": None,
-        "next_scheduled_backup": compute_next_daily_backup_utc(ref_now) if include_next_schedule else None,
+        "continuity_verified": None,
+        "recovery_verified": False,
+        "failure_category": None,
+        "next_scheduled_backup": initial_next,
         "source": "r2_monitor" if fetch_status != "not_configured" else "none",
     }
 
@@ -508,22 +541,51 @@ def evaluate_backup_health(
             "encrypted": last_ok.get("encrypted"),
             "uploaded_to_r2": last_ok.get("uploaded_to_r2"),
             "verified_in_r2": last_ok.get("verified_in_r2"),
+            "continuity_verified": last_ok.get("continuity_verified"),
+            "recovery_verified": bool(last_ok.get("recovery_verified", False)),
         })
-        verified_ok = bool(last_ok.get("encrypted")) and bool(last_ok.get("uploaded_to_r2")) and bool(last_ok.get("verified_in_r2"))
+        # Fail closed for hourly incremental journals: missing/null/false continuity_verified MUST NOT produce Healthy
+        if schedule_mode == "hourly":
+            continuity_ok = last_ok.get("continuity_verified") is True
+        else:
+            continuity_ok = last_ok.get("continuity_verified", True) is not False
+
+        integrity_ok = (
+            (last_ok.get("encrypted") is True)
+            and (last_ok.get("uploaded_to_r2") is True)
+            and (last_ok.get("verified_in_r2") is True)
+        )
+        verified_ok = integrity_ok and continuity_ok
         newer_failure = bool(fail_dt and fail_dt > ok_dt)
 
-        if age_hours > crit_hours or not verified_ok:
+        if not integrity_ok:
+            base["status"] = "Failed"
+            base["severity"] = "red"
+            base["failure_category"] = "integrity_failure"
+        elif not continuity_ok:
+            base["status"] = "Failed"
+            base["severity"] = "red"
+            base["failure_category"] = "continuity_failure"
+        elif age_hours > crit_hours:
             base["status"] = "Failed" if newer_failure else "Stale"
             base["severity"] = "red"
+            base["failure_category"] = "export_failure" if newer_failure else "stale_backup"
         elif age_hours > warn_hours or newer_failure:
             base["status"] = "Warning"
             base["severity"] = "amber"
+            base["failure_category"] = "export_failure" if newer_failure else "aging_backup"
         else:
             base["status"] = "Healthy"
             base["severity"] = "green"
+            base["failure_category"] = None
+        if include_next_schedule and schedule_mode == "hourly":
+            base["next_scheduled_backup"] = compute_next_hourly_journal_utc(ref_now)
     elif last_fail:
         base["status"] = "Failed"
         base["severity"] = "red"
+        base["failure_category"] = "export_failure"
+        if include_next_schedule and schedule_mode == "hourly":
+            base["next_scheduled_backup"] = compute_next_hourly_journal_utc(ref_now)
     else:
         base["status"] = "Monitoring unavailable"
         base["severity"] = "grey"
@@ -563,9 +625,9 @@ def get_cached_backup_monitoring_snapshot(
         st_doc, st_st = active_store.get_json(STATUS_KEYS["storage"])
         jr_doc, jr_st = active_store.get_json(STATUS_KEYS["journal"])
         snap = {
-            "database": evaluate_backup_health(db_doc, db_st, warn_hours=26.0, crit_hours=48.0, include_next_schedule=True),
-            "storage": evaluate_backup_health(st_doc, st_st, warn_hours=26.0, crit_hours=48.0, include_next_schedule=True),
-            "journal": evaluate_backup_health(jr_doc, jr_st, warn_hours=2.0, crit_hours=6.0, include_next_schedule=False),
+            "database": evaluate_backup_health(db_doc, db_st, warn_hours=26.0, crit_hours=48.0, include_next_schedule=True, schedule_mode="daily"),
+            "storage": evaluate_backup_health(st_doc, st_st, warn_hours=26.0, crit_hours=48.0, include_next_schedule=True, schedule_mode="daily"),
+            "journal": evaluate_backup_health(jr_doc, jr_st, warn_hours=2.0, crit_hours=6.0, include_next_schedule=True, schedule_mode="hourly"),
         }
 
     if store is None:

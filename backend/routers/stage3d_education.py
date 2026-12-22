@@ -744,6 +744,83 @@ async def decide_edu_on_duty(
     return {"ok": True, "id": od_id, "status": new_status, "attendance_synced_dates": synced_dates, "preserved_existing_punch_dates": preserved_dates}
 
 
+async def safe_delete_on_duty_placeholders(
+    database: Any,
+    oid: str,
+    od_id: str,
+    actor_id: str,
+    now_iso: str,
+) -> dict[str, int]:
+    """
+    Crash-safe, concurrent-punch-safe deletion of auto-created on-duty attendance placeholders.
+
+    Two-phase durable deletion-intent protocol (safe on MongoDB M0 / standalone / replica sets):
+    1. Record durable `pending` tombstone intents BEFORE deleting any attendance row
+       (prevents permanent loss of deletion history if the process crashes after delete).
+    2. Delete each candidate with an atomic guarded predicate (`on_duty_auto_created=True`,
+       `punch_in=None`, `org_id=oid`) so a concurrent real employee check-in is NEVER deleted.
+    3. Finalize each tombstone intent to `committed` (if deleted or already absent) or
+       `aborted` (if the attendance row still exists due to concurrent check-in or error).
+    Repeated calls are idempotent; failed tombstone writes abort before any row is deleted.
+    """
+    del_q = {"org_id": oid, "on_duty_id": od_id, "on_duty_auto_created": True, "punch_in": None}
+    candidates = await database.attendance.find(del_q, {"_id": 0, "id": 1, "org_id": 1}).to_list(500)
+    deleted_count = 0
+    preserved_concurrent = 0
+
+    for cand in candidates:
+        cid = cand.get("id")
+        if not cid:
+            continue
+        tomb_key = {
+            "collection": "attendance",
+            "entity_id": cid,
+            "org_id": oid,
+            "reason": "edu_on_duty_cancelled",
+        }
+        # Phase 1: Durable pending deletion-intent BEFORE touching attendance
+        await database.deletion_tombstones.update_one(
+            tomb_key,
+            {
+                "$setOnInsert": {
+                    "id": new_id(),
+                    **tomb_key,
+                    "deleted_at": now_iso,
+                    "deleted_by": actor_id,
+                    "state": "pending",
+                }
+            },
+            upsert=True,
+        )
+
+        # Phase 2: Atomic guarded delete — NEVER deletes if employee concurrently punched in
+        del_res = await database.attendance.delete_one(
+            {"id": cid, "org_id": oid, "on_duty_auto_created": True, "punch_in": None}
+        )
+        if del_res.deleted_count == 1:
+            deleted_count += 1
+            await database.deletion_tombstones.update_one(
+                tomb_key,
+                {"$set": {"state": "committed", "committed_at": now_iso, "deleted_at": now_iso}},
+            )
+        else:
+            # Verify whether row still exists (e.g. concurrent real check-in) or was already removed
+            still_exists = await database.attendance.find_one({"id": cid, "org_id": oid}, {"_id": 1})
+            if still_exists:
+                preserved_concurrent += 1
+                await database.deletion_tombstones.update_one(
+                    tomb_key,
+                    {"$set": {"state": "aborted", "aborted_at": now_iso}},
+                )
+            else:
+                await database.deletion_tombstones.update_one(
+                    tomb_key,
+                    {"$set": {"state": "committed", "committed_at": now_iso, "deleted_at": now_iso}},
+                )
+
+    return {"deleted_count": deleted_count, "preserved_concurrent": preserved_concurrent}
+
+
 @router.post("/edu/on-duty/{od_id}/cancel")
 async def cancel_edu_on_duty(od_id: str, user: dict = Depends(current_user)):
     """Cancel on-duty and clean up only auto-created on-duty attendance placeholders (never deleting real punches)."""
@@ -754,12 +831,16 @@ async def cancel_edu_on_duty(od_id: str, user: dict = Depends(current_user)):
         raise HTTPException(404, "On-duty request not found")
     if item["user_id"] != user["id"] and user.get("role") not in ("hod", "hr_admin", "org_admin", "principal"):
         raise HTTPException(403, "Not authorised to cancel this on-duty request")
-    await db.edu_on_duty.update_one({"id": od_id, "org_id": oid}, {"$set": {"status": "cancelled", "cancelled_by": user["id"], "cancelled_at": now_utc().isoformat()}})
-    # Remove only auto-created placeholder records without real punches; strip on_duty_approved flag from real punches
-    del_res = await db.attendance.delete_many({"org_id": oid, "on_duty_id": od_id, "on_duty_auto_created": True, "punch_in": None})
-    await db.attendance.update_many({"org_id": oid, "on_duty_id": od_id}, {"$unset": {"on_duty_approved": "", "on_duty_id": "", "on_duty_location": ""}})
-    await record_audit(oid, user["id"], "edu_on_duty_cancelled", "edu_on_duty", od_id, meta={"placeholders_removed": del_res.deleted_count})
-    return {"ok": True, "id": od_id, "status": "cancelled", "placeholders_removed": del_res.deleted_count}
+    now_iso = now_utc().isoformat()
+    await db.edu_on_duty.update_one({"id": od_id, "org_id": oid}, {"$set": {"status": "cancelled", "cancelled_by": user["id"], "cancelled_at": now_iso}})
+    del_outcome = await safe_delete_on_duty_placeholders(db, oid, od_id, user["id"], now_iso)
+    deleted_count = del_outcome["deleted_count"]
+    await db.attendance.update_many(
+        {"org_id": oid, "on_duty_id": od_id},
+        {"$unset": {"on_duty_approved": "", "on_duty_id": "", "on_duty_location": ""}, "$set": {"updated_at": now_iso}},
+    )
+    await record_audit(oid, user["id"], "edu_on_duty_cancelled", "edu_on_duty", od_id, meta={"placeholders_removed": deleted_count, "preserved_concurrent": del_outcome["preserved_concurrent"]})
+    return {"ok": True, "id": od_id, "status": "cancelled", "placeholders_removed": deleted_count}
 
 
 # ========================================================================
