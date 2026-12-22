@@ -323,6 +323,167 @@ class Stage4C3D3IncrementalJournalTests(unittest.TestCase):
         self.assertEqual(conf["status"], "Healthy")
         self.assertEqual(conf["next_scheduled_backup"], "2026-12-22T15:15:00+00:00")
 
+    # 19. Step 2B: Atomic deletion crash-before, crash-after, tombstone failure, and DB interruption
+    def test_19_atomic_deletion_crash_before_and_after_and_failure_safety(self) -> None:
+        import asyncio
+        from motor.motor_asyncio import AsyncIOMotorClient
+        from routers.stage3d_education import safe_delete_on_duty_placeholders
+
+        # Case A: Crash BEFORE deletion -> pending tombstone exists, live attendance row STILL exists
+        self.src.attendance.insert_one({"id": "att-crash-before", "org_id": "org-a", "on_duty_id": "od1", "on_duty_auto_created": True, "punch_in": None, "updated_at": "2026-12-22T09:00:00+00:00"})
+        self.src.deletion_tombstones.insert_one({
+            "id": "tomb-cb", "collection": "attendance", "entity_id": "att-crash-before", "org_id": "org-a",
+            "deleted_at": "2026-12-22T10:10:00+00:00", "state": "pending",
+        })
+        # Case B: Crash AFTER deletion before commit -> pending tombstone exists, attendance row is GONE
+        self.src.deletion_tombstones.insert_one({
+            "id": "tomb-ca", "collection": "attendance", "entity_id": "att-crash-after", "org_id": "org-a",
+            "deleted_at": "2026-12-22T10:15:00+00:00", "state": "pending",
+        })
+        # Case C: Aborted tombstone (concurrent check-in) -> must NEVER be exported
+        self.src.deletion_tombstones.insert_one({
+            "id": "tomb-ab", "collection": "attendance", "entity_id": "att-aborted", "org_id": "org-a",
+            "deleted_at": "2026-12-22T10:20:00+00:00", "state": "aborted",
+        })
+
+        with tempfile.TemporaryDirectory() as td:
+            exp = ej.export_journal(self.mongo_url, self.src_db, "2026-12-22T10:00:00+00:00", Path(td), until_iso="2026-12-22T11:00:00+00:00")
+            verified = ej.verify_journal_file(Path(exp["journal_path"]), Path(exp["manifest_path"]))
+            exported_ids = [t["entity_id"] for t in verified["payload"]["deletions"]]
+            self.assertEqual(exported_ids, ["att-crash-after"])
+
+        # Case D: Tombstone insertion failure aborts BEFORE any attendance row is deleted
+        async def _test_tombstone_fail():
+            fake_db = MagicMock()
+            fake_cur = MagicMock()
+            async def _to_list(n):
+                return [{"id": "att-keep", "org_id": "org-a"}]
+            fake_cur.to_list = _to_list
+            fake_db.attendance.find.return_value = fake_cur
+            async def _fail_tomb(*a, **kw):
+                raise ConnectionError("DB interrupted during tombstone write")
+            fake_db.deletion_tombstones.update_one = _fail_tomb
+            fake_db.attendance.delete_one = MagicMock()
+            with self.assertRaises(ConnectionError):
+                await safe_delete_on_duty_placeholders(fake_db, "org-a", "od-fail", "hr1", "2026-12-22T10:30:00+00:00")
+            self.assertFalse(fake_db.attendance.delete_one.called)
+
+        asyncio.run(_test_tombstone_fail())
+
+    # 20. Step 2B: Concurrent real employee check-in, repeated deletion, and cross-org isolation
+    def test_20_concurrent_checkin_repeated_delete_and_cross_org_isolation(self) -> None:
+        import asyncio
+        from motor.motor_asyncio import AsyncIOMotorClient
+        from routers.stage3d_education import safe_delete_on_duty_placeholders
+
+        async def _run():
+            mc = AsyncIOMotorClient(self.mongo_url)
+            adb = mc[self.src_db]
+            try:
+                # Seed org-a placeholder, org-a real punch (concurrent check-in), and org-b placeholder with same od_id
+                await adb.attendance.insert_many([
+                    {"id": "att-ph-a", "org_id": "org-a", "on_duty_id": "od-shared", "on_duty_auto_created": True, "punch_in": None},
+                    {"id": "att-real-a", "org_id": "org-a", "on_duty_id": "od-shared", "on_duty_auto_created": True, "punch_in": "2026-12-22T09:05:00+00:00"},
+                    {"id": "att-ph-b", "org_id": "org-b", "on_duty_id": "od-shared", "on_duty_auto_created": True, "punch_in": None},
+                ])
+                res1 = await safe_delete_on_duty_placeholders(adb, "org-a", "od-shared", "hr-a", "2026-12-22T10:00:00+00:00")
+                self.assertEqual(res1["deleted_count"], 1)
+                # Repeated deletion request is idempotent
+                res2 = await safe_delete_on_duty_placeholders(adb, "org-a", "od-shared", "hr-a", "2026-12-22T10:01:00+00:00")
+                self.assertEqual(res2["deleted_count"], 0)
+                # Verify org-a real punch and org-b placeholder are BOTH intact
+                self.assertIsNone(await adb.attendance.find_one({"id": "att-ph-a", "org_id": "org-a"}))
+                self.assertIsNotNone(await adb.attendance.find_one({"id": "att-real-a", "org_id": "org-a"}))
+                self.assertIsNotNone(await adb.attendance.find_one({"id": "att-ph-b", "org_id": "org-b"}))
+                tomb = await adb.deletion_tombstones.find_one({"entity_id": "att-ph-a", "org_id": "org-a"})
+                self.assertEqual(tomb["state"], "committed")
+            finally:
+                mc.close()
+
+        asyncio.run(_run())
+
+    # 21. Step 2B: Same-size remote corruption & interrupted remote verification never advance checkpoint
+    def test_21_remote_same_size_corruption_blocks_checkpoint_advancement(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cp = ej.LocalCheckpointStore(Path(td) / "_checkpoint.json")
+            # Initial verified run at 10:00
+            ej.run_checkpointed_export(
+                mongo_url=self.mongo_url, db_name=self.src_db, output_dir=Path(td),
+                checkpoint_store=cp, explicit_since="2026-12-22T09:00:00+00:00", until_iso="2026-12-22T10:00:00+00:00",
+            )
+
+            # Simulate R2 storing same-size bit-flipped bytes
+            def _corrupt_upload(jp: Path, mp: Path) -> dict:
+                man = json.loads(mp.read_text(encoding="utf-8"))
+                raw = bytearray(jp.read_bytes())
+                raw[-1] ^= 0xFF  # Flip last byte: IDENTICAL size, corrupted content!
+                fake_r2 = MagicMock()
+                fake_r2.get_bytes.return_value = bytes(raw)
+                ej.verify_remote_journal_content(fake_r2, f"journals/{jp.name}", man["enc_sha256"], man["plain_sha256"])
+                return {"uploaded_to_r2": True, "remote_content_verified": True}
+
+            with self.assertRaises(RuntimeError) as ctx:
+                ej.run_checkpointed_export(
+                    mongo_url=self.mongo_url, db_name=self.src_db, output_dir=Path(td),
+                    checkpoint_store=cp, upload_fn=_corrupt_upload, until_iso="2026-12-22T11:00:00+00:00",
+                )
+            self.assertIn("SHA-256 mismatch", str(ctx.exception))
+            # Checkpoint MUST remain pinned at 10:00!
+            cp_data, st = cp.load()
+            self.assertEqual(st, "ok")
+            self.assertEqual(cp_data["last_verified_until"], "2026-12-22T10:00:00+00:00")
+
+    # 22. Step 2B: Daily boundary gap, >24h outage, strict_continuity refusal, and equal-timestamp tie-breaker
+    def test_22_recovery_continuity_daily_boundary_24h_outage_and_equal_timestamps(self) -> None:
+        # Daily backup at 02:00, first journal starts at 04:00 (2h gap) and second starts >24h later
+        gapped = [
+            {"journal_filename": "j1.enc", "since": "2026-12-22T04:00:00+00:00", "until": "2026-12-22T05:00:00+00:00"},
+            {"journal_filename": "j2.enc", "since": "2026-12-23T06:00:00+00:00", "until": "2026-12-23T07:00:00+00:00"},
+        ]
+        chain = ej.validate_journal_chain(gapped, daily_backup_at="2026-12-22T02:00:00+00:00")
+        self.assertFalse(chain["valid"])
+        self.assertEqual(len(chain["missing_journal_gaps"]), 2)
+        self.assertTrue(chain["exceeds_24h_gap"])
+
+        # Equal modification timestamps: richer/regularized doc wins deterministically
+        ts_tie = "2026-12-22T10:30:00+00:00"
+        basic = {"id": "att-tie", "org_id": "org-a", "user_id": "u1", "status": "half_day", "updated_at": ts_tie}
+        enriched = {"id": "att-tie", "org_id": "org-a", "user_id": "u1", "status": "present", "regularized": True, "punch_out": ts_tie, "updated_at": ts_tie}
+        self.dst.attendance.insert_one(dict(basic))
+        self.src.attendance.insert_one(dict(enriched))
+        with tempfile.TemporaryDirectory() as td:
+            exp = ej.export_journal(self.mongo_url, self.src_db, "2026-12-22T10:00:00+00:00", Path(td), until_iso="2026-12-22T11:00:00+00:00")
+            ej.replay_journal(self.mongo_url, self.dst_db, Path(exp["journal_path"]), Path(exp["manifest_path"]))
+            self.assertEqual(self.dst.attendance.find_one({"id": "att-tie"}, {"_id": 0}), enriched)
+
+            # strict_continuity=True refuses to silently succeed when daily_backup_at has a gap before journal
+            with self.assertRaises(RuntimeError):
+                ej.replay_journal_chain(
+                    self.mongo_url, self.dst_db,
+                    [(Path(exp["journal_path"]), Path(exp["manifest_path"]))],
+                    daily_backup_at="2026-12-22T02:00:00+00:00",
+                    strict_continuity=True,
+                )
+
+    # 23. Step 2B: Monitoring never reports Healthy when remote verification or continuity fails
+    def test_23_monitoring_never_healthy_on_integrity_or_continuity_failure(self) -> None:
+        now = datetime(2026, 12, 22, 15, 20, 0, tzinfo=timezone.utc)
+        unverified_doc = {
+            "last_attempt": {"at": "2026-12-22T15:15:00+00:00", "status": "ok"},
+            "last_successful_backup": {"at": "2026-12-22T15:15:00+00:00", "encrypted": True, "uploaded_to_r2": True, "verified_in_r2": False},
+        }
+        h1 = evaluate_backup_health(unverified_doc, "ok", now=now, warn_hours=2.0, crit_hours=6.0, schedule_mode="hourly")
+        self.assertNotEqual(h1["status"], "Healthy")
+        self.assertEqual(h1["severity"], "red")
+
+        gap_doc = {
+            "last_attempt": {"at": "2026-12-22T15:15:00+00:00", "status": "ok"},
+            "last_successful_backup": {"at": "2026-12-22T15:15:00+00:00", "encrypted": True, "uploaded_to_r2": True, "verified_in_r2": True, "continuity_verified": False},
+        }
+        h2 = evaluate_backup_health(gap_doc, "ok", now=now, warn_hours=2.0, crit_hours=6.0, schedule_mode="hourly")
+        self.assertEqual(h2["status"], "Failed")
+        self.assertEqual(h2["severity"], "red")
+
 
 if __name__ == "__main__":
     unittest.main()

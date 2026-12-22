@@ -529,11 +529,17 @@ def evaluate_backup_health(
             "uploaded_to_r2": last_ok.get("uploaded_to_r2"),
             "verified_in_r2": last_ok.get("verified_in_r2"),
         })
-        verified_ok = bool(last_ok.get("encrypted")) and bool(last_ok.get("uploaded_to_r2")) and bool(last_ok.get("verified_in_r2"))
+        continuity_ok = last_ok.get("continuity_verified", True) is not False
+        verified_ok = (
+            bool(last_ok.get("encrypted"))
+            and bool(last_ok.get("uploaded_to_r2"))
+            and bool(last_ok.get("verified_in_r2"))
+            and continuity_ok
+        )
         newer_failure = bool(fail_dt and fail_dt > ok_dt)
 
         if age_hours > crit_hours or not verified_ok:
-            base["status"] = "Failed" if newer_failure else "Stale"
+            base["status"] = "Failed" if (newer_failure or not continuity_ok) else "Stale"
             base["severity"] = "red"
         elif age_hours > warn_hours or newer_failure:
             base["status"] = "Warning"

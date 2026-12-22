@@ -195,10 +195,46 @@ def _doc_effective_timestamp(doc: dict[str, Any]) -> Optional[datetime]:
     return max(candidates) if candidates else None
 
 
-def validate_journal_chain(manifests: list[dict[str, Any]]) -> dict[str, Any]:
+def verify_remote_journal_content(
+    r2_client: Any,
+    remote_journal_key: str,
+    expected_enc_sha256: str,
+    expected_plain_sha256: str,
+) -> dict[str, Any]:
     """
-    Validate continuity across a sequence of incremental journal manifests.
-    Detects any unbridged gap where `next.since > prev.until` (missing journal detection).
+    Download the uploaded encrypted journal back from R2 and verify actual content integrity:
+    1. Ciphertext SHA-256 matches `expected_enc_sha256` (catches same-size bit corruption).
+    2. Fernet decryption succeeds.
+    3. Plaintext SHA-256 matches `expected_plain_sha256` and payload parses as valid BSON JSON.
+    """
+    remote_bytes = r2_client.get_bytes(remote_journal_key)
+    actual_enc_sha = _sha256(remote_bytes)
+    if actual_enc_sha != expected_enc_sha256:
+        raise RuntimeError(
+            f"Remote journal content SHA-256 mismatch for {remote_journal_key} "
+            f"(expected={expected_enc_sha256[:12]}..., actual={actual_enc_sha[:12]}...)"
+        )
+    plain_bytes = _get_fernet().decrypt(remote_bytes)
+    actual_plain_sha = _sha256(plain_bytes)
+    if actual_plain_sha != expected_plain_sha256:
+        raise RuntimeError(f"Remote journal plaintext SHA-256 mismatch for {remote_journal_key}")
+    payload = json_util.loads(plain_bytes.decode("utf-8"))
+    if not isinstance(payload, dict) or "upserts" not in payload:
+        raise RuntimeError(f"Remote journal payload invalid for {remote_journal_key}")
+    return {"remote_content_verified": True, "remote_enc_sha256": actual_enc_sha, "remote_bytes": len(remote_bytes)}
+
+
+def validate_journal_chain(
+    manifests: list[dict[str, Any]],
+    *,
+    daily_backup_at: Optional[str] = None,
+) -> dict[str, Any]:
+    """
+    Validate continuity across a sequence of incremental journal manifests (and optionally
+    across the preceding daily full backup boundary `daily_backup_at`).
+    - Detects any unbridged gap where `next.since > prev.until` or `first.since > daily_backup_at`.
+    - Tracks overlapping/duplicated windows cleanly (safe under idempotent replay).
+    - Flags outages exceeding 24 hours (`exceeds_24h_gap`).
     """
     parsed_items: list[tuple[datetime, datetime, str]] = []
     for m in manifests:
@@ -209,6 +245,22 @@ def validate_journal_chain(manifests: list[dict[str, Any]]) -> dict[str, Any]:
     parsed_items.sort(key=lambda x: (x[1], x[0]))
 
     gaps: list[dict[str, Any]] = []
+    overlapping_windows = 0
+
+    if daily_backup_at and parsed_items:
+        daily_dt = _parse_ts(daily_backup_at)
+        first_since, _, first_name = parsed_items[0]
+        if daily_dt is not None and first_since > daily_dt:
+            gap_sec = int((first_since - daily_dt).total_seconds())
+            gaps.append({
+                "after_journal": "daily_backup",
+                "before_journal": first_name,
+                "gap_start": daily_dt.isoformat(),
+                "gap_end": first_since.isoformat(),
+                "gap_seconds": gap_sec,
+                "exceeds_24h_gap": gap_sec > 86400,
+            })
+
     for idx in range(1, len(parsed_items)):
         _, prev_until, prev_name = parsed_items[idx - 1]
         cur_since, _, cur_name = parsed_items[idx]
@@ -220,12 +272,17 @@ def validate_journal_chain(manifests: list[dict[str, Any]]) -> dict[str, Any]:
                 "gap_start": prev_until.isoformat(),
                 "gap_end": cur_since.isoformat(),
                 "gap_seconds": gap_seconds,
+                "exceeds_24h_gap": gap_seconds > 86400,
             })
+        elif cur_since < prev_until:
+            overlapping_windows += 1
 
     return {
         "valid": len(gaps) == 0,
         "journals_checked": len(parsed_items),
+        "overlapping_windows": overlapping_windows,
         "missing_journal_gaps": gaps,
+        "exceeds_24h_gap": any(g.get("exceeds_24h_gap") for g in gaps),
     }
 
 
@@ -278,7 +335,25 @@ def export_journal(
     )
     audit_docs = list(mdb.audit_logs.find(_window("created_at"), {"_id": 0}))
     punch_req_docs = list(mdb.punch_requests.find(_window("created_at"), {"_id": 0}))
-    deletion_docs = list(mdb.deletion_tombstones.find(_window("deleted_at"), {"_id": 0}))
+    raw_tombstones = list(mdb.deletion_tombstones.find(_window("deleted_at"), {"_id": 0}))
+    # Reconcile crash-interrupted `pending` deletion intents against live collections:
+    # - `aborted` intents are NEVER exported (e.g. concurrent real check-in preserved the row).
+    # - `committed` (or legacy stateless) tombstones are exported.
+    # - `pending` intents are exported ONLY if the target record is actually absent (crash after delete).
+    deletion_docs: list[dict[str, Any]] = []
+    for tomb in raw_tombstones:
+        t_state = tomb.get("state")
+        if t_state == "aborted":
+            continue
+        if t_state == "pending":
+            cname = tomb.get("collection")
+            eid = tomb.get("entity_id")
+            if cname and eid:
+                q = {"id": eid, "org_id": tomb["org_id"]} if tomb.get("org_id") else {"id": eid}
+                if mdb[cname].find_one(q, {"_id": 1}) is not None:
+                    # Crash occurred BEFORE deletion; live record still exists -> do not export deletion
+                    continue
+        deletion_docs.append(tomb)
     client.close()
 
     payload = {
@@ -427,6 +502,18 @@ def replay_journal(mongo_url: str, target_db: str, journal_path: Path, manifest_
                         tomb_dts.append(dt)
         return max(tomb_dts) if tomb_dts else None
 
+    def _doc_richness_score(doc: dict[str, Any]) -> tuple[int, str]:
+        """Deterministic tie-breaker when two versions share the exact same modification timestamp."""
+        score = 0
+        if doc.get("regularized") is True:
+            score += 4
+        if doc.get("punch_out"):
+            score += 2
+        if doc.get("status") in ("approved", "rejected", "cancelled", "present"):
+            score += 1
+        score += len([v for v in doc.values() if v is not None])
+        return (score, _sha256(json.dumps(doc, sort_keys=True, default=str).encode("utf-8")))
+
     def _safe_upsert(coll_name: str, doc: dict[str, Any], up_key: str, skip_key: str) -> None:
         doc_id = doc.get("id")
         if not doc_id:
@@ -443,9 +530,13 @@ def replay_journal(mongo_url: str, target_db: str, journal_path: Path, manifest_
         existing = mdb[coll_name].find_one(q, {"_id": 0})
         if existing is not None:
             existing_ts = _doc_effective_timestamp(existing)
-            if existing_ts is not None and doc_ts is not None and existing_ts > doc_ts:
-                applied[skip_key] += 1
-                return
+            if existing_ts is not None and doc_ts is not None:
+                if existing_ts > doc_ts:
+                    applied[skip_key] += 1
+                    return
+                if existing_ts == doc_ts and _doc_richness_score(existing) >= _doc_richness_score(doc):
+                    applied[skip_key] += 1
+                    return
         mdb[coll_name].replace_one(q, doc, upsert=True)
         applied[up_key] += 1
 
@@ -497,6 +588,44 @@ def replay_journal(mongo_url: str, target_db: str, journal_path: Path, manifest_
     return {"target_db": target_db, "since": payload.get("since"), "until": payload.get("until"), "applied": applied}
 
 
+def replay_journal_chain(
+    mongo_url: str,
+    target_db: str,
+    journal_pairs: list[tuple[Path, Optional[Path]]],
+    *,
+    daily_backup_at: Optional[str] = None,
+    strict_continuity: bool = True,
+) -> dict[str, Any]:
+    """
+    Validate continuity across a chain of journals before replaying them into an isolated target DB.
+    Refuses to silently report successful recovery when journal gaps exist (`strict_continuity=True`).
+    """
+    manifests: list[dict[str, Any]] = []
+    for jp, mp in journal_pairs:
+        if mp and mp.exists():
+            manifests.append(json.loads(mp.read_text(encoding="utf-8")))
+        else:
+            v = verify_journal_file(jp, None)
+            p = v["payload"]
+            manifests.append({"journal_filename": jp.name, "since": p.get("since"), "until": p.get("until")})
+
+    chain_status = validate_journal_chain(manifests, daily_backup_at=daily_backup_at)
+    if strict_continuity and not chain_status["valid"]:
+        raise RuntimeError(
+            f"Journal continuity check failed: {len(chain_status['missing_journal_gaps'])} gap(s) detected"
+        )
+
+    replayed: list[dict[str, Any]] = []
+    for jp, mp in journal_pairs:
+        replayed.append(replay_journal(mongo_url, target_db, jp, mp))
+    return {
+        "recovery_verified": chain_status["valid"],
+        "continuity": chain_status,
+        "journals_replayed": len(replayed),
+        "details": replayed,
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Clock-In checkpointed encrypted incremental change-journal export/replay.")
     parser.add_argument("--export", action="store_true")
@@ -534,11 +663,21 @@ def main() -> None:
                 cp_store: Any = R2CheckpointStore(r2, prefix)
 
                 def _upload_r2(jp: Path, mp: Path) -> dict[str, Any]:
-                    r2.upload_and_verify(jp, f"{prefix}{jp.name}", "application/octet-stream")
+                    man_data = json.loads(mp.read_text(encoding="utf-8"))
+                    remote_jkey = f"{prefix}{jp.name}"
+                    r2.upload_and_verify(jp, remote_jkey, "application/octet-stream")
                     r2.upload_and_verify(mp, f"{prefix}{mp.name}", "application/json")
+                    # Download-and-verify actual remote ciphertext SHA-256 & Fernet decrypt BEFORE advancing checkpoint
+                    rc = verify_remote_journal_content(
+                        r2,
+                        remote_jkey,
+                        man_data["enc_sha256"],
+                        man_data["plain_sha256"],
+                    )
                     pruned = r2.prune_older_than(f"{prefix}clockin_journal_", args.retention_days)
                     return {
                         "uploaded_to_r2": True,
+                        "remote_content_verified": rc["remote_content_verified"],
                         "r2_bucket": r2.bucket,
                         "r2_prefix": prefix,
                         "pruned_old_objects": pruned,
@@ -564,6 +703,7 @@ def main() -> None:
             )
             dur_ms = int((_time.perf_counter() - _t0) * 1000)
             cnts = res.get("counts") or {}
+            remote_verified = bool(res.get("remote_content_verified"))
             mon_res = publish_backup_status_detailed(
                 "journal",
                 success=True,
@@ -572,9 +712,12 @@ def main() -> None:
                 total_documents=sum(int(v) for v in cnts.values()),
                 encrypted=True,
                 uploaded_to_r2=bool(res.get("uploaded_to_r2")),
-                verified_in_r2=bool(res.get("uploaded_to_r2")),
+                verified_in_r2=remote_verified,
                 retention_days=args.retention_days,
             )
+            res["export_succeeded"] = True
+            res["remote_content_verified"] = remote_verified
+            res["recovery_verified"] = False  # Actual recovery verification requires isolated replay test
             res["monitoring_configured"] = mon_res["monitoring_configured"]
             res["monitoring_status_published"] = mon_res["monitoring_status_published"]
             res["monitoring_error_code"] = mon_res["monitoring_error_code"]
