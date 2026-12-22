@@ -23,8 +23,16 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import urlparse
 
 logger = logging.getLogger("clockin.backup_monitor")
+
+REQUIRED_R2_MONITOR_ENV_VARS = (
+    "BACKUP_MONITOR_S3_BUCKET",
+    "BACKUP_MONITOR_S3_ENDPOINT_URL",
+    "BACKUP_MONITOR_S3_ACCESS_KEY_ID",
+    "BACKUP_MONITOR_S3_SECRET_ACCESS_KEY",
+)
 
 CACHE_TTL_SECONDS = 60.0
 WARN_AGE_HOURS = 26.0
@@ -46,9 +54,90 @@ def clear_monitoring_cache() -> None:
 
 def sanitize_error_code(err: Any) -> str:
     """Return a short, privacy-safe error identifier (never raw exception details/PII)."""
-    raw = type(err).__name__ if isinstance(err, BaseException) else str(err or "UnknownError")
+    if isinstance(err, BaseException):
+        resp_code = getattr(err, "response", {}).get("Error", {}).get("Code") if isinstance(getattr(err, "response", None), dict) else None
+        raw = str(resp_code) if resp_code else type(err).__name__
+    else:
+        raw = str(err or "UnknownError")
     cleaned = re.sub(r"[^A-Za-z0-9_]", "", raw)[:48]
     return cleaned or "UnknownError"
+
+
+def validate_monitor_endpoint(endpoint: str, bucket: str = "") -> tuple[bool, Optional[str]]:
+    """
+    Validate Cloudflare R2 monitoring endpoint format without logging or exposing URL values.
+    Requires account-level https://<host> with no appended bucket path, query, or embedded credentials.
+    """
+    raw = (endpoint or "").strip().rstrip("/")
+    parsed = urlparse(raw)
+    if parsed.scheme != "https" or not parsed.netloc:
+        return False, "InvalidEndpointFormat"
+    if parsed.username or parsed.password:
+        return False, "EndpointContainsCredentials"
+    if parsed.query or parsed.fragment:
+        return False, "InvalidEndpointFormat"
+    if parsed.path and parsed.path != "/":
+        if bucket and bucket.lower() in parsed.path.lower():
+            return False, "EndpointContainsBucketPath"
+        return False, "EndpointContainsPath"
+    return True, None
+
+
+def diagnose_monitor_configuration() -> dict[str, Any]:
+    """
+    Inspect monitoring configuration state safely.
+    Returns ONLY variable names, boolean flags, and sanitized error codes — never values or secrets.
+    """
+    if (os.environ.get("BACKUP_MONITOR_LOCAL_DIR") or "").strip():
+        return {
+            "configured": True,
+            "backend": "local",
+            "missing_vars": [],
+            "empty_vars": [],
+            "endpoint_valid": True,
+            "error_code": None,
+        }
+
+    missing_vars: list[str] = []
+    empty_vars: list[str] = []
+    for var_name in REQUIRED_R2_MONITOR_ENV_VARS:
+        if var_name not in os.environ:
+            missing_vars.append(var_name)
+        elif not (os.environ.get(var_name) or "").strip():
+            empty_vars.append(var_name)
+
+    if missing_vars or empty_vars:
+        err_code = "EmptyMonitorConfig" if (empty_vars and not missing_vars) else "MissingMonitorConfig"
+        return {
+            "configured": False,
+            "backend": "none",
+            "missing_vars": missing_vars,
+            "empty_vars": empty_vars,
+            "endpoint_valid": False,
+            "error_code": err_code,
+        }
+
+    bucket = (os.environ.get("BACKUP_MONITOR_S3_BUCKET") or "").strip()
+    endpoint = (os.environ.get("BACKUP_MONITOR_S3_ENDPOINT_URL") or "").strip()
+    ep_ok, ep_err = validate_monitor_endpoint(endpoint, bucket)
+    if not ep_ok:
+        return {
+            "configured": False,
+            "backend": "r2",
+            "missing_vars": [],
+            "empty_vars": [],
+            "endpoint_valid": False,
+            "error_code": ep_err or "InvalidEndpointFormat",
+        }
+
+    return {
+        "configured": True,
+        "backend": "r2",
+        "missing_vars": [],
+        "empty_vars": [],
+        "endpoint_valid": True,
+        "error_code": None,
+    }
 
 
 def compute_next_daily_backup_utc(now: Optional[datetime] = None) -> str:
@@ -180,7 +269,7 @@ def get_default_monitor_store() -> Optional[Any]:
     return None
 
 
-def publish_backup_status(
+def publish_backup_status_detailed(
     kind: str,
     *,
     success: bool,
@@ -195,19 +284,62 @@ def publish_backup_status(
     retention_days: Optional[int] = None,
     error_code: Any = None,
     store: Optional[Any] = None,
-) -> bool:
+) -> dict[str, Any]:
     """
-    Publish sanitized aggregate backup status to the isolated monitoring store.
+    Publish sanitized aggregate backup status to the isolated monitoring store and return
+    safe diagnostic metadata (`monitoring_configured`, `monitoring_status_published`, `monitoring_error_code`).
+    - Never logs credentials, raw exception messages, headers, or environment values.
     - Preserves prior `last_successful_backup` on failed attempts.
-    - Publishes `last_successful_backup` ONLY when `success=True`.
-    - Non-fatal: returns False on any monitoring store error without raising.
+    - Non-fatal: never raises to callers so independent database backup success is preserved.
     """
     key = STATUS_KEYS.get(kind)
     if not key:
-        return False
-    active_store = store if store is not None else get_default_monitor_store()
+        logger.warning("Backup monitoring publication skipped: invalid kind (error_code=InvalidMonitorKind)")
+        return {
+            "monitoring_configured": False,
+            "monitoring_status_published": False,
+            "monitoring_error_code": "InvalidMonitorKind",
+        }
+
+    if store is None:
+        diag = diagnose_monitor_configuration()
+        if not diag["configured"]:
+            if diag["missing_vars"] or diag["empty_vars"]:
+                logger.info(
+                    "Backup monitoring publication skipped: missing_vars=%s empty_vars=%s error_code=%s",
+                    diag["missing_vars"],
+                    diag["empty_vars"],
+                    diag["error_code"],
+                )
+            else:
+                logger.warning(
+                    "Backup monitoring publication skipped: invalid R2 endpoint format (error_code=%s)",
+                    diag["error_code"],
+                )
+            return {
+                "monitoring_configured": False,
+                "monitoring_status_published": False,
+                "monitoring_error_code": diag["error_code"],
+            }
+        backend_label = diag["backend"]
+        active_store = get_default_monitor_store()
+    else:
+        backend_label = "custom"
+        active_store = store
+
     if active_store is None:
-        return False
+        logger.info("Backup monitoring publication skipped: monitor store unavailable (error_code=MissingMonitorConfig)")
+        return {
+            "monitoring_configured": False,
+            "monitoring_status_published": False,
+            "monitoring_error_code": "MissingMonitorConfig",
+        }
+
+    logger.info(
+        "Backup monitoring configuration detected (backend=%s, kind=%s); attempting publication",
+        backend_label,
+        kind,
+    )
 
     now_iso = datetime.now(timezone.utc).isoformat()
     try:
@@ -255,10 +387,55 @@ def publish_backup_status(
             }
 
         active_store.put_json(key, doc)
-        return True
+        logger.info("Backup monitoring publication successful (kind=%s, key=%s)", kind, key)
+        return {
+            "monitoring_configured": True,
+            "monitoring_status_published": True,
+            "monitoring_error_code": None,
+        }
     except Exception as exc:
-        logger.warning("Failed to publish %s backup status (non-fatal): %s", kind, type(exc).__name__)
-        return False
+        err_code = sanitize_error_code(exc)
+        logger.warning("Backup monitoring publication failed (non-fatal, kind=%s, error_code=%s)", kind, err_code)
+        return {
+            "monitoring_configured": True,
+            "monitoring_status_published": False,
+            "monitoring_error_code": err_code,
+        }
+
+
+def publish_backup_status(
+    kind: str,
+    *,
+    success: bool,
+    duration_ms: int,
+    size_bytes: Optional[int] = None,
+    collection_count: Optional[int] = None,
+    total_documents: Optional[int] = None,
+    file_count: Optional[int] = None,
+    encrypted: bool = False,
+    uploaded_to_r2: bool = False,
+    verified_in_r2: bool = False,
+    retention_days: Optional[int] = None,
+    error_code: Any = None,
+    store: Optional[Any] = None,
+) -> bool:
+    """Backward-compatible boolean wrapper around publish_backup_status_detailed()."""
+    result = publish_backup_status_detailed(
+        kind,
+        success=success,
+        duration_ms=duration_ms,
+        size_bytes=size_bytes,
+        collection_count=collection_count,
+        total_documents=total_documents,
+        file_count=file_count,
+        encrypted=encrypted,
+        uploaded_to_r2=uploaded_to_r2,
+        verified_in_r2=verified_in_r2,
+        retention_days=retention_days,
+        error_code=error_code,
+        store=store,
+    )
+    return bool(result["monitoring_status_published"])
 
 
 def evaluate_backup_health(
