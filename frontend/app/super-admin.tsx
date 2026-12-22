@@ -9,7 +9,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { api, API_BASE, authHeaders } from "@/src/api";
 import { useAuth } from "@/src/auth";
 import { AquaWave, ClockInLogo } from "@/src/components/BrandMark";
-import { SuperAdminSystemHealthPanel } from "@/src/components/Stage4B3Panels";
+import { formatIST, SuperAdminSystemHealthPanel } from "@/src/components/Stage4B3Panels";
 import { Button, Card, Field, Segmented, StatusBadge, T } from "@/src/components/ui";
 import { fmtDate } from "@/src/format";
 import { font, radius, spacing, useTheme } from "@/src/theme";
@@ -110,6 +110,14 @@ export default function SuperAdminPortal() {
     queryKey: ["sa-health"],
     queryFn: () => api<any>("/super-admin/health"),
     enabled: user?.role === "super_admin" && tab === "health",
+  });
+
+  // Reuse the existing authoritative ["sa-system-health"] React Query cache (no duplicate polling)
+  const systemHealthQ = useQuery({
+    queryKey: ["sa-system-health"],
+    queryFn: () => api<any>("/super-admin/system-health"),
+    enabled: user?.role === "super_admin" && tab === "health",
+    staleTime: 30000,
   });
 
   const ticketsQ = useQuery({
@@ -618,8 +626,23 @@ export default function SuperAdminPortal() {
               <T variant="body">
                 Storage Used: {healthQ.data?.data_size_kb ?? 0} KB data / {healthQ.data?.storage_size_kb ?? 0} KB allocated
               </T>
-              <T variant="body">
-                Backup Status: {healthQ.data?.backup_status ?? "—"} ({healthQ.data?.latest_backup ?? "—"})
+              <T variant="body" testID="sa-legacy-card-backup-status">
+                Backup Status:{" "}
+                {systemHealthQ.isLoading
+                  ? "Loading..."
+                  : systemHealthQ.isError
+                    ? "Monitoring unavailable"
+                    : (() => {
+                        const bk = systemHealthQ.data?.backup;
+                        const status = bk?.status ?? "Not configured";
+                        if (bk?.last_successful_backup) {
+                          return `${status} (${formatIST(bk.last_successful_backup)})`;
+                        }
+                        if (bk?.last_failed_backup?.at) {
+                          return `${status} (Last failed: ${formatIST(bk.last_failed_backup.at)})`;
+                        }
+                        return status;
+                      })()}
               </T>
             </Card>
             <Card style={{ gap: spacing.sm }}>

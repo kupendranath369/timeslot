@@ -405,22 +405,23 @@ export function EmployeePrivacyCard() {
   );
 }
 
-function formatIST(iso?: string | null): string {
+export function formatIST(iso?: string | null): string {
   if (!iso) return "Not configured";
   try {
     const dt = new Date(iso);
     if (Number.isNaN(dt.getTime())) return String(iso);
-    return (
-      new Intl.DateTimeFormat("en-IN", {
-        timeZone: "Asia/Kolkata",
-        day: "2-digit",
-        month: "short",
-        year: "numeric",
-        hour: "2-digit",
-        minute: "2-digit",
-        hour12: true,
-      }).format(dt) + " IST"
-    );
+    const formatted = new Intl.DateTimeFormat("en-IN", {
+      timeZone: "Asia/Kolkata",
+      day: "2-digit",
+      month: "short",
+      year: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: true,
+    })
+      .format(dt)
+      .replace(/\b(am|pm)\b/gi, (m) => m.toUpperCase());
+    return `${formatted} IST`;
   } catch {
     return String(iso);
   }
@@ -514,7 +515,10 @@ export function SuperAdminSystemHealthPanel() {
       <Card style={{ gap: spacing.md }} testID="sa-backup-monitoring-card">
         <View style={styles.rowBetween}>
           <T variant="h3">Backup, Storage &amp; External Monitoring</T>
-          <BackupHealthBadge status={bk?.status} severity={bk?.severity} />
+          <BackupHealthBadge
+            status={healthQ.isLoading ? "Loading" : healthQ.isError ? "Monitoring unavailable" : bk?.status}
+            severity={healthQ.isLoading || healthQ.isError ? "grey" : bk?.severity}
+          />
         </View>
 
         {bk?.last_failed_backup ? (
