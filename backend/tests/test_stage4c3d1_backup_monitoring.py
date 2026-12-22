@@ -540,6 +540,238 @@ class Stage4C3D1BackupMonitoringTests(unittest.TestCase):
                 self.assertTrue(sent)
                 self.assertTrue(mock_post.called)
 
+    # 17. Diagnostic: Missing configuration logs missing variable names and skips safely
+    def test_17_diag_missing_configuration(self) -> None:
+        from utils.backup_monitoring import REQUIRED_R2_MONITOR_ENV_VARS, publish_backup_status_detailed
+
+        cleaned_env = {k: v for k, v in os.environ.items() if k not in REQUIRED_R2_MONITOR_ENV_VARS and k != "BACKUP_MONITOR_LOCAL_DIR"}
+        with patch.dict(os.environ, cleaned_env, clear=True):
+            with self.assertLogs("clockin.backup_monitor", level="INFO") as cm:
+                res = publish_backup_status_detailed("database", success=True, duration_ms=100)
+            self.assertFalse(res["monitoring_configured"])
+            self.assertFalse(res["monitoring_status_published"])
+            self.assertEqual(res["monitoring_error_code"], "MissingMonitorConfig")
+            joined = "\n".join(cm.output)
+            self.assertIn("Backup monitoring publication skipped", joined)
+            self.assertIn("BACKUP_MONITOR_S3_BUCKET", joined)
+
+    # 18. Diagnostic: Empty configuration (blank/whitespace values) logs empty variable names
+    def test_18_diag_empty_configuration(self) -> None:
+        from utils.backup_monitoring import publish_backup_status_detailed
+
+        env_empty = {
+            "BACKUP_MONITOR_LOCAL_DIR": "",
+            "BACKUP_MONITOR_S3_BUCKET": "clockin-backup-status",
+            "BACKUP_MONITOR_S3_ENDPOINT_URL": "   ",
+            "BACKUP_MONITOR_S3_ACCESS_KEY_ID": "ak-test",
+            "BACKUP_MONITOR_S3_SECRET_ACCESS_KEY": "",
+        }
+        with patch.dict(os.environ, env_empty, clear=False):
+            with self.assertLogs("clockin.backup_monitor", level="INFO") as cm:
+                res = publish_backup_status_detailed("database", success=True, duration_ms=100)
+            self.assertFalse(res["monitoring_configured"])
+            self.assertFalse(res["monitoring_status_published"])
+            self.assertEqual(res["monitoring_error_code"], "EmptyMonitorConfig")
+            joined = "\n".join(cm.output)
+            self.assertIn("BACKUP_MONITOR_S3_ENDPOINT_URL", joined)
+            self.assertIn("BACKUP_MONITOR_S3_SECRET_ACCESS_KEY", joined)
+
+    # 19. Diagnostic: Invalid R2 endpoint format (non-https or bucket path appended)
+    def test_19_diag_invalid_endpoint_format(self) -> None:
+        from utils.backup_monitoring import publish_backup_status_detailed
+
+        for bad_ep, expected_code in [
+            ("http://acct123.r2.cloudflarestorage.com", "InvalidEndpointFormat"),
+            ("https://acct123.r2.cloudflarestorage.com/clockin-backup-status", "EndpointContainsBucketPath"),
+        ]:
+            env_bad = {
+                "BACKUP_MONITOR_LOCAL_DIR": "",
+                "BACKUP_MONITOR_S3_BUCKET": "clockin-backup-status",
+                "BACKUP_MONITOR_S3_ENDPOINT_URL": bad_ep,
+                "BACKUP_MONITOR_S3_ACCESS_KEY_ID": "ak-test",
+                "BACKUP_MONITOR_S3_SECRET_ACCESS_KEY": "sk-test",
+            }
+            with patch.dict(os.environ, env_bad, clear=False):
+                with self.assertLogs("clockin.backup_monitor", level="WARNING") as cm:
+                    res = publish_backup_status_detailed("database", success=True, duration_ms=100)
+                self.assertFalse(res["monitoring_configured"])
+                self.assertFalse(res["monitoring_status_published"])
+                self.assertEqual(res["monitoring_error_code"], expected_code)
+                joined = "\n".join(cm.output)
+                self.assertIn("invalid R2 endpoint format", joined)
+                self.assertNotIn("acct123", joined)
+
+    # 20. Diagnostic: AccessDenied ClientError returns sanitized error code only
+    def test_20_diag_access_denied_client_error(self) -> None:
+        from utils.backup_monitoring import publish_backup_status_detailed
+
+        class _FakeClientError(Exception):
+            def __init__(self, response: dict) -> None:
+                super().__init__(str(response))
+                self.response = response
+
+        env_r2 = {
+            "BACKUP_MONITOR_LOCAL_DIR": "",
+            "BACKUP_MONITOR_S3_BUCKET": "clockin-backup-status",
+            "BACKUP_MONITOR_S3_ENDPOINT_URL": "https://acct.r2.cloudflarestorage.com",
+            "BACKUP_MONITOR_S3_ACCESS_KEY_ID": "AKIA_FAKE_KEY",
+            "BACKUP_MONITOR_S3_SECRET_ACCESS_KEY": "SECRET_FAKE_VAL",
+        }
+        err = _FakeClientError({"Error": {"Code": "AccessDenied", "Message": "Access Denied for AKIA_FAKE_KEY"}})
+        fake_client = MagicMock()
+        fake_client.get_object.side_effect = Exception("NoSuchKey")
+        fake_client.put_object.side_effect = err
+
+        with patch.dict(os.environ, env_r2, clear=False), patch.object(R2MonitorStore, "_get_client", return_value=fake_client):
+            with self.assertLogs("clockin.backup_monitor", level="INFO") as cm:
+                res = publish_backup_status_detailed("database", success=True, duration_ms=120)
+            self.assertTrue(res["monitoring_configured"])
+            self.assertFalse(res["monitoring_status_published"])
+            self.assertEqual(res["monitoring_error_code"], "AccessDenied")
+            joined = "\n".join(cm.output)
+            self.assertIn("AccessDenied", joined)
+            self.assertNotIn("AKIA_FAKE_KEY", joined)
+
+    # 21. Diagnostic: Successful publication populates backup JSON output fields cleanly
+    def test_21_diag_successful_publication_and_backup_json_fields(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+        import backup_db
+
+        key = Fernet.generate_key().decode()
+        uploaded: dict[str, dict] = {}
+        fake_mon = MagicMock()
+        fake_mon.get_object.side_effect = Exception("NoSuchKey")
+        fake_mon.put_object.side_effect = lambda **kw: uploaded.update({kw["Key"]: json.loads(kw["Body"].decode())})
+
+        fake_r2 = MagicMock()
+        fake_r2.bucket = "clockin-db-backups"
+        fake_r2.prune_older_than.return_value = 0
+
+        fake_mongo = MagicMock()
+        fake_db = MagicMock()
+        fake_db.list_collection_names.return_value = ["users"]
+        fake_db.__getitem__.return_value.find.return_value = [{"id": "u1"}]
+        fake_mongo.__getitem__.return_value = fake_db
+
+        env_ok = {
+            "BACKUP_MONGO_URL": "mongodb://synth",
+            "DB_NAME": "SynthDB",
+            "BACKUP_ENCRYPTION_KEY": key,
+            "BACKUP_MONITOR_LOCAL_DIR": "",
+            "BACKUP_MONITOR_S3_BUCKET": "clockin-backup-status",
+            "BACKUP_MONITOR_S3_ENDPOINT_URL": "https://acct.r2.cloudflarestorage.com",
+            "BACKUP_MONITOR_S3_ACCESS_KEY_ID": "ak-ok",
+            "BACKUP_MONITOR_S3_SECRET_ACCESS_KEY": "sk-ok",
+        }
+        with tempfile.TemporaryDirectory() as td:
+            buf = io.StringIO()
+            with (
+                patch.dict(os.environ, env_ok, clear=False),
+                patch("backup_db.MongoClient", return_value=fake_mongo),
+                patch("backup_db.BackupR2Client", return_value=fake_r2),
+                patch.object(R2MonitorStore, "_get_client", return_value=fake_mon),
+                patch("sys.argv", ["backup_db.py", "--upload-r2", "--retention-days", "30", "--no-record-meta", "--output-dir", td]),
+                self.assertLogs("clockin.backup_monitor", level="INFO") as cm,
+                redirect_stdout(buf),
+            ):
+                backup_db.main()
+            out_json = json.loads(buf.getvalue())
+            self.assertTrue(out_json["uploaded_to_r2"])
+            self.assertTrue(out_json["verified_in_r2"])
+            self.assertTrue(out_json["monitoring_configured"])
+            self.assertTrue(out_json["monitoring_status_published"])
+            self.assertIsNone(out_json["monitoring_error_code"])
+            self.assertIn("status/database_backup.json", uploaded)
+            joined = "\n".join(cm.output)
+            self.assertIn("Backup monitoring configuration detected", joined)
+            self.assertIn("Backup monitoring publication successful", joined)
+
+    # 22. Diagnostic: Network failure during monitoring preserves independent backup success
+    def test_22_diag_network_failure_preserves_independent_backup_success(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+        import backup_db
+
+        key = Fernet.generate_key().decode()
+        fake_mon = MagicMock()
+        fake_mon.get_object.side_effect = Exception("NoSuchKey")
+        fake_mon.put_object.side_effect = TimeoutError("Connection timed out to monitor bucket")
+
+        fake_r2 = MagicMock()
+        fake_r2.bucket = "clockin-db-backups"
+        fake_r2.prune_older_than.return_value = 0
+
+        fake_mongo = MagicMock()
+        fake_db = MagicMock()
+        fake_db.list_collection_names.return_value = ["users"]
+        fake_db.__getitem__.return_value.find.return_value = [{"id": "u1"}]
+        fake_mongo.__getitem__.return_value = fake_db
+
+        env_net = {
+            "BACKUP_MONGO_URL": "mongodb://synth",
+            "DB_NAME": "SynthDB",
+            "BACKUP_ENCRYPTION_KEY": key,
+            "BACKUP_MONITOR_LOCAL_DIR": "",
+            "BACKUP_MONITOR_S3_BUCKET": "clockin-backup-status",
+            "BACKUP_MONITOR_S3_ENDPOINT_URL": "https://acct.r2.cloudflarestorage.com",
+            "BACKUP_MONITOR_S3_ACCESS_KEY_ID": "ak-net",
+            "BACKUP_MONITOR_S3_SECRET_ACCESS_KEY": "sk-net",
+        }
+        with tempfile.TemporaryDirectory() as td:
+            buf = io.StringIO()
+            with (
+                patch.dict(os.environ, env_net, clear=False),
+                patch("backup_db.MongoClient", return_value=fake_mongo),
+                patch("backup_db.BackupR2Client", return_value=fake_r2),
+                patch.object(R2MonitorStore, "_get_client", return_value=fake_mon),
+                patch("sys.argv", ["backup_db.py", "--upload-r2", "--retention-days", "30", "--no-record-meta", "--output-dir", td]),
+                self.assertLogs("clockin.backup_monitor", level="INFO"),
+                redirect_stdout(buf),
+            ):
+                backup_db.main()
+            out_json = json.loads(buf.getvalue())
+            # Independent DB backup MUST still succeed
+            self.assertEqual(out_json["status"], "ok")
+            self.assertTrue(out_json["uploaded_to_r2"])
+            self.assertTrue(out_json["verified_in_r2"])
+            self.assertTrue(out_json["monitoring_configured"])
+            self.assertFalse(out_json["monitoring_status_published"])
+            self.assertEqual(out_json["monitoring_error_code"], "TimeoutError")
+
+    # 23. Diagnostic: Strict credential, header, URL, and raw exception redaction
+    def test_23_diag_credential_redaction_in_logs_and_output(self) -> None:
+        from utils.backup_monitoring import publish_backup_status_detailed
+
+        sentinels = [
+            "SENTINEL_ACCESS_KEY_98765",
+            "SENTINEL_SECRET_KEY_54321",
+            "acct-secret-id-99999",
+            "Authorization: Bearer TOPSECRET_HDR_TOKEN",
+            "raw-exception-leak-xyz",
+        ]
+        env_sec = {
+            "BACKUP_MONITOR_LOCAL_DIR": "",
+            "BACKUP_MONITOR_S3_BUCKET": "clockin-backup-status",
+            "BACKUP_MONITOR_S3_ENDPOINT_URL": "https://acct-secret-id-99999.r2.cloudflarestorage.com",
+            "BACKUP_MONITOR_S3_ACCESS_KEY_ID": "SENTINEL_ACCESS_KEY_98765",
+            "BACKUP_MONITOR_S3_SECRET_ACCESS_KEY": "SENTINEL_SECRET_KEY_54321",
+        }
+        fake_mon = MagicMock()
+        fake_mon.get_object.side_effect = Exception("NoSuchKey")
+        fake_mon.put_object.side_effect = RuntimeError(
+            "raw-exception-leak-xyz Authorization: Bearer TOPSECRET_HDR_TOKEN SENTINEL_SECRET_KEY_54321"
+        )
+
+        with patch.dict(os.environ, env_sec, clear=False), patch.object(R2MonitorStore, "_get_client", return_value=fake_mon):
+            with self.assertLogs("clockin.backup_monitor", level="INFO") as cm:
+                res = publish_backup_status_detailed("database", success=True, duration_ms=100)
+
+        combined = "\n".join(cm.output) + "\n" + json.dumps(res)
+        for secret in sentinels:
+            self.assertNotIn(secret, combined, f"Secret sentinel leaked: {secret}")
+        self.assertEqual(res["monitoring_error_code"], "RuntimeError")
+
 
 if __name__ == "__main__":
     unittest.main()

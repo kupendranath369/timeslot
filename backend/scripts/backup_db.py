@@ -425,7 +425,7 @@ def main() -> None:
         raise SystemExit(f"ERROR: {msg}")
 
     import time as _time
-    from utils.backup_monitoring import publish_backup_status
+    from utils.backup_monitoring import publish_backup_status, publish_backup_status_detailed
 
     t0 = _time.perf_counter()
     try:
@@ -440,7 +440,7 @@ def main() -> None:
         dur_ms = int((_time.perf_counter() - t0) * 1000)
         man = res["manifest"]
         # Publish sanitized status ONLY after backup & R2 verification succeeded (non-fatal)
-        publish_backup_status(
+        mon_res = publish_backup_status_detailed(
             "database",
             success=True,
             duration_ms=dur_ms,
@@ -452,7 +452,11 @@ def main() -> None:
             verified_in_r2=bool(man.get("verified_in_r2")),
             retention_days=args.retention_days,
         )
-        print(json.dumps(man, indent=2))
+        out_summary = dict(man)
+        out_summary["monitoring_configured"] = mon_res["monitoring_configured"]
+        out_summary["monitoring_status_published"] = mon_res["monitoring_status_published"]
+        out_summary["monitoring_error_code"] = mon_res["monitoring_error_code"]
+        print(json.dumps(out_summary, indent=2))
     except Exception as exc:
         dur_ms = int((_time.perf_counter() - t0) * 1000)
         err_text = f"{type(exc).__name__}: {exc}"
