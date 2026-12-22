@@ -597,14 +597,75 @@ export function SuperAdminSystemHealthPanel() {
             {stBk?.file_count != null ? ` · ${stBk.file_count} files (${formatBytes(stBk.size_bytes)})` : ""}
           </T>
 
-          <View style={[styles.rowBetween, { marginTop: spacing.xs }]}>
+          <View style={[styles.rowBetween, { marginTop: spacing.sm }]} testID="sa-incremental-journal-section">
             <T variant="caption" style={{ fontFamily: font.semibold }}>Incremental Attendance Journal</T>
-            <BackupHealthBadge status={jrBk?.status} severity={jrBk?.severity} />
+            <BackupHealthBadge
+              status={healthQ.isLoading ? "Loading" : healthQ.isError ? "Monitoring unavailable" : jrBk?.status}
+              severity={healthQ.isLoading || healthQ.isError ? "grey" : jrBk?.severity}
+            />
           </View>
-          <T variant="caption" color="muted">
-            Last success: {formatIST(jrBk?.last_successful_backup)}
-            {jrBk?.total_documents != null ? ` · ${jrBk.total_documents} events` : ""}
-          </T>
+
+          {jrBk?.last_failed_backup ? (
+            <View
+              style={{
+                padding: spacing.sm,
+                borderRadius: radius.md,
+                backgroundColor: "#FEF2F2",
+                borderWidth: 1,
+                borderColor: "#FECACA",
+                gap: 2,
+              }}
+              testID="sa-journal-failure-banner"
+            >
+              <T variant="caption" style={{ color: "#B91C1C", fontFamily: font.semibold }}>
+                Latest Failed Journal Export: {formatIST(jrBk.last_failed_backup.at)}
+              </T>
+              <T variant="caption" style={{ color: "#991B1B" }}>
+                Error code: {jrBk.last_failed_backup.error_code ?? "UnknownError"}
+              </T>
+            </View>
+          ) : null}
+
+          {!jrBk || jrBk.status === "Not configured" ? (
+            <T variant="caption" color="muted">
+              Not configured — hourly incremental attendance journal job is not enabled yet.
+            </T>
+          ) : (
+            <View style={styles.gridRow}>
+              {[
+                { lbl: "Last Successful Export", val: formatIST(jrBk.last_successful_backup) },
+                {
+                  lbl: "Last Attempted Export",
+                  val: jrBk.last_attempt?.at
+                    ? `${formatIST(jrBk.last_attempt.at)} (${jrBk.last_attempt.status})`
+                    : "—",
+                },
+                { lbl: "Journal Age", val: formatAgeHours(jrBk.backup_age_hours) },
+                {
+                  lbl: "Records Exported",
+                  val: jrBk.total_documents != null ? `${jrBk.total_documents} records` : "—",
+                },
+                {
+                  lbl: "Next Scheduled Export",
+                  val: jrBk.next_scheduled_backup ? formatIST(jrBk.next_scheduled_backup) : "Not scheduled",
+                },
+                {
+                  lbl: "Recovery Status",
+                  val:
+                    jrBk.verified_in_r2 === true && jrBk.encrypted === true
+                      ? "R2 Verified · Fernet Encrypted"
+                      : jrBk.uploaded_to_r2 === true
+                        ? "Uploaded (unverified)"
+                        : "Pending verification",
+                },
+              ].map((m) => (
+                <View key={m.lbl} style={[styles.kpiBox, { backgroundColor: colors.surfaceSecondary, borderColor: colors.border }]}>
+                  <T variant="caption" color="muted">{m.lbl}</T>
+                  <T variant="caption" style={{ fontFamily: font.semibold, color: colors.onSurface }}>{m.val}</T>
+                </View>
+              ))}
+            </View>
+          )}
         </View>
 
         <View style={{ gap: 4, borderTopWidth: 1, borderTopColor: colors.divider, paddingTop: spacing.sm }}>

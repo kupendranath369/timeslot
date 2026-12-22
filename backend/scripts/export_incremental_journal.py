@@ -162,6 +162,73 @@ def verify_journal_file(journal_path: Path, manifest_path: Optional[Path] = None
     return {"enc_sha256": actual_enc_sha, "plain_sha256": actual_plain_sha, "payload": payload}
 
 
+def _parse_ts(val: Any) -> Optional[datetime]:
+    if not isinstance(val, str) or not val.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(val.replace("Z", "+00:00"))
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except Exception:
+        return None
+
+
+def _doc_effective_timestamp(doc: dict[str, Any]) -> Optional[datetime]:
+    """Return the newest modification/activity timestamp present on an attendance or regularization document."""
+    candidates: list[datetime] = []
+    for field in (
+        "updated_at",
+        "reviewed_at",
+        "approved_at",
+        "rejected_at",
+        "cancelled_at",
+        "regularized_at",
+        "closed_at",
+        "missed_checkout_flagged_at",
+        "last_punch_at",
+        "punch_out",
+        "punch_in",
+        "created_at",
+    ):
+        dt = _parse_ts(doc.get(field))
+        if dt is not None:
+            candidates.append(dt)
+    return max(candidates) if candidates else None
+
+
+def validate_journal_chain(manifests: list[dict[str, Any]]) -> dict[str, Any]:
+    """
+    Validate continuity across a sequence of incremental journal manifests.
+    Detects any unbridged gap where `next.since > prev.until` (missing journal detection).
+    """
+    parsed_items: list[tuple[datetime, datetime, str]] = []
+    for m in manifests:
+        s_dt = _parse_ts(m.get("since"))
+        u_dt = _parse_ts(m.get("until"))
+        if s_dt is not None and u_dt is not None:
+            parsed_items.append((s_dt, u_dt, str(m.get("journal_filename") or "unknown")))
+    parsed_items.sort(key=lambda x: (x[1], x[0]))
+
+    gaps: list[dict[str, Any]] = []
+    for idx in range(1, len(parsed_items)):
+        _, prev_until, prev_name = parsed_items[idx - 1]
+        cur_since, _, cur_name = parsed_items[idx]
+        if cur_since > prev_until:
+            gap_seconds = int((cur_since - prev_until).total_seconds())
+            gaps.append({
+                "after_journal": prev_name,
+                "before_journal": cur_name,
+                "gap_start": prev_until.isoformat(),
+                "gap_end": cur_since.isoformat(),
+                "gap_seconds": gap_seconds,
+            })
+
+    return {
+        "valid": len(gaps) == 0,
+        "journals_checked": len(parsed_items),
+        "missing_journal_gaps": gaps,
+    }
+
+
 def export_journal(
     mongo_url: str,
     db_name: str,
@@ -187,6 +254,23 @@ def export_journal(
                     _window("punch_out"),
                     _window("updated_at"),
                     _window("regularized_at"),
+                    _window("missed_checkout_flagged_at"),
+                    _window("closed_at"),
+                ]
+            },
+            {"_id": 0},
+        )
+    )
+    regularization_docs = list(
+        mdb.regularizations.find(
+            {
+                "$or": [
+                    _window("created_at"),
+                    _window("updated_at"),
+                    _window("reviewed_at"),
+                    _window("approved_at"),
+                    _window("rejected_at"),
+                    _window("cancelled_at"),
                 ]
             },
             {"_id": 0},
@@ -198,12 +282,13 @@ def export_journal(
     client.close()
 
     payload = {
-        "schema_version": 1,
+        "schema_version": 2,
         "exported_at": effective_until,
         "since": since_iso,
         "until": effective_until,
         "upserts": {
             "attendance": attendance_docs,
+            "regularizations": regularization_docs,
             "audit_logs": audit_docs,
             "punch_requests": punch_req_docs,
         },
@@ -226,6 +311,7 @@ def export_journal(
         "plain_sha256": _sha256(raw_json),
         "counts": {
             "attendance": len(attendance_docs),
+            "regularizations": len(regularization_docs),
             "audit_logs": len(audit_docs),
             "punch_requests": len(punch_req_docs),
             "deletions": len(deletion_docs),
@@ -310,12 +396,71 @@ def replay_journal(mongo_url: str, target_db: str, journal_path: Path, manifest_
 
     client = MongoClient(mongo_url)
     mdb = client[target_db]
-    applied = {"attendance_upserted": 0, "audit_logs_upserted": 0, "punch_requests_upserted": 0, "deletions_applied": 0}
+    applied = {
+        "attendance_upserted": 0,
+        "attendance_skipped_stale": 0,
+        "regularizations_upserted": 0,
+        "regularizations_skipped_stale": 0,
+        "audit_logs_upserted": 0,
+        "punch_requests_upserted": 0,
+        "deletions_applied": 0,
+        "deletions_skipped_recreated": 0,
+    }
 
+    def _id_filter(doc_id: str, org_id: Optional[str]) -> dict[str, Any]:
+        return {"id": doc_id, "org_id": org_id} if org_id else {"id": doc_id}
+
+    def _latest_tombstone_dt(coll_name: str, entity_id: str, org_id: Optional[str]) -> Optional[datetime]:
+        q: dict[str, Any] = {"collection": coll_name, "entity_id": entity_id}
+        if org_id:
+            q["org_id"] = org_id
+        tomb_dts: list[datetime] = []
+        for t in mdb.deletion_tombstones.find(q, {"_id": 0, "deleted_at": 1}):
+            dt = _parse_ts(t.get("deleted_at"))
+            if dt is not None:
+                tomb_dts.append(dt)
+        for t in payload.get("deletions", []):
+            if t.get("collection") == coll_name and t.get("entity_id") == entity_id:
+                if not org_id or not t.get("org_id") or t.get("org_id") == org_id:
+                    dt = _parse_ts(t.get("deleted_at"))
+                    if dt is not None:
+                        tomb_dts.append(dt)
+        return max(tomb_dts) if tomb_dts else None
+
+    def _safe_upsert(coll_name: str, doc: dict[str, Any], up_key: str, skip_key: str) -> None:
+        doc_id = doc.get("id")
+        if not doc_id:
+            return
+        org_id = doc.get("org_id")
+        doc_ts = _doc_effective_timestamp(doc)
+        # Prevent resurrecting a record deleted at or after this document's timestamp
+        tomb_ts = _latest_tombstone_dt(coll_name, doc_id, org_id)
+        if tomb_ts is not None and (doc_ts is None or tomb_ts >= doc_ts):
+            applied[skip_key] += 1
+            return
+        # Prevent older journal records from overwriting newer recovered data (out-of-order replay safety)
+        q = _id_filter(doc_id, org_id)
+        existing = mdb[coll_name].find_one(q, {"_id": 0})
+        if existing is not None:
+            existing_ts = _doc_effective_timestamp(existing)
+            if existing_ts is not None and doc_ts is not None and existing_ts > doc_ts:
+                applied[skip_key] += 1
+                return
+        mdb[coll_name].replace_one(q, doc, upsert=True)
+        applied[up_key] += 1
+
+    # 1. Persist deletion tombstones first (idempotent) so out-of-order upserts cannot resurrect deleted rows
+    for tomb in payload.get("deletions", []):
+        tomb_id = tomb.get("id")
+        if tomb_id:
+            mdb.deletion_tombstones.update_one({"id": tomb_id}, {"$setOnInsert": tomb}, upsert=True)
+
+    # 2. Replay attendance & regularizations with timestamp-ordered & tombstone-aware protection
     for doc in payload.get("upserts", {}).get("attendance", []):
-        if doc.get("id"):
-            mdb.attendance.replace_one({"id": doc["id"]}, doc, upsert=True)
-            applied["attendance_upserted"] += 1
+        _safe_upsert("attendance", doc, "attendance_upserted", "attendance_skipped_stale")
+
+    for doc in payload.get("upserts", {}).get("regularizations", []):
+        _safe_upsert("regularizations", doc, "regularizations_upserted", "regularizations_skipped_stale")
 
     for doc in payload.get("upserts", {}).get("audit_logs", []):
         if doc.get("id"):
@@ -331,11 +476,21 @@ def replay_journal(mongo_url: str, target_db: str, journal_path: Path, manifest_
             )
             applied["punch_requests_upserted"] += 1
 
+    # 3. Apply deletion tombstones while protecting newer recreated records (org-scoped when org_id present)
     for tomb in payload.get("deletions", []):
         coll_name = tomb.get("collection")
         entity_id = tomb.get("entity_id")
-        if coll_name in ("attendance", "files", "employee_documents", "leaves") and entity_id:
-            res = mdb[coll_name].delete_one({"id": entity_id})
+        org_id = tomb.get("org_id")
+        if coll_name in ("attendance", "regularizations", "files", "employee_documents", "leaves") and entity_id:
+            q = _id_filter(entity_id, org_id)
+            tomb_ts = _parse_ts(tomb.get("deleted_at"))
+            existing = mdb[coll_name].find_one(q, {"_id": 0})
+            if existing is not None and tomb_ts is not None:
+                existing_ts = _doc_effective_timestamp(existing)
+                if existing_ts is not None and existing_ts > tomb_ts:
+                    applied["deletions_skipped_recreated"] += 1
+                    continue
+            res = mdb[coll_name].delete_one(q)
             applied["deletions_applied"] += res.deleted_count
 
     client.close()
@@ -394,7 +549,7 @@ def main() -> None:
                 cp_store = LocalCheckpointStore(out_dir / CHECKPOINT_FILENAME)
                 upload_fn = None
 
-            from utils.backup_monitoring import publish_backup_status
+            from utils.backup_monitoring import publish_backup_status_detailed
 
             res = run_checkpointed_export(
                 mongo_url=args.mongo_url,
@@ -409,7 +564,7 @@ def main() -> None:
             )
             dur_ms = int((_time.perf_counter() - _t0) * 1000)
             cnts = res.get("counts") or {}
-            publish_backup_status(
+            mon_res = publish_backup_status_detailed(
                 "journal",
                 success=True,
                 duration_ms=dur_ms,
@@ -420,6 +575,9 @@ def main() -> None:
                 verified_in_r2=bool(res.get("uploaded_to_r2")),
                 retention_days=args.retention_days,
             )
+            res["monitoring_configured"] = mon_res["monitoring_configured"]
+            res["monitoring_status_published"] = mon_res["monitoring_status_published"]
+            res["monitoring_error_code"] = mon_res["monitoring_error_code"]
             print(json.dumps(res, indent=2))
             return
 

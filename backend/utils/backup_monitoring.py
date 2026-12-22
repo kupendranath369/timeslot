@@ -149,6 +149,18 @@ def compute_next_daily_backup_utc(now: Optional[datetime] = None) -> str:
     return candidate.isoformat()
 
 
+def compute_next_hourly_journal_utc(now: Optional[datetime] = None, *, minute: int = 15) -> str:
+    """
+    Next hourly incremental journal run at `15 * * * *` UTC (= 45 minutes past every hour IST).
+    Always returns an ISO-8601 UTC timestamp strictly after `now`.
+    """
+    ref = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    candidate = ref.replace(minute=minute, second=0, microsecond=0)
+    if candidate <= ref:
+        candidate += timedelta(hours=1)
+    return candidate.isoformat()
+
+
 def _parse_iso(ts: Optional[str]) -> Optional[datetime]:
     if not ts or not isinstance(ts, str):
         return None
@@ -446,13 +458,21 @@ def evaluate_backup_health(
     warn_hours: float = WARN_AGE_HOURS,
     crit_hours: float = CRIT_AGE_HOURS,
     include_next_schedule: bool = True,
+    schedule_mode: str = "daily",
 ) -> dict[str, Any]:
     """
     Evaluate a monitoring status document into one of the 6 canonical states:
     Healthy | Warning | Stale | Failed | Not configured | Monitoring unavailable.
     Never reports an unavailable or corrupt source as Healthy.
+    For hourly schedules, `next_scheduled_backup` is populated ONLY when the job is
+    actually configured/active (never fabricating a scheduled job before enablement).
     """
     ref_now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    initial_next = (
+        compute_next_daily_backup_utc(ref_now)
+        if (include_next_schedule and schedule_mode == "daily")
+        else None
+    )
     base: dict[str, Any] = {
         "status": "Not configured",
         "severity": "grey",
@@ -468,7 +488,7 @@ def evaluate_backup_health(
         "encrypted": None,
         "uploaded_to_r2": None,
         "verified_in_r2": None,
-        "next_scheduled_backup": compute_next_daily_backup_utc(ref_now) if include_next_schedule else None,
+        "next_scheduled_backup": initial_next,
         "source": "r2_monitor" if fetch_status != "not_configured" else "none",
     }
 
@@ -521,9 +541,13 @@ def evaluate_backup_health(
         else:
             base["status"] = "Healthy"
             base["severity"] = "green"
+        if include_next_schedule and schedule_mode == "hourly":
+            base["next_scheduled_backup"] = compute_next_hourly_journal_utc(ref_now)
     elif last_fail:
         base["status"] = "Failed"
         base["severity"] = "red"
+        if include_next_schedule and schedule_mode == "hourly":
+            base["next_scheduled_backup"] = compute_next_hourly_journal_utc(ref_now)
     else:
         base["status"] = "Monitoring unavailable"
         base["severity"] = "grey"
@@ -563,9 +587,9 @@ def get_cached_backup_monitoring_snapshot(
         st_doc, st_st = active_store.get_json(STATUS_KEYS["storage"])
         jr_doc, jr_st = active_store.get_json(STATUS_KEYS["journal"])
         snap = {
-            "database": evaluate_backup_health(db_doc, db_st, warn_hours=26.0, crit_hours=48.0, include_next_schedule=True),
-            "storage": evaluate_backup_health(st_doc, st_st, warn_hours=26.0, crit_hours=48.0, include_next_schedule=True),
-            "journal": evaluate_backup_health(jr_doc, jr_st, warn_hours=2.0, crit_hours=6.0, include_next_schedule=False),
+            "database": evaluate_backup_health(db_doc, db_st, warn_hours=26.0, crit_hours=48.0, include_next_schedule=True, schedule_mode="daily"),
+            "storage": evaluate_backup_health(st_doc, st_st, warn_hours=26.0, crit_hours=48.0, include_next_schedule=True, schedule_mode="daily"),
+            "journal": evaluate_backup_health(jr_doc, jr_st, warn_hours=2.0, crit_hours=6.0, include_next_schedule=True, schedule_mode="hourly"),
         }
 
     if store is None:

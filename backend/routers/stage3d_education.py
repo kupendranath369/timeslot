@@ -754,12 +754,43 @@ async def cancel_edu_on_duty(od_id: str, user: dict = Depends(current_user)):
         raise HTTPException(404, "On-duty request not found")
     if item["user_id"] != user["id"] and user.get("role") not in ("hod", "hr_admin", "org_admin", "principal"):
         raise HTTPException(403, "Not authorised to cancel this on-duty request")
-    await db.edu_on_duty.update_one({"id": od_id, "org_id": oid}, {"$set": {"status": "cancelled", "cancelled_by": user["id"], "cancelled_at": now_utc().isoformat()}})
-    # Remove only auto-created placeholder records without real punches; strip on_duty_approved flag from real punches
-    del_res = await db.attendance.delete_many({"org_id": oid, "on_duty_id": od_id, "on_duty_auto_created": True, "punch_in": None})
-    await db.attendance.update_many({"org_id": oid, "on_duty_id": od_id}, {"$unset": {"on_duty_approved": "", "on_duty_id": "", "on_duty_location": ""}})
-    await record_audit(oid, user["id"], "edu_on_duty_cancelled", "edu_on_duty", od_id, meta={"placeholders_removed": del_res.deleted_count})
-    return {"ok": True, "id": od_id, "status": "cancelled", "placeholders_removed": del_res.deleted_count}
+    now_iso = now_utc().isoformat()
+    await db.edu_on_duty.update_one({"id": od_id, "org_id": oid}, {"$set": {"status": "cancelled", "cancelled_by": user["id"], "cancelled_at": now_iso}})
+    # Remove only auto-created placeholder records without real punches; record deletion tombstones ONLY for deleted rows
+    del_q = {"org_id": oid, "on_duty_id": od_id, "on_duty_auto_created": True, "punch_in": None}
+    candidates = await db.attendance.find(del_q, {"_id": 0, "id": 1, "org_id": 1}).to_list(500)
+    deleted_count = 0
+    if candidates:
+        cand_ids = [c["id"] for c in candidates if c.get("id")]
+        del_res = await db.attendance.delete_many({"id": {"$in": cand_ids}, "org_id": oid})
+        deleted_count = del_res.deleted_count
+        if deleted_count > 0:
+            # Verify which exact IDs were removed before recording tombstones (prevents spurious tombstones)
+            still_present = {
+                d["id"]
+                async for d in db.attendance.find({"id": {"$in": cand_ids}, "org_id": oid}, {"_id": 0, "id": 1})
+            }
+            tombstones = [
+                {
+                    "id": new_id(),
+                    "collection": "attendance",
+                    "entity_id": cid,
+                    "org_id": oid,
+                    "deleted_at": now_iso,
+                    "deleted_by": user["id"],
+                    "reason": "edu_on_duty_cancelled",
+                }
+                for cid in cand_ids
+                if cid not in still_present
+            ]
+            if tombstones:
+                await db.deletion_tombstones.insert_many(tombstones)
+    await db.attendance.update_many(
+        {"org_id": oid, "on_duty_id": od_id},
+        {"$unset": {"on_duty_approved": "", "on_duty_id": "", "on_duty_location": ""}, "$set": {"updated_at": now_iso}},
+    )
+    await record_audit(oid, user["id"], "edu_on_duty_cancelled", "edu_on_duty", od_id, meta={"placeholders_removed": deleted_count})
+    return {"ok": True, "id": od_id, "status": "cancelled", "placeholders_removed": deleted_count}
 
 
 # ========================================================================
