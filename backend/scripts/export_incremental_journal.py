@@ -111,6 +111,12 @@ class LocalCheckpointStore:
         tmp_path.replace(self.path)
 
 
+def _put_and_verify_r2(r2: Any, key: str, data: bytes, content_type: str) -> None:
+    """Upload bytes and verify remote object size using the real BackupR2Client interface."""
+    r2.put_bytes(key, data, content_type)
+    r2.verify_object(key, len(data))
+
+
 class R2CheckpointStore:
     def __init__(self, r2_client: Any, prefix: str) -> None:
         self.r2 = r2_client
@@ -118,8 +124,7 @@ class R2CheckpointStore:
 
     def load(self) -> tuple[Optional[dict[str, Any]], str]:
         try:
-            obj = self.r2.client.get_object(Bucket=self.r2.bucket, Key=self.key)
-            raw = obj["Body"].read()
+            raw = self.r2.get_bytes(self.key)
         except Exception as exc:
             code = getattr(exc, "response", {}).get("Error", {}).get("Code", "")
             if code in ("NoSuchKey", "404") or "NoSuchKey" in str(exc):
@@ -132,13 +137,10 @@ class R2CheckpointStore:
 
     def save(self, payload: dict[str, Any]) -> None:
         raw = json.dumps(payload, indent=2).encode("utf-8")
-        with tempfile.NamedTemporaryFile(delete=False, suffix=".json") as tf:
-            tf.write(raw)
-            tmp_p = Path(tf.name)
-        try:
-            self.r2.upload_and_verify(tmp_p, self.key, "application/json")
-        finally:
-            tmp_p.unlink(missing_ok=True)
+        _put_and_verify_r2(self.r2, self.key, raw, "application/json")
+        # Download-and-verify persisted checkpoint integrity
+        verified_raw = self.r2.get_bytes(self.key)
+        parse_and_validate_checkpoint(verified_raw)
 
 
 def verify_journal_file(journal_path: Path, manifest_path: Optional[Path] = None) -> dict[str, Any]:
@@ -786,10 +788,12 @@ def main() -> None:
                 cp_store: Any = R2CheckpointStore(r2, prefix)
 
                 def _upload_r2(jp: Path, mp: Path) -> dict[str, Any]:
-                    man_data = json.loads(mp.read_text(encoding="utf-8"))
+                    enc_bytes = jp.read_bytes()
+                    man_bytes = mp.read_bytes()
+                    man_data = json.loads(man_bytes.decode("utf-8"))
                     remote_jkey = f"{prefix}{jp.name}"
-                    r2.upload_and_verify(jp, remote_jkey, "application/octet-stream")
-                    r2.upload_and_verify(mp, f"{prefix}{mp.name}", "application/json")
+                    _put_and_verify_r2(r2, remote_jkey, enc_bytes, "application/octet-stream")
+                    _put_and_verify_r2(r2, f"{prefix}{mp.name}", man_bytes, "application/json")
                     # Download-and-verify actual remote ciphertext SHA-256 & Fernet decrypt BEFORE advancing checkpoint
                     rc = verify_remote_journal_content(
                         r2,
