@@ -1,3 +1,4 @@
+import { Ionicons } from "@react-native-vector-icons/ionicons";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import dayjs from "dayjs";
 import { useState } from "react";
@@ -7,9 +8,9 @@ import { api } from "@/src/api";
 import { DateField, TimeField } from "@/src/components/calendar";
 import { Button, ChipRow, Field, Sheet, T } from "@/src/components/ui";
 import { useToast } from "@/src/toast";
-import { spacing } from "@/src/theme";
+import { radius, spacing, useTheme } from "@/src/theme";
 
-type RegKind =
+export type RegKind =
   | "missed_check_in"
   | "missed_check_out"
   | "incorrect_attendance"
@@ -25,17 +26,24 @@ export function RegularizeSheet({
   initialDate,
   initialIn,
   initialOut,
+  initialKind,
+  recordedCheckInLabel,
+  assignedShiftLabel,
 }: {
   visible: boolean;
   onClose: () => void;
   initialDate?: string;
   initialIn?: string;
   initialOut?: string;
+  initialKind?: RegKind;
+  recordedCheckInLabel?: string;
+  assignedShiftLabel?: string;
 }) {
+  const { colors } = useTheme();
   const toast = useToast();
   const qc = useQueryClient();
   const [date, setDate] = useState(initialDate ?? dayjs().subtract(1, "day").format("YYYY-MM-DD"));
-  const [kind, setKind] = useState<RegKind>("missed_check_in");
+  const [kind, setKind] = useState<RegKind>(initialKind ?? "missed_check_in");
   const [pin, setPin] = useState(initialIn || "09:30");
   const [pout, setPout] = useState(initialOut || "18:30");
   const [reason, setReason] = useState("");
@@ -46,6 +54,7 @@ export function RegularizeSheet({
     setPrevVisible(visible);
     if (visible) {
       setDate(initialDate ?? dayjs().subtract(1, "day").format("YYYY-MM-DD"));
+      setKind(initialKind ?? "missed_check_in");
       setPin(initialIn || "09:30");
       setPout(initialOut || "18:30");
       setError("");
@@ -74,6 +83,34 @@ export function RegularizeSheet({
       testID="regularize-sheet"
       footer={<Button testID="regularize-submit-button" title="Submit request" icon="send" disabled={!valid} loading={m.isPending} onPress={() => m.mutate()} />}
     >
+      {(recordedCheckInLabel || assignedShiftLabel) && (
+        <View
+          testID="regularize-context-banner"
+          style={{
+            backgroundColor: colors.surfaceSecondary,
+            borderWidth: 1,
+            borderColor: colors.border,
+            borderRadius: radius.md,
+            padding: spacing.md,
+            gap: 4,
+          }}
+        >
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+            <Ionicons name="time-outline" size={16} color={colors.brandPrimary} />
+            <T variant="bodyMedium" color="onSurface">Recorded Shift Context</T>
+          </View>
+          {!!recordedCheckInLabel && (
+            <T variant="caption" color="muted" testID="regularize-original-checkin">
+              Original check-in: {recordedCheckInLabel}
+            </T>
+          )}
+          {!!assignedShiftLabel && (
+            <T variant="caption" color="muted" testID="regularize-assigned-shift">
+              Assigned shift: {assignedShiftLabel}
+            </T>
+          )}
+        </View>
+      )}
       <ChipRow
         testID="regularize-kind"
         value={kind}

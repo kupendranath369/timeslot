@@ -126,7 +126,12 @@ INDEXES: dict[str, list[IndexModel]] = {
     "notifications": [
         IndexModel([("user_id", ASCENDING), ("created_at", DESCENDING)], name="user_created_desc"),
         IndexModel([("org_id", ASCENDING), ("user_id", ASCENDING), ("read", ASCENDING)], name="org_user_read"),
-        IndexModel([("dedup_key", ASCENDING)], name="notif_dedup_unique", unique=True, sparse=True),
+        IndexModel(
+            [("org_id", ASCENDING), ("dedup_key", ASCENDING)],
+            name="notif_dedup_unique",
+            unique=True,
+            partialFilterExpression={"dedup_key": {"$type": "string"}},
+        ),
     ],
     "audit_logs": [
         IndexModel([("id", ASCENDING)], name="audit_id_unique", unique=True, sparse=True),
@@ -1200,7 +1205,7 @@ async def decide(kind: Literal["leave", "regularization", "claim"], item_id: str
         await db.users.update_one({"id": item["user_id"], "org_id": oid}, {"$inc": {f"leave_balance.{item['leave_type']}": -item["days"]}})
         await coll.update_one({"id": item_id, "org_id": oid}, {"$set": {"balance_deducted": True}})
     if status == "approved" and kind == "regularization":
-        from services.attendance_service import _compute_metrics, get_org_attendance_bundle, get_org_tz
+        from services.attendance_service import validate_and_prepare_checkout_correction
 
         async def _revert_reg_claim() -> None:
             await coll.update_one(
@@ -1209,111 +1214,32 @@ async def decide(kind: Literal["leave", "regularization", "claim"], item_id: str
             )
 
         settings = await get_settings(oid)
-        _, _, _, pol = await get_org_attendance_bundle(oid)
-        tz = get_org_tz(pol.get("timezone"))
-        d = date.fromisoformat(item["date"])
-        try:
-            pin = datetime.combine(d, datetime.strptime(item["punch_in"], "%H:%M").time(), tz)
-            pout = datetime.combine(d, datetime.strptime(item["punch_out"], "%H:%M").time(), tz)
-        except Exception:
-            await _revert_reg_claim()
-            raise HTTPException(400, "Invalid punch_in or punch_out time format (expected HH:MM)")
-
-        if pout <= pin:
-            # Overnight shift checkout crosses midnight into next calendar day
-            pout = pout + timedelta(days=1)
-
-        dur_hours = (pout - pin).total_seconds() / 3600.0
-        if dur_hours <= 0 or dur_hours > 20.0:
-            await _revert_reg_claim()
-            raise HTTPException(400, "Invalid or ambiguous attendance duration (must be between 0 and 20 hours)")
-
-        pin_utc = pin.astimezone(timezone.utc)
-        pout_utc = pout.astimezone(timezone.utc)
-
-        # Prevent overlapping attendance sessions on adjacent calendar days
-        prev_d = (d - timedelta(days=1)).isoformat()
-        next_d = (d + timedelta(days=1)).isoformat()
-        neighbors = await db.attendance.find(
-            {"org_id": oid, "user_id": item["user_id"], "date": {"$in": [prev_d, next_d]}},
-            NO_ID,
-        ).to_list(5)
-        for nb in neighbors:
-            if nb.get("punch_in") and nb.get("punch_out"):
-                try:
-                    nb_in = datetime.fromisoformat(nb["punch_in"].replace("Z", "+00:00"))
-                    nb_out = datetime.fromisoformat(nb["punch_out"].replace("Z", "+00:00"))
-                    if nb_in.tzinfo is None:
-                        nb_in = nb_in.replace(tzinfo=timezone.utc)
-                    if nb_out.tzinfo is None:
-                        nb_out = nb_out.replace(tzinfo=timezone.utc)
-                    if pin_utc < nb_out and pout_utc > nb_in:
-                        await _revert_reg_claim()
-                        raise HTTPException(409, "Regularised shift overlaps with an existing attendance session")
-                except HTTPException:
-                    raise
-                except Exception:
-                    pass
-
         existing_att = await db.attendance.find_one({"org_id": oid, "user_id": item["user_id"], "date": item["date"]}, NO_ID)
-        original_snapshot = (existing_att or {}).get("original_record") or (
-            {
-                "punch_in": existing_att.get("punch_in"),
-                "punch_out": existing_att.get("punch_out"),
-                "status": existing_att.get("status"),
-                "hours": existing_att.get("hours"),
-            }
-            if existing_att
-            else None
-        )
-        sessions = [{
-            "in": pin_utc.isoformat(),
-            "out": pout_utc.isoformat(),
-            "source": "regularization",
-            "out_source": "regularization_approved",
-        }]
-        shift_snap = (existing_att or {}).get("shift_snapshot")
-        work_h, break_h, ot_h, gross_h, ded_break_h = _compute_metrics(sessions, (existing_att or {}).get("policy_snapshot") or pol, shift_snap)
-        new_status = "on_duty" if item.get("kind") == "official_external_duty" else status_for(pin, False, settings)
-        hist_entry = {
-            "action": "regularization_approved",
-            "actor_id": user["id"],
-            "actor_name": user.get("name"),
-            "actor_role": user.get("role"),
-            "reason": item.get("reason", ""),
-            "remarks": body.comment or "",
-            "at": now_iso,
-        }
-        att_set: dict[str, Any] = {
-            "org_id": oid,
-            "punch_in": pin_utc.isoformat(),
-            "punch_out": pout_utc.isoformat(),
-            "sessions": sessions,
-            "hours": work_h,
-            "gross_hours": gross_h,
-            "break_hours": break_h,
-            "deducted_break_hours": ded_break_h,
-            "overtime_hours": ot_h,
-            "status": new_status,
-            "regularized": True,
-            "regularized_by": user["id"],
-            "regularized_at": now_iso,
-            "regularization_reason": item.get("reason", ""),
-            "auto_closed": False,
-            "checkout_source": "regularization_approved",
-            "verification_status": "verified",
-            "missed_checkout": False,
-            "missed_checkout_resolved": True,
-            "missed_checkout_resolved_at": now_iso,
-            "missed_checkout_reviewed_by": user["id"],
-        }
-        if original_snapshot is not None:
-            att_set["original_record"] = original_snapshot
+        try:
+            prepared = await validate_and_prepare_checkout_correction(
+                oid=oid,
+                user_id=item["user_id"],
+                target_date=item["date"],
+                punch_in_hhmm=item["punch_in"],
+                punch_out_hhmm=item["punch_out"],
+                existing_att=existing_att,
+                actor=user,
+                source_tag="regularization_approved",
+                reason=item.get("reason", ""),
+                remarks=body.comment or "",
+                allow_override_genuine_checkout=(user.get("role") in ("hr_admin", "org_admin")),
+            )
+        except HTTPException:
+            await _revert_reg_claim()
+            raise
+
+        new_status = "on_duty" if item.get("kind") == "official_external_duty" else status_for(prepared["pin_local"], False, settings)
+        att_set = {**prepared["att_set"], "status": new_status}
         await db.attendance.update_one(
             {"user_id": item["user_id"], "date": item["date"]},
             {
                 "$set": att_set,
-                "$push": {"approval_history": hist_entry},
+                "$push": {"approval_history": prepared["hist_entry"]},
                 "$setOnInsert": {"id": new_id(), "mode": "on_duty" if item.get("kind") == "official_external_duty" else "office"},
             },
             upsert=True,

@@ -64,7 +64,7 @@ class Stage5C1BMissedCheckoutHardeningTests(unittest.IsolatedAsyncioTestCase):
                 "name": "New College",
                 "status": "active",
                 "timezone": "Asia/Kolkata",
-                "attendance_policy": {"shift_start": "09:00", "shift_end": "17:00"},
+                "attendance_policy": {"policy_version": 2, "shift_start": "09:00", "shift_end": "17:00"},
             },
             {
                 "id": "org-legacy",
@@ -82,7 +82,7 @@ class Stage5C1BMissedCheckoutHardeningTests(unittest.IsolatedAsyncioTestCase):
                 "name": "Dubai Campus",
                 "status": "active",
                 "timezone": "Asia/Dubai",
-                "attendance_policy": {"shift_start": "09:00", "shift_end": "17:00"},
+                "attendance_policy": {"policy_version": 2, "shift_start": "09:00", "shift_end": "17:00"},
             },
             {
                 "id": "org-susp",
@@ -279,7 +279,7 @@ class Stage5C1BMissedCheckoutHardeningTests(unittest.IsolatedAsyncioTestCase):
         # Interrupted recovery: reset 250 records to unprocessed and verify next run picks up exact 250
         await self.mock_db.attendance.update_many(
             {"id": {"$in": [f"att-bulk-{i}" for i in range(250)]}},
-            {"$set": {"missed_checkout_processed_at": None}},
+            {"$set": {"missed_checkout": False, "missed_checkout_processed_at": None}},
         )
         with patch.object(att, "now_utc", return_value=now_t), patch.object(att, "_send_missed_checkout_inapp_notification", return_value=(True, "created")):
             res_recov = await att.process_missed_checkouts(org_id="org-new", batch_size=500)

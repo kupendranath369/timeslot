@@ -141,7 +141,11 @@ async def register_organisation(body: OrgRegisterIn, sa: dict = Depends(require_
             "status": "trial",
         },
         "attendance_methods": dict(DEFAULT_ATTENDANCE_METHODS),
-        "attendance_policy": dict(DEFAULT_ATTENDANCE_POLICY),
+        "attendance_policy": {
+            **dict(DEFAULT_ATTENDANCE_POLICY),
+            "policy_version": 2,
+            "missed_checkout_grace_minutes": 60,
+        },
         "biometric_api_key": biometric_api_key,
         "admin_contact": {
             "name": body.admin_name.strip(),

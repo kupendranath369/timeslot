@@ -53,6 +53,8 @@ async def _main(
     skip_audit_sweep: bool,
     batch_size: int = 500,
     interval_minutes: int | None = None,
+    max_age_days: int = 3,
+    require_activation: bool | None = None,
 ) -> int:
     t0 = time.perf_counter()
     missed_res = await process_missed_checkouts(
@@ -60,11 +62,19 @@ async def _main(
         dry_run=dry_run,
         actor_id="system_cron_scheduler",
         batch_size=batch_size,
+        max_age_days=max_age_days,
+        require_activation=require_activation,
     )
     audit_res = (
         {"skipped": True}
         if skip_audit_sweep
-        else await sweep_pending_attendance_audits(org_id=org_id, min_age_seconds=min_audit_age_sec, dry_run=dry_run)
+        else await sweep_pending_attendance_audits(
+            org_id=org_id,
+            min_age_seconds=min_audit_age_sec,
+            dry_run=dry_run,
+            max_age_days=max_age_days,
+            require_activation=require_activation,
+        )
     )
     dur_ms = int((time.perf_counter() - t0) * 1000)
     processed, failures, audits = _extract_aggregate_counts(missed_res, audit_res)
@@ -100,10 +110,12 @@ def main() -> None:
     parser.add_argument("--skip-audit-sweep", action="store_true", help="Skip pending attendance audit outbox recovery")
     parser.add_argument("--batch-size", type=int, default=500, help="Cursor pagination batch size (default 500)")
     parser.add_argument("--interval-minutes", type=int, default=None, choices=[15, 30, 60, 120], help="Configured cron interval in minutes (15, 30, 60, or 120)")
+    parser.add_argument("--max-age-days", type=int, default=3, help="Maximum historical lookback in days (default 3)")
+    parser.add_argument("--require-activation", action="store_true", default=None, help="Require institution-specific missed_checkout_activated_at timestamp")
     args = parser.parse_args()
     t0 = time.perf_counter()
     try:
-        raise SystemExit(asyncio.run(_main(args.org_id, args.dry_run, args.min_audit_age_sec, args.skip_audit_sweep, args.batch_size, args.interval_minutes)))
+        raise SystemExit(asyncio.run(_main(args.org_id, args.dry_run, args.min_audit_age_sec, args.skip_audit_sweep, args.batch_size, args.interval_minutes, args.max_age_days, args.require_activation)))
     except SystemExit:
         raise
     except Exception as exc:
@@ -121,16 +133,17 @@ def main() -> None:
                 )
             except Exception:
                 pass
-        try:
-            from backup_db import send_failure_alert
-            send_failure_alert(
-                "[Clock-In] Missed-Checkout Scheduler FAILED",
-                f"Error code: {err_code}",
-                alert_type="missed_checkout_scheduler",
-                error_code=err_code,
-            )
-        except Exception:
-            pass
+        if not args.dry_run:
+            try:
+                from backup_db import send_failure_alert
+                send_failure_alert(
+                    "[Clock-In] Missed-Checkout Scheduler FAILED",
+                    f"Error code: {err_code}",
+                    alert_type="missed_checkout_scheduler",
+                    error_code=err_code,
+                )
+            except Exception:
+                pass
         print(f"SCHEDULER FAILED: {err_code}", file=sys.stderr)
         raise SystemExit(1)
 
