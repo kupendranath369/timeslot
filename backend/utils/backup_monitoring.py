@@ -19,6 +19,7 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -75,9 +76,22 @@ ALLOWLISTED_ERROR_CODES = frozenset({
     "InvalidConfig",
     "AlertNotConfigured",
     "AlertHttpError",
+    "AlertRateLimited",
     "AlertTransportError",
+    "CheckpointMissing",
+    "CheckpointCorrupt",
     "UnhandledError",
 })
+
+_ALERT_DEDUP_LOCK = threading.Lock()
+DEFAULT_ALERT_COOLDOWN_MINUTES = 60
+ALERT_INFLIGHT_LEASE_SECONDS = 45
+
+_BACKUP_KIND_TO_ALERT_TYPE = {
+    "database": "database_backup",
+    "storage": "storage_backup",
+    "journal": "incremental_journal",
+}
 
 _CACHE: dict[str, Any] = {"fetched_at": 0.0, "checked_at": None, "data": None}
 
@@ -510,6 +524,10 @@ def publish_backup_status_detailed(
 
         active_store.put_json(key, doc)
         logger.info("Backup monitoring publication successful (kind=%s, key=%s)", kind, key)
+        if success:
+            mapped_alert_type = _BACKUP_KIND_TO_ALERT_TYPE.get(kind)
+            if mapped_alert_type:
+                clear_alert_cooldown(mapped_alert_type, store=active_store)
         return {
             "monitoring_configured": True,
             "monitoring_status_published": True,
@@ -773,6 +791,8 @@ def publish_scheduler_status(
             }
 
         active_store.put_json(key, doc)
+        if success:
+            clear_alert_cooldown("missed_checkout_scheduler", store=active_store)
         return {
             "monitoring_configured": True,
             "monitoring_status_published": True,
@@ -887,6 +907,203 @@ def evaluate_scheduler_health(
         base["reason"] = "corrupt_manifest"
 
     return base
+
+
+def get_alert_cooldown_minutes(override: Optional[int] = None) -> int:
+    """Resolve operational alert deduplication cooldown in minutes (default 60)."""
+    if override is not None:
+        return max(0, int(override))
+    raw = (os.environ.get("ALERT_COOLDOWN_MINUTES") or "").strip()
+    if not raw:
+        return DEFAULT_ALERT_COOLDOWN_MINUTES
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return DEFAULT_ALERT_COOLDOWN_MINUTES
+
+
+def _normalize_alert_type(alert_type: str) -> str:
+    return re.sub(r"[^a-z0-9_]", "", str(alert_type or "system").lower())[:40] or "system"
+
+
+def build_alert_idempotency_key(
+    alert_type: str,
+    error_code: Any,
+    *,
+    now: Optional[datetime] = None,
+    cooldown_minutes: Optional[int] = None,
+) -> str:
+    """
+    Build a deterministic Resend Idempotency-Key stable across retries and concurrent
+    workers within the same cooldown window for a given (alert_type, error_code).
+    """
+    ref = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    cd = get_alert_cooldown_minutes(cooldown_minutes)
+    window_sec = max(60, cd * 60)
+    bucket = int(ref.timestamp()) // window_sec
+    safe_type = _normalize_alert_type(alert_type)
+    safe_code = sanitize_allowlisted_error_code(error_code)
+    return f"clockin-alert-{safe_type}-{safe_code}-{bucket}"[:200]
+
+
+def acquire_alert_dispatch_slot(
+    alert_type: str,
+    error_code: Any,
+    *,
+    cooldown_minutes: Optional[int] = None,
+    store: Optional[Any] = None,
+    now: Optional[datetime] = None,
+) -> tuple[bool, str]:
+    """
+    Check persistent R2 alert deduplication state (`status/alert_submission.json`)
+    and claim a short in-flight lease before dispatching an operational alert.
+    - Separate alert types and error codes never suppress one another.
+    - Failed submissions do NOT activate cooldown (only confirmed submissions do).
+    - If R2 monitoring is unconfigured or unavailable, fails open so critical alerts
+      are still attempted safely (with deterministic Idempotency-Key protection).
+    """
+    cd_min = get_alert_cooldown_minutes(cooldown_minutes)
+    if cd_min <= 0:
+        return True, "cooldown_disabled"
+
+    ref = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    safe_type = _normalize_alert_type(alert_type)
+    safe_code = sanitize_allowlisted_error_code(error_code)
+    dedup_key = f"{safe_type}:{safe_code}"
+    key = STATUS_KEYS["alert_submission"]
+
+    with _ALERT_DEDUP_LOCK:
+        active_store = store if store is not None else get_default_monitor_store()
+        if active_store is None:
+            return True, "store_unconfigured"
+        try:
+            existing, status = active_store.get_json(key)
+            if status in ("unavailable", "corrupt"):
+                return True, "store_unavailable"
+            doc: dict[str, Any] = dict(existing) if (status == "ok" and isinstance(existing, dict)) else {}
+            dedup = dict(doc.get("dedup_state") or {}) if isinstance(doc.get("dedup_state"), dict) else {}
+            entry = dedup.get(dedup_key) if isinstance(dedup.get(dedup_key), dict) else {}
+
+            last_sub = entry.get("last_submitted_at")
+            if isinstance(last_sub, str) and last_sub:
+                try:
+                    last_dt = datetime.fromisoformat(last_sub.replace("Z", "+00:00"))
+                    if last_dt.tzinfo is None:
+                        last_dt = last_dt.replace(tzinfo=timezone.utc)
+                    if (ref - last_dt) < timedelta(minutes=cd_min):
+                        return False, "cooldown_active"
+                except Exception:
+                    pass
+
+            inflight = entry.get("inflight_until")
+            if isinstance(inflight, str) and inflight:
+                try:
+                    inf_dt = datetime.fromisoformat(inflight.replace("Z", "+00:00"))
+                    if inf_dt.tzinfo is None:
+                        inf_dt = inf_dt.replace(tzinfo=timezone.utc)
+                    if ref < inf_dt:
+                        return False, "inflight_duplicate"
+                except Exception:
+                    pass
+
+            new_entry = dict(entry)
+            new_entry["inflight_until"] = (ref + timedelta(seconds=ALERT_INFLIGHT_LEASE_SECONDS)).isoformat()
+            dedup[dedup_key] = new_entry
+            doc["schema_version"] = 1
+            doc["kind"] = "alert_submission"
+            doc["dedup_state"] = dedup
+            active_store.put_json(key, doc)
+            return True, "acquired"
+        except Exception as exc:
+            logger.warning(
+                "Alert dedup store unavailable; proceeding fail-open (error_code=%s)",
+                sanitize_allowlisted_error_code(exc),
+            )
+            return True, "store_unavailable"
+
+
+def finalize_alert_dispatch_slot(
+    alert_type: str,
+    error_code: Any,
+    *,
+    submitted: bool,
+    store: Optional[Any] = None,
+    now: Optional[datetime] = None,
+) -> None:
+    """
+    Release in-flight lease and record cooldown timestamp ONLY when the provider
+    accepted the alert submission (`submitted=True`). Non-fatal on R2 errors.
+    """
+    ref = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    safe_type = _normalize_alert_type(alert_type)
+    safe_code = sanitize_allowlisted_error_code(error_code)
+    dedup_key = f"{safe_type}:{safe_code}"
+    key = STATUS_KEYS["alert_submission"]
+
+    with _ALERT_DEDUP_LOCK:
+        active_store = store if store is not None else get_default_monitor_store()
+        if active_store is None:
+            return
+        try:
+            existing, status = active_store.get_json(key)
+            if status in ("unavailable", "corrupt"):
+                return
+            doc: dict[str, Any] = dict(existing) if (status == "ok" and isinstance(existing, dict)) else {}
+            dedup = dict(doc.get("dedup_state") or {}) if isinstance(doc.get("dedup_state"), dict) else {}
+            entry = dict(dedup.get(dedup_key) or {}) if isinstance(dedup.get(dedup_key), dict) else {}
+            entry.pop("inflight_until", None)
+            if submitted:
+                entry["last_submitted_at"] = ref.isoformat()
+            if entry:
+                dedup[dedup_key] = entry
+            else:
+                dedup.pop(dedup_key, None)
+            doc["schema_version"] = 1
+            doc["kind"] = "alert_submission"
+            doc["dedup_state"] = dedup
+            active_store.put_json(key, doc)
+        except Exception as exc:
+            logger.warning(
+                "Alert dedup finalize failed (non-fatal, error_code=%s)",
+                sanitize_allowlisted_error_code(exc),
+            )
+
+
+def clear_alert_cooldown(
+    alert_type: str,
+    *,
+    store: Optional[Any] = None,
+) -> None:
+    """
+    Clear deduplication suppression entries for `alert_type` after a successful
+    recovery run so any subsequent new failure alerts immediately. Non-fatal.
+    """
+    safe_type = _normalize_alert_type(alert_type)
+    prefix = f"{safe_type}:"
+    key = STATUS_KEYS["alert_submission"]
+
+    with _ALERT_DEDUP_LOCK:
+        active_store = store if store is not None else get_default_monitor_store()
+        if active_store is None:
+            return
+        try:
+            existing, status = active_store.get_json(key)
+            if status != "ok" or not isinstance(existing, dict):
+                return
+            dedup = existing.get("dedup_state")
+            if not isinstance(dedup, dict):
+                return
+            filtered = {k: v for k, v in dedup.items() if not str(k).startswith(prefix)}
+            if len(filtered) == len(dedup):
+                return
+            doc = dict(existing)
+            doc["dedup_state"] = filtered
+            active_store.put_json(key, doc)
+        except Exception as exc:
+            logger.warning(
+                "Alert cooldown clear failed (non-fatal, error_code=%s)",
+                sanitize_allowlisted_error_code(exc),
+            )
 
 
 def publish_alert_submission_status(

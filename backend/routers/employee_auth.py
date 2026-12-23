@@ -143,7 +143,12 @@ async def _dispatch_institutional_email(
                 raise RuntimeError(f"Resend HTTP {resp.status_code}: {resp.text[:200]}")
             delivered_via = "https_resend"
         except Exception as exc:
-            logger.error("HTTPS Resend dispatch failed for %s: %s", _mask_email(to_email), exc)
+            logger.error("HTTPS Resend dispatch failed for %s: %s", _mask_email(to_email), type(exc).__name__)
+            try:
+                from utils.monitoring import record_email_failure
+                record_email_failure()
+            except Exception:
+                pass
             if is_prod:
                 raise HTTPException(503, "Email delivery service is temporarily unavailable. Please try again shortly.")
             delivered_via = "https_fallback_outbox"
@@ -173,7 +178,12 @@ async def _dispatch_institutional_email(
                     s.send_message(msg)
             delivered_via = "smtp"
         except Exception as exc:
-            logger.error("SMTP dispatch failed for %s: %s", _mask_email(to_email), exc)
+            logger.error("SMTP dispatch failed for %s: %s", _mask_email(to_email), type(exc).__name__)
+            try:
+                from utils.monitoring import record_email_failure
+                record_email_failure()
+            except Exception:
+                pass
             if is_prod:
                 raise HTTPException(503, "Email delivery service is temporarily unavailable. Please try again shortly.")
             delivered_via = "smtp_fallback_outbox"

@@ -485,10 +485,20 @@ def run_checkpointed_export(
             fallback_triggered = True
             since_iso = (now_dt - timedelta(hours=max(1, fallback_hours))).isoformat()
             if alert_fn is not None:
-                alert_fn(
-                    "[Clock-In] Incremental Journal Checkpoint Missing/Corrupt — Safe Fallback Activated",
-                    f"Checkpoint status={cp_status}. Exporting safe {fallback_hours}h lookback from {since_iso} to {effective_until}.",
-                )
+                cp_code = "CheckpointCorrupt" if str(cp_status).lower() == "corrupt" else "CheckpointMissing"
+                try:
+                    alert_fn(
+                        "[Clock-In] Incremental Journal Checkpoint Fallback Activated",
+                        f"Error code: {cp_code}",
+                        alert_type="incremental_journal",
+                        error_code=cp_code,
+                    )
+                except TypeError:
+                    # Support simple 2-arg mock alert_fn callables in unit tests
+                    alert_fn(
+                        "[Clock-In] Incremental Journal Checkpoint Fallback Activated",
+                        f"Error code: {cp_code}",
+                    )
 
     res = export_journal(mongo_url, db_name, since_iso, output_dir, until_iso=effective_until)
     jp = Path(res["journal_path"])
@@ -907,10 +917,17 @@ def main() -> None:
                 pass
         try:
             from backup_db import send_failure_alert
-            send_failure_alert("[Clock-In] Incremental Journal Export FAILED", f"{type(exc).__name__}: {exc}")
+            from utils.backup_monitoring import sanitize_allowlisted_error_code
+            err_code = sanitize_allowlisted_error_code(exc)
+            send_failure_alert(
+                "[Clock-In] Incremental Journal Export FAILED",
+                f"Error code: {err_code}",
+                alert_type="incremental_journal",
+                error_code=err_code,
+            )
         except Exception:
             pass
-        print(f"JOURNAL FAILED: {type(exc).__name__}: {exc}", file=sys.stderr)
+        print(f"JOURNAL FAILED: {type(exc).__name__}", file=sys.stderr)
         raise SystemExit(1)
 
 

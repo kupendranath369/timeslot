@@ -112,6 +112,7 @@ def main() -> None:
                 "[Clock-In] Missed-Checkout Scheduler FAILED",
                 f"Error code: {err_code}",
                 alert_type="missed_checkout_scheduler",
+                error_code=err_code,
             )
         except Exception:
             pass
