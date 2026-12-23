@@ -165,7 +165,7 @@ class Stage4PrivateStorageBackupTests(unittest.TestCase):
             self.assertEqual(snap["storage"]["status"], "Healthy")
             self.assertEqual(snap["storage"]["file_count"], 2)
 
-    # 2. Empty storage handling (0 objects in clockin-prod-private)
+    # 2. Empty storage handling (0 objects in clockin-prod-private -> fail-safe, no empty upload, no pruning, honest monitoring)
     def test_02_empty_storage_handling(self) -> None:
         src_transport = InMemoryS3Transport()
         bak_transport = InMemoryS3Transport()
@@ -183,9 +183,17 @@ class Stage4PrivateStorageBackupTests(unittest.TestCase):
             ):
                 bs.main()
             out = json.loads(buf.getvalue())
+            self.assertEqual(out["status"], "empty_source")
+            self.assertTrue(out["empty_source"])
             self.assertEqual(out["file_count"], 0)
-            self.assertTrue(out["remote_content_verified"])
-            self.assertTrue(out["uploaded_to_r2"])
+            self.assertFalse(out["uploaded_to_r2"])
+            self.assertFalse(out["remote_content_verified"])
+            self.assertEqual(out["pruned_old_objects"], 0)
+            self.assertEqual(len(bak_transport.objects), 0)
+
+            snap = get_cached_backup_monitoring_snapshot(store=LocalMonitorStore(mon_dir))
+            self.assertNotEqual(snap["storage"]["status"], "Healthy")
+            self.assertEqual(snap["storage"]["last_failed_backup"]["error_code"], "EmptySourceStorage")
 
     # 3. Missing credentials (source R2 creds and missing encryption key)
     def test_03_missing_credentials_fail_closed(self) -> None:
@@ -295,6 +303,289 @@ class Stage4PrivateStorageBackupTests(unittest.TestCase):
                 else:
                     self.assertTrue(out["duplicate_skipped"])
                     self.assertTrue(out["remote_content_verified"])
+
+    # 8. Empty source with existing historical backups (must preserve all backups & prior last_successful_backup)
+    def test_08_empty_source_preserves_historical_backups_and_prior_monitoring(self) -> None:
+        src_transport = InMemoryS3Transport()
+        bak_transport = InMemoryS3Transport()
+        old_dt = datetime.now(timezone.utc) - timedelta(days=45)
+        old_key = "file_backups/clockin_files_20250101T000000_000000Z_old001.tar.gz.enc"
+        recent_key = "file_backups/clockin_files_20261222T000000_000000Z_new001.tar.gz.enc"
+        bak_transport.objects[("clockin-db-backups", old_key)] = {
+            "Body": b"historical-old", "ContentType": "application/octet-stream", "LastModified": old_dt,
+        }
+        bak_transport.objects[("clockin-db-backups", recent_key)] = {
+            "Body": b"historical-recent", "ContentType": "application/octet-stream", "LastModified": datetime.now(timezone.utc),
+        }
+        real_r2 = make_real_r2_client(bak_transport)
+
+        with tempfile.TemporaryDirectory() as td:
+            mon_dir = Path(td) / "monitor"
+            # Seed a prior Healthy storage backup status
+            from utils.backup_monitoring import publish_backup_status_detailed
+            publish_backup_status_detailed(
+                "storage",
+                success=True,
+                duration_ms=120,
+                size_bytes=2048,
+                file_count=5,
+                encrypted=True,
+                uploaded_to_r2=True,
+                verified_in_r2=True,
+                store=LocalMonitorStore(mon_dir),
+            )
+
+            buf = io.StringIO()
+            with (
+                patch.dict(os.environ, {"BACKUP_ENCRYPTION_KEY": self.test_key, "BACKUP_MONITOR_LOCAL_DIR": str(mon_dir)}, clear=False),
+                patch("backup_storage._build_r2_source_client", return_value=(src_transport, "clockin-prod-private")),
+                patch("backup_db.BackupR2Client", return_value=real_r2),
+                patch("sys.argv", ["backup_storage.py", "--source", "r2", "--upload-r2", "--retention-days", "30"]),
+                redirect_stdout(buf),
+            ):
+                bs.main()
+
+            out = json.loads(buf.getvalue())
+            self.assertEqual(out["status"], "empty_source")
+            self.assertEqual(out["pruned_old_objects"], 0)
+            self.assertFalse(out["uploaded_to_r2"])
+            # Both old (>30d) and recent historical backups MUST remain untouched
+            self.assertIn(("clockin-db-backups", old_key), bak_transport.objects)
+            self.assertIn(("clockin-db-backups", recent_key), bak_transport.objects)
+            self.assertEqual(len(bak_transport.objects), 2)
+
+            # Monitoring preserves prior last_successful_backup and reports Warning + EmptySourceStorage (never Healthy)
+            snap = get_cached_backup_monitoring_snapshot(store=LocalMonitorStore(mon_dir))
+            self.assertEqual(snap["storage"]["status"], "Warning")
+            self.assertEqual(snap["storage"]["file_count"], 5)
+            self.assertEqual(snap["storage"]["last_failed_backup"]["error_code"], "EmptySourceStorage")
+
+    # 9. Incomplete source listing (truncated pagination) fails closed and preserves all historical backups
+    def test_09_incomplete_source_listing_preserves_backups(self) -> None:
+        class _TruncatedS3:
+            def get_paginator(self, op_name: str):
+                class _Pag:
+                    def paginate(self, *, Bucket: str, Prefix: str = ""):
+                        return [{"IsTruncated": True, "Contents": []}]
+                return _Pag()
+
+        bak_transport = InMemoryS3Transport()
+        old_dt = datetime.now(timezone.utc) - timedelta(days=45)
+        old_key = "file_backups/clockin_files_20250101T000000_000000Z_keep01.tar.gz.enc"
+        bak_transport.objects[("clockin-db-backups", old_key)] = {
+            "Body": b"keep-historical", "ContentType": "application/octet-stream", "LastModified": old_dt,
+        }
+        real_r2 = make_real_r2_client(bak_transport)
+
+        with tempfile.TemporaryDirectory() as td:
+            mon_dir = Path(td) / "monitor"
+            with (
+                patch.dict(os.environ, {"BACKUP_ENCRYPTION_KEY": self.test_key, "BACKUP_MONITOR_LOCAL_DIR": str(mon_dir)}, clear=False),
+                patch("backup_storage._build_r2_source_client", return_value=(_TruncatedS3(), "clockin-prod-private")),
+                patch("backup_db.BackupR2Client", return_value=real_r2),
+                patch("sys.argv", ["backup_storage.py", "--source", "r2", "--upload-r2", "--retention-days", "30"]),
+                self.assertRaises(SystemExit) as cm,
+            ):
+                bs.main()
+            self.assertEqual(cm.exception.code, 1)
+            self.assertIn(("clockin-db-backups", old_key), bak_transport.objects)
+            snap = get_cached_backup_monitoring_snapshot(store=LocalMonitorStore(mon_dir))
+            self.assertEqual(snap["storage"]["status"], "Failed")
+            self.assertEqual(snap["storage"]["last_failed_backup"]["error_code"], "IncompleteSourceListingError")
+
+    # 10. Failed source file download fails closed and preserves all historical backups
+    def test_10_failed_source_file_download_preserves_backups(self) -> None:
+        class _FailingDownloadS3(InMemoryS3Transport):
+            def get_object(self, *, Bucket: str, Key: str) -> dict:
+                raise ConnectionError("Simulated R2 read error mid-download")
+
+        src_transport = _FailingDownloadS3()
+        src_transport.put_object(Bucket="clockin-prod-private", Key="org-alpha/docs/a.pdf", Body=b"PDF_BYTES")
+        bak_transport = InMemoryS3Transport()
+        old_dt = datetime.now(timezone.utc) - timedelta(days=45)
+        old_key = "file_backups/clockin_files_20250101T000000_000000Z_keep02.tar.gz.enc"
+        bak_transport.objects[("clockin-db-backups", old_key)] = {
+            "Body": b"keep-historical", "ContentType": "application/octet-stream", "LastModified": old_dt,
+        }
+        real_r2 = make_real_r2_client(bak_transport)
+
+        with tempfile.TemporaryDirectory() as td:
+            mon_dir = Path(td) / "monitor"
+            with (
+                patch.dict(os.environ, {"BACKUP_ENCRYPTION_KEY": self.test_key, "BACKUP_MONITOR_LOCAL_DIR": str(mon_dir)}, clear=False),
+                patch("backup_storage._build_r2_source_client", return_value=(src_transport, "clockin-prod-private")),
+                patch("backup_db.BackupR2Client", return_value=real_r2),
+                patch("sys.argv", ["backup_storage.py", "--source", "r2", "--upload-r2", "--retention-days", "30"]),
+                self.assertRaises(SystemExit) as cm,
+            ):
+                bs.main()
+            self.assertEqual(cm.exception.code, 1)
+            self.assertIn(("clockin-db-backups", old_key), bak_transport.objects)
+            snap = get_cached_backup_monitoring_snapshot(store=LocalMonitorStore(mon_dir))
+            self.assertEqual(snap["storage"]["status"], "Failed")
+
+    # 11. Script-created temporary directories are automatically cleaned up on BOTH success and failure
+    def test_11_temp_directory_cleanup_on_success_and_failure(self) -> None:
+        created_dirs: list[Path] = []
+        real_mkdtemp = tempfile.mkdtemp
+
+        def _tracking_mkdtemp(*args, **kwargs):
+            d = real_mkdtemp(*args, **kwargs)
+            created_dirs.append(Path(d))
+            return d
+
+        src_transport = InMemoryS3Transport()
+        src_transport.put_object(Bucket="clockin-prod-private", Key="org-alpha/a.pdf", Body=b"DOC_DATA")
+        bak_ok = InMemoryS3Transport()
+        bak_corrupt = InMemoryS3Transport(corrupt_get_suffix=".tar.gz.enc")
+
+        with tempfile.TemporaryDirectory() as td:
+            mon_dir = Path(td) / "monitor"
+            env = {"BACKUP_ENCRYPTION_KEY": self.test_key, "BACKUP_MONITOR_LOCAL_DIR": str(mon_dir)}
+
+            # Success case
+            with (
+                patch.dict(os.environ, env, clear=False),
+                patch("backup_storage.tempfile.mkdtemp", side_effect=_tracking_mkdtemp),
+                patch("backup_storage._build_r2_source_client", return_value=(src_transport, "clockin-prod-private")),
+                patch("backup_db.BackupR2Client", return_value=make_real_r2_client(bak_ok)),
+                patch("sys.argv", ["backup_storage.py", "--source", "r2", "--upload-r2"]),
+                redirect_stdout(io.StringIO()),
+            ):
+                bs.main()
+            self.assertEqual(len(created_dirs), 1)
+            self.assertFalse(created_dirs[0].exists(), "Temp dir must be removed after successful run")
+
+            # Failure case (corrupt upload -> SystemExit(1))
+            with (
+                patch.dict(os.environ, env, clear=False),
+                patch("backup_storage.tempfile.mkdtemp", side_effect=_tracking_mkdtemp),
+                patch("backup_storage._build_r2_source_client", return_value=(src_transport, "clockin-prod-private")),
+                patch("backup_db.BackupR2Client", return_value=make_real_r2_client(bak_corrupt)),
+                patch("sys.argv", ["backup_storage.py", "--source", "r2", "--upload-r2"]),
+                self.assertRaises(SystemExit),
+            ):
+                bs.main()
+            self.assertEqual(len(created_dirs), 2)
+            self.assertFalse(created_dirs[1].exists(), "Temp dir must be removed after failed run")
+
+    # 12. User-specified --output-dir is NEVER deleted (preserved on both success and failure)
+    def test_12_user_specified_output_directory_preserved(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src_dir = root / "src"
+            user_out = root / "user_out"
+            mon_dir = root / "monitor"
+            src_dir.mkdir()
+            user_out.mkdir()
+            (src_dir / "org-alpha_doc.pdf").write_bytes(b"KEEP_LOCAL_BACKUP")
+            (user_out / "existing_user_file.txt").write_text("do-not-delete", encoding="utf-8")
+
+            env = {"BACKUP_ENCRYPTION_KEY": self.test_key, "BACKUP_MONITOR_LOCAL_DIR": str(mon_dir)}
+
+            # Success run with --output-dir
+            buf = io.StringIO()
+            with (
+                patch.dict(os.environ, env, clear=False),
+                patch("sys.argv", ["backup_storage.py", "--source", "local", "--source-dir", str(src_dir), "--output-dir", str(user_out)]),
+                redirect_stdout(buf),
+            ):
+                bs.main()
+            out = json.loads(buf.getvalue())
+            self.assertTrue(user_out.exists())
+            self.assertTrue((user_out / "existing_user_file.txt").exists())
+            self.assertTrue((user_out / out["archive_filename"]).exists())
+
+            # Failure run with --output-dir (missing source dir) must still preserve user_out
+            with (
+                patch.dict(os.environ, env, clear=False),
+                patch("sys.argv", ["backup_storage.py", "--source", "local", "--source-dir", str(root / "missing_dir"), "--output-dir", str(user_out)]),
+                self.assertRaises(SystemExit),
+            ):
+                bs.main()
+            self.assertTrue(user_out.exists())
+            self.assertTrue((user_out / "existing_user_file.txt").exists())
+
+    # 13. Memory-limit protection fails safely before archive construction and never prunes previous backups
+    def test_13_memory_limit_protection_without_pruning(self) -> None:
+        src_transport = InMemoryS3Transport()
+        src_transport.put_object(Bucket="clockin-prod-private", Key="org-alpha/big1.bin", Body=b"A" * 600)
+        src_transport.put_object(Bucket="clockin-prod-private", Key="org-alpha/big2.bin", Body=b"B" * 600)
+
+        bak_transport = InMemoryS3Transport()
+        old_dt = datetime.now(timezone.utc) - timedelta(days=45)
+        old_key = "file_backups/clockin_files_20250101T000000_000000Z_keep03.tar.gz.enc"
+        bak_transport.objects[("clockin-db-backups", old_key)] = {
+            "Body": b"keep-historical", "ContentType": "application/octet-stream", "LastModified": old_dt,
+        }
+        real_r2 = make_real_r2_client(bak_transport)
+
+        with tempfile.TemporaryDirectory() as td:
+            mon_dir = Path(td) / "monitor"
+            # Limit set to 1000 bytes (cumulative 1200 bytes > 1000 bytes)
+            env = {
+                "BACKUP_ENCRYPTION_KEY": self.test_key,
+                "BACKUP_MONITOR_LOCAL_DIR": str(mon_dir),
+                "STORAGE_BACKUP_MAX_SOURCE_BYTES": "1000",
+            }
+            with (
+                patch.dict(os.environ, env, clear=False),
+                patch("backup_storage._build_r2_source_client", return_value=(src_transport, "clockin-prod-private")),
+                patch("backup_db.BackupR2Client", return_value=real_r2),
+                patch("sys.argv", ["backup_storage.py", "--source", "r2", "--upload-r2", "--retention-days", "30"]),
+                self.assertRaises(SystemExit) as cm,
+            ):
+                bs.main()
+            self.assertEqual(cm.exception.code, 1)
+            # Previous backup MUST NOT be pruned on memory-limit failure
+            self.assertIn(("clockin-db-backups", old_key), bak_transport.objects)
+            self.assertEqual(len(bak_transport.objects), 1)
+            snap = get_cached_backup_monitoring_snapshot(store=LocalMonitorStore(mon_dir))
+            self.assertEqual(snap["storage"]["status"], "Failed")
+            self.assertEqual(snap["storage"]["last_failed_backup"]["error_code"], "StorageBackupSizeLimitExceeded")
+
+    # 14. Retention restricted strictly to file_backups/ prefix; DB backups & hourly journals remain untouched
+    def test_14_retention_prefix_restriction_and_db_journal_isolation(self) -> None:
+        # Unsafe prefixes targeting DB backups or journals MUST be rejected
+        for unsafe in ("", "/", "backups/", "journals/", "status/", "../file_backups/"):
+            with self.assertRaises(ValueError):
+                bs._validate_r2_storage_prefix(unsafe)
+        self.assertEqual(bs._validate_r2_storage_prefix("file_backups"), "file_backups/")
+        self.assertEqual(bs._validate_r2_storage_prefix("file_backups/pilot"), "file_backups/pilot/")
+
+        src_transport = InMemoryS3Transport()
+        src_transport.put_object(Bucket="clockin-prod-private", Key="org-alpha/doc.pdf", Body=b"%PDF-1.4 safe")
+
+        bak_transport = InMemoryS3Transport()
+        very_old = datetime.now(timezone.utc) - timedelta(days=90)
+        db_key = "backups/clockin_db_20250101T000000Z.bson.gz.enc"
+        journal_key = "journals/clockin_journal_20250101T000000Z.json.gz.enc"
+        ckpt_key = "journals/_checkpoint.json"
+        old_file_bkp = "file_backups/clockin_files_20250101T000000_000000Z_old90.tar.gz.enc"
+        for k in (db_key, journal_key, ckpt_key, old_file_bkp):
+            bak_transport.objects[("clockin-db-backups", k)] = {
+                "Body": b"old-data", "ContentType": "application/octet-stream", "LastModified": very_old,
+            }
+        real_r2 = make_real_r2_client(bak_transport)
+
+        with tempfile.TemporaryDirectory() as td:
+            mon_dir = Path(td) / "monitor"
+            buf = io.StringIO()
+            with (
+                patch.dict(os.environ, {"BACKUP_ENCRYPTION_KEY": self.test_key, "BACKUP_MONITOR_LOCAL_DIR": str(mon_dir)}, clear=False),
+                patch("backup_storage._build_r2_source_client", return_value=(src_transport, "clockin-prod-private")),
+                patch("backup_db.BackupR2Client", return_value=real_r2),
+                patch("sys.argv", ["backup_storage.py", "--source", "r2", "--upload-r2", "--retention-days", "30"]),
+                redirect_stdout(buf),
+            ):
+                bs.main()
+            out = json.loads(buf.getvalue())
+            self.assertEqual(out["pruned_old_objects"], 1)
+            # Only the 90-day-old file backup was pruned; DB, journal, and checkpoint MUST remain untouched
+            self.assertNotIn(("clockin-db-backups", old_file_bkp), bak_transport.objects)
+            self.assertIn(("clockin-db-backups", db_key), bak_transport.objects)
+            self.assertIn(("clockin-db-backups", journal_key), bak_transport.objects)
+            self.assertIn(("clockin-db-backups", ckpt_key), bak_transport.objects)
 
 
 if __name__ == "__main__":

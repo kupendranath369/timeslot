@@ -1,11 +1,18 @@
 """
-Clock-In Independent Encrypted File Storage Backup & Restore (Stage 4C.3A / 4C.3B).
+Clock-In Independent Encrypted File Storage Backup & Restore (Stage 4C.3A / 4C.3B / Stage 4).
 
 Because Cloudflare R2 does not support S3 Object Versioning (`PutBucketVersioning` is
 unimplemented), employee documents and profile photographs are backed up independently
 as versioned, Fernet-encrypted `.tar.gz.enc` archives with SHA-256 per-file manifests
 into the dedicated backup bucket (`clockin-db-backups/file_backups/`) or an isolated
 local directory.
+
+Memory Safety (Render Starter — 512 MB RAM):
+Because archive packaging and Fernet encryption occur in memory (peak RAM ~3.3x
+uncompressed source size + ~100 MB Python/boto3 baseline), a conservative default
+maximum source size guard of 100 MiB (`DEFAULT_MAX_SOURCE_BYTES = 100 * 1024 * 1024`)
+is enforced before and during source enumeration. Override via `--max-source-mb` or
+`STORAGE_BACKUP_MAX_SOURCE_MB` only on higher-memory hosts.
 
 Usage (Render Daily Cron Job alongside backup_db.py at 2:00 AM IST = `30 20 * * *` UTC):
     python scripts/backup_storage.py --source r2 --upload-r2 --retention-days 30
@@ -23,6 +30,7 @@ import json
 import logging
 import os
 import secrets
+import shutil
 import sys
 import tarfile
 import tempfile
@@ -42,6 +50,51 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [storage-backup] %(levelname)s %(message)s")
 log = logging.getLogger("clockin.storage_backup")
+
+# Conservative default for 512 MB Render Starter (~3.3x peak RAM during in-memory tar + Fernet).
+DEFAULT_MAX_SOURCE_MB = 100
+DEFAULT_MAX_SOURCE_BYTES = DEFAULT_MAX_SOURCE_MB * 1024 * 1024
+APPROVED_STORAGE_PREFIX = "file_backups/"
+
+
+class StorageBackupSizeLimitExceeded(RuntimeError):
+    """Raised when cumulative source storage size exceeds the configured in-memory safety limit."""
+
+
+class IncompleteSourceListingError(RuntimeError):
+    """Raised when source storage enumeration is truncated, incomplete, or fails mid-read."""
+
+
+def _resolve_max_source_bytes(cli_max_mb: Optional[float] = None) -> int:
+    """Resolve configurable in-memory source size guard in bytes (CLI > env > conservative 100 MiB default)."""
+    if cli_max_mb is not None:
+        if cli_max_mb <= 0:
+            raise ValueError("--max-source-mb must be a positive number")
+        return int(cli_max_mb * 1024 * 1024)
+    raw_bytes = (os.environ.get("STORAGE_BACKUP_MAX_SOURCE_BYTES") or "").strip()
+    if raw_bytes:
+        val = int(raw_bytes)
+        if val <= 0:
+            raise ValueError("STORAGE_BACKUP_MAX_SOURCE_BYTES must be positive")
+        return val
+    raw_mb = (os.environ.get("STORAGE_BACKUP_MAX_SOURCE_MB") or "").strip()
+    if raw_mb:
+        val = float(raw_mb)
+        if val <= 0:
+            raise ValueError("STORAGE_BACKUP_MAX_SOURCE_MB must be positive")
+        return int(val * 1024 * 1024)
+    return DEFAULT_MAX_SOURCE_BYTES
+
+
+def _validate_r2_storage_prefix(raw_prefix: str) -> str:
+    """Restrict private storage backup uploads and retention strictly to the approved `file_backups/` prefix."""
+    cleaned = (raw_prefix or "").strip().strip("/")
+    if not cleaned or ".." in cleaned.split("/"):
+        raise ValueError("Invalid --r2-prefix: must be inside file_backups/")
+    normalized = f"{cleaned}/"
+    if normalized != APPROVED_STORAGE_PREFIX and not normalized.startswith(APPROVED_STORAGE_PREFIX):
+        raise ValueError(f"Unsafe --r2-prefix: must start with '{APPROVED_STORAGE_PREFIX}'")
+    return normalized
 
 
 def _sha256(data: bytes) -> str:
@@ -80,7 +133,35 @@ def _build_r2_source_client():
     return client, bucket
 
 
-def _package_entries(entries: list[tuple[str, bytes]], source_label: str, output_dir: Path) -> dict:
+def _package_entries(
+    entries: list[tuple[str, bytes]],
+    source_label: str,
+    output_dir: Path,
+    *,
+    max_source_bytes: int = DEFAULT_MAX_SOURCE_BYTES,
+) -> dict:
+    total_source_bytes = sum(len(raw) for _, raw in entries)
+    if total_source_bytes > max_source_bytes:
+        raise StorageBackupSizeLimitExceeded(
+            f"Source storage size ({total_source_bytes} bytes) exceeds configured limit ({max_source_bytes} bytes)"
+        )
+
+    if not entries:
+        return {
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "source": source_label,
+            "file_count": 0,
+            "total_source_bytes": 0,
+            "archive_path": None,
+            "manifest_path": None,
+            "archive_filename": None,
+            "archive_size_bytes": 0,
+            "archive_sha256": None,
+            "plaintext_tar_sha256": None,
+            "files": [],
+            "empty_source": True,
+        }
+
     output_dir.mkdir(parents=True, exist_ok=True)
     # Microsecond UTC + random hex suffix prevents accidental same-second backup overwrites
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
@@ -110,35 +191,83 @@ def _package_entries(entries: list[tuple[str, bytes]], source_label: str, output
         "created_at": datetime.now(timezone.utc).isoformat(),
         "source": source_label,
         "file_count": len(file_entries),
+        "total_source_bytes": total_source_bytes,
         "archive_filename": archive_path.name,
         "archive_size_bytes": len(enc_bytes),
         "archive_sha256": _sha256(enc_bytes),
         "plaintext_tar_sha256": _sha256(plain_tar),
         "files": file_entries,
+        "empty_source": False,
     }
     manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     return {"archive_path": str(archive_path), "manifest_path": str(manifest_path), **manifest}
 
 
-def backup_local_storage(source_dir: Path, output_dir: Path) -> dict:
+def backup_local_storage(
+    source_dir: Path,
+    output_dir: Path,
+    *,
+    max_source_bytes: int = DEFAULT_MAX_SOURCE_BYTES,
+) -> dict:
+    if not source_dir.exists() or not source_dir.is_dir():
+        raise FileNotFoundError("Local source directory does not exist or is inaccessible")
     entries: list[tuple[str, bytes]] = []
-    if source_dir.exists():
-        for fp in sorted(source_dir.rglob("*")):
-            if fp.is_file():
-                entries.append((fp.relative_to(source_dir).as_posix(), fp.read_bytes()))
-    return _package_entries(entries, "local", output_dir)
+    cumulative_bytes = 0
+    for fp in sorted(source_dir.rglob("*")):
+        if fp.is_file():
+            file_size = fp.stat().st_size
+            if cumulative_bytes + file_size > max_source_bytes:
+                raise StorageBackupSizeLimitExceeded(
+                    f"Cumulative local source size exceeds configured limit ({max_source_bytes} bytes)"
+                )
+            raw = fp.read_bytes()
+            if cumulative_bytes + len(raw) > max_source_bytes:
+                raise StorageBackupSizeLimitExceeded(
+                    f"Cumulative local source size exceeds configured limit ({max_source_bytes} bytes)"
+                )
+            cumulative_bytes += len(raw)
+            entries.append((fp.relative_to(source_dir).as_posix(), raw))
+    return _package_entries(entries, "local", output_dir, max_source_bytes=max_source_bytes)
 
 
-def backup_r2_storage(output_dir: Path) -> dict:
+def backup_r2_storage(
+    output_dir: Path,
+    *,
+    max_source_bytes: int = DEFAULT_MAX_SOURCE_BYTES,
+) -> dict:
     s3, bucket = _build_r2_source_client()
     entries: list[tuple[str, bytes]] = []
+    cumulative_bytes = 0
+    last_page_truncated = False
     paginator = s3.get_paginator("list_objects_v2")
     for page in paginator.paginate(Bucket=bucket):
+        if not isinstance(page, dict):
+            raise IncompleteSourceListingError("Malformed source storage listing page")
+        is_truncated = bool(page.get("IsTruncated", False))
+        if is_truncated and not page.get("NextContinuationToken"):
+            raise IncompleteSourceListingError(
+                "Source storage listing truncated without NextContinuationToken"
+            )
+        last_page_truncated = is_truncated
         for obj in page.get("Contents") or []:
             key = obj["Key"]
+            reported_size = obj.get("Size")
+            if reported_size is not None and (cumulative_bytes + int(reported_size)) > max_source_bytes:
+                raise StorageBackupSizeLimitExceeded(
+                    f"Cumulative R2 source size exceeds configured limit ({max_source_bytes} bytes)"
+                )
             body = s3.get_object(Bucket=bucket, Key=key)["Body"].read()
+            if reported_size is not None and len(body) != int(reported_size):
+                raise IncompleteSourceListingError("Incomplete source object download: byte length mismatch")
+            if cumulative_bytes + len(body) > max_source_bytes:
+                raise StorageBackupSizeLimitExceeded(
+                    f"Cumulative R2 source size exceeds configured limit ({max_source_bytes} bytes)"
+                )
+            cumulative_bytes += len(body)
             entries.append((key, body))
-    return _package_entries(entries, f"r2:{bucket}", output_dir)
+    if last_page_truncated:
+        raise IncompleteSourceListingError("Source storage listing ended while still truncated")
+    return _package_entries(entries, f"r2:{bucket}", output_dir, max_source_bytes=max_source_bytes)
 
 
 def _r2_key_exists(r2: Any, key: str) -> bool:
@@ -286,15 +415,26 @@ def main() -> None:
     parser.add_argument("--source-dir", default=None)
     parser.add_argument("--output-dir", default=None)
     parser.add_argument("--upload-r2", action="store_true", help="Upload encrypted archive + manifest to dedicated BACKUP_S3_BUCKET")
-    parser.add_argument("--r2-prefix", default="file_backups/", help="Prefix inside BACKUP_S3_BUCKET")
+    parser.add_argument("--r2-prefix", default=APPROVED_STORAGE_PREFIX, help="Prefix inside BACKUP_S3_BUCKET (restricted to file_backups/)")
     parser.add_argument("--retention-days", type=int, default=30, help="Retention days when pruning old archives in R2")
     parser.add_argument("--skip-duplicate", action="store_true", help="Skip R2 upload when archive content SHA-256 matches latest remote backup")
+    parser.add_argument(
+        "--max-source-mb",
+        type=float,
+        default=None,
+        help=(
+            f"Maximum cumulative source size in MiB before failing safely "
+            f"(default: {DEFAULT_MAX_SOURCE_MB} MiB conservative guard for 512 MB Render Starter; "
+            f"also configurable via STORAGE_BACKUP_MAX_SOURCE_MB)"
+        ),
+    )
     parser.add_argument("--restore-archive", default=None)
     parser.add_argument("--restore-manifest", default=None)
     parser.add_argument("--restore-dir", default=None)
     parser.add_argument("--org-id", default=None, help="Optional organisation ID filter for isolated restoration")
     args = parser.parse_args()
     t0 = time.perf_counter()
+    created_temp_dir: Optional[Path] = None
 
     try:
         if args.restore_archive:
@@ -314,20 +454,67 @@ def main() -> None:
 
         from utils.backup_monitoring import publish_backup_status_detailed
 
-        out_dir = Path(args.output_dir) if args.output_dir else Path(tempfile.mkdtemp(prefix="clockin_file_bkp_"))
+        max_source_bytes = _resolve_max_source_bytes(args.max_source_mb)
+        prefix = _validate_r2_storage_prefix(args.r2_prefix) if args.upload_r2 else APPROVED_STORAGE_PREFIX
+
+        if args.output_dir:
+            out_dir = Path(args.output_dir)
+        else:
+            created_temp_dir = Path(tempfile.mkdtemp(prefix="clockin_file_bkp_"))
+            out_dir = created_temp_dir
+
         if args.source == "r2":
-            res = backup_r2_storage(out_dir)
+            res = backup_r2_storage(out_dir, max_source_bytes=max_source_bytes)
         else:
             if not args.source_dir:
                 raise SystemExit("--source-dir is required when --source local")
-            res = backup_local_storage(Path(args.source_dir), out_dir)
+            res = backup_local_storage(Path(args.source_dir), out_dir, max_source_bytes=max_source_bytes)
+
+        # Empty source protection: NEVER upload empty archive, NEVER prune prior valid backups,
+        # and NEVER publish a misleading Healthy/success=True backup status.
+        if res.get("file_count", 0) == 0:
+            log.warning(
+                "Source storage is empty (0 files); skipping R2 upload and retention pruning to preserve existing backups"
+            )
+            dur_ms = int((time.perf_counter() - t0) * 1000)
+            mon_res = publish_backup_status_detailed(
+                "storage",
+                success=False,
+                duration_ms=dur_ms,
+                size_bytes=0,
+                file_count=0,
+                encrypted=False,
+                uploaded_to_r2=False,
+                verified_in_r2=False,
+                retention_days=args.retention_days,
+                error_code="EmptySourceStorage",
+            )
+            safe_out = {
+                "status": "empty_source",
+                "created_at": res.get("created_at"),
+                "archive_filename": None,
+                "archive_size_bytes": 0,
+                "archive_sha256": None,
+                "file_count": 0,
+                "total_source_bytes": 0,
+                "encrypted": False,
+                "uploaded_to_r2": False,
+                "remote_content_verified": False,
+                "duplicate_skipped": False,
+                "pruned_old_objects": 0,
+                "empty_source": True,
+                "monitoring_configured": mon_res["monitoring_configured"],
+                "monitoring_status_published": mon_res["monitoring_status_published"],
+                "monitoring_error_code": mon_res["monitoring_error_code"],
+            }
+            print(json.dumps(safe_out, indent=2))
+            return
 
         remote_verified = False
         duplicate_skipped = False
         if args.upload_r2:
             from backup_db import BackupR2Client
             r2 = BackupR2Client()
-            prefix = args.r2_prefix.strip("/") + "/"
             arc_p = Path(res["archive_path"])
             man_p = Path(res["manifest_path"])
 
@@ -352,8 +539,10 @@ def main() -> None:
                     res["plaintext_tar_sha256"],
                 )
                 remote_verified = bool(rc["remote_content_verified"])
-                pruned = r2.prune_older_than(f"{prefix}clockin_files_", args.retention_days)
-                res["pruned_old_objects"] = pruned
+                # Defense-in-depth: prune ONLY after verified non-empty backup and strictly under file_backups/clockin_files_
+                if remote_verified and res.get("file_count", 0) > 0:
+                    pruned = r2.prune_older_than(f"{prefix}clockin_files_", args.retention_days)
+                    res["pruned_old_objects"] = pruned
 
             res["uploaded_to_r2"] = True
             res["remote_content_verified"] = remote_verified
@@ -381,11 +570,13 @@ def main() -> None:
             "archive_size_bytes": res.get("archive_size_bytes"),
             "archive_sha256": res.get("archive_sha256"),
             "file_count": res.get("file_count", 0),
+            "total_source_bytes": res.get("total_source_bytes", 0),
             "encrypted": True,
             "uploaded_to_r2": bool(res.get("uploaded_to_r2")),
             "remote_content_verified": remote_verified,
             "duplicate_skipped": duplicate_skipped,
             "pruned_old_objects": res.get("pruned_old_objects", 0),
+            "empty_source": False,
             "monitoring_configured": mon_res["monitoring_configured"],
             "monitoring_status_published": mon_res["monitoring_status_published"],
             "monitoring_error_code": mon_res["monitoring_error_code"],
@@ -407,6 +598,10 @@ def main() -> None:
             pass
         print(f"STORAGE BACKUP FAILED: {type(exc).__name__}", file=sys.stderr)
         raise SystemExit(1)
+    finally:
+        # Always clean up script-created temp dirs; NEVER delete user-specified --output-dir
+        if created_temp_dir is not None and created_temp_dir.exists():
+            shutil.rmtree(created_temp_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":
