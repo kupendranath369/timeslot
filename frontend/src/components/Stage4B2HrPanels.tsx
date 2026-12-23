@@ -143,7 +143,7 @@ export function AttendancePoliciesPanel() {
           <View style={styles.gridCol}><Field label="Full-Day Hours" value={String(p.min_working_hours ?? 8)} onChangeText={(v) => setDraft({ ...p, min_working_hours: parseFloat(v) || 8 })} /></View>
           <View style={styles.gridCol}><Field label="Half-Day Hours" value={String(p.half_day_hours ?? 4.5)} onChangeText={(v) => setDraft({ ...p, half_day_hours: parseFloat(v) || 4.5 })} /></View>
           <View style={styles.gridCol}><Field label="Break Duration (min)" value={String(p.break_minutes ?? 60)} onChangeText={(v) => setDraft({ ...p, break_minutes: parseInt(v, 10) || 0 })} /></View>
-          <View style={styles.gridCol}><Field label="Missed Checkout Grace (m)" value={String(p.missed_checkout_grace_minutes ?? 120)} onChangeText={(v) => setDraft({ ...p, missed_checkout_grace_minutes: parseInt(v, 10) || 120 })} /></View>
+          <View style={styles.gridCol}><Field label="Missed Checkout Grace (m)" value={String(p.missed_checkout_grace_minutes ?? 60)} onChangeText={(v) => setDraft({ ...p, missed_checkout_grace_minutes: parseInt(v, 10) || 60 })} /></View>
           <View style={styles.gridCol}><Field label="Effective Date (YYYY-MM-DD)" value={String(p.effective_from ?? "")} onChangeText={(v) => setDraft({ ...p, effective_from: v })} placeholder="2026-12-20" /></View>
         </View>
 
@@ -201,7 +201,7 @@ export function AttendancePoliciesPanel() {
                 break_deduction_enabled: false,
                 break_paid: true,
                 missed_checkout_action: "flag_for_review",
-                missed_checkout_grace_minutes: 120,
+                missed_checkout_grace_minutes: 60,
               })
             }
           />

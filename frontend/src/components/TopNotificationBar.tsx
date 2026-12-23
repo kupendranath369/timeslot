@@ -56,6 +56,8 @@ export function TopNotificationBar() {
       router.push("/(tabs)/leaves");
     } else if (latest.kind === "announcement") {
       router.push("/(tabs)/announcements");
+    } else if (latest.kind === "missed_checkout") {
+      router.push((latest.action_link as any) || "/(tabs)/attendance");
     }
   };
 
@@ -104,7 +106,7 @@ export function TopNotificationBar() {
               )}
             </View>
             <T variant="caption" color="rgba(255,255,255,0.9)" numberOfLines={2}>
-              {latest.body}
+              {latest.body || latest.message}
             </T>
           </View>
         </Pressable>

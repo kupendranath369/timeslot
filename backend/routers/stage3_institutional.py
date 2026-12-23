@@ -301,6 +301,8 @@ async def missed_checkout_review_action(
         if pout_local.astimezone(timezone.utc) <= pin_dt:
             pout_local = pout_local + timedelta(days=1)
         pout_utc = pout_local.astimezone(timezone.utc)
+        if (pout_utc - pin_dt).total_seconds() / 3600.0 > 20.0:
+            raise HTTPException(400, "Invalid or ambiguous checkout duration (exceeds 20 hours)")
         sessions = list(rec.get("sessions") or [{"in": rec["punch_in"], "out": None}])
         sessions[-1]["out"] = pout_utc.isoformat()
         sessions[-1]["out_source"] = "hr_correction"
@@ -317,6 +319,9 @@ async def missed_checkout_review_action(
             "auto_closed": False,
             "checkout_source": "hr_correction",
             "verification_status": "verified",
+            "missed_checkout": False,
+            "missed_checkout_resolved": True,
+            "missed_checkout_resolved_at": ts,
         })
 
     hist_entry = {

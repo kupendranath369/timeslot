@@ -330,17 +330,31 @@ export default function Attendance() {
                     <View style={{ width: 1, height: 28, backgroundColor: colors.divider }} />
                     <View style={{ flex: 1 }}>
                       <T variant="caption" color="muted">Out</T>
-                      <T variant="bodyMedium" color="onSurface">{l.punch_out ? fmtTime(l.punch_out) : "On shift"}</T>
+                      <T variant="bodyMedium" color={l.missed_checkout && !l.punch_out ? "warning" : "onSurface"}>
+                        {l.punch_out ? fmtTime(l.punch_out) : l.missed_checkout ? "Missed Checkout" : "On shift"}
+                      </T>
                     </View>
                   </View>
                   <View style={{ alignItems: "flex-end", gap: 2 }}>
                     <Ionicons
-                      name={l.status === "absent" ? "close-circle-outline" : "checkmark"}
+                      name={
+                        l.status === "absent"
+                          ? "close-circle-outline"
+                          : l.missed_checkout && !l.punch_out
+                            ? "alert-circle-outline"
+                            : "checkmark"
+                      }
                       size={20}
-                      color={l.status === "absent" ? colors.error : colors.success}
+                      color={
+                        l.status === "absent"
+                          ? colors.error
+                          : l.missed_checkout && !l.punch_out
+                            ? colors.warning
+                            : colors.success
+                      }
                     />
-                    <T variant="caption" color="muted" style={{ fontSize: 10 }}>
-                      {fmtHours(l.hours)}
+                    <T variant="caption" color={l.missed_checkout && !l.punch_out ? "warning" : "muted"} style={{ fontSize: 10 }}>
+                      {l.missed_checkout && !l.punch_out ? "Needs review" : fmtHours(l.hours)}
                     </T>
                   </View>
                 </Card>

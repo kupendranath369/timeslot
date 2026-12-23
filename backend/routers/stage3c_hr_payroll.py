@@ -645,12 +645,15 @@ async def _build_payroll_preview_rows(oid: str, body: PayrollRunIn) -> tuple[dic
     emps = await db.users.find({"org_id": oid, "active": True, "role": {"$ne": "super_admin"}}, NO_ID).to_list(2000)
     structs = {s["user_id"]: s for s in await db.salary_structures.find({"org_id": oid}, NO_ID).to_list(2000)}
 
-    # Aggregate attendance overtime & LOP leaves for the month
+    # Aggregate attendance overtime, unresolved missed checkouts (warning only — never auto-deducts!), & LOP leaves
     att_rows = await db.attendance.find({"org_id": oid, "date": {"$regex": f"^{body.month}"}}, NO_ID).to_list(20000)
     ot_by_u: dict[str, Decimal] = {}
+    missed_dates_by_u: dict[str, list[str]] = {}
     for a in att_rows:
         uid = a["user_id"]
         ot_by_u[uid] = ot_by_u.get(uid, Decimal("0.00")) + D(a.get("overtime_hours", 0))
+        if a.get("missed_checkout") is True and not a.get("punch_out") and a.get("verification_status") != "verified":
+            missed_dates_by_u.setdefault(uid, []).append(str(a.get("date") or ""))
 
     lwp_rows = await db.leaves.find(
         {"org_id": oid, "status": "approved", "leave_type": "lwp", "from_date": {"$regex": f"^{body.month}"}},
@@ -682,6 +685,7 @@ async def _build_payroll_preview_rows(oid: str, body: PayrollRunIn) -> tuple[dic
             bonus=body.bonuses.get(uid, "0.00"),
             incentives=body.incentives.get(uid, "0.00"),
         )
+        unresolved_dates = sorted(set(d for d in missed_dates_by_u.get(uid, []) if d))
         slips.append({
             "user_id": uid,
             "employee_name": emp.get("name"),
@@ -689,6 +693,9 @@ async def _build_payroll_preview_rows(oid: str, body: PayrollRunIn) -> tuple[dic
             "department": emp.get("department"),
             "designation": emp.get("designation"),
             "month": body.month,
+            "unresolved_missed_checkouts_count": len(unresolved_dates),
+            "unresolved_missed_checkout_dates": unresolved_dates,
+            "needs_hr_review": len(unresolved_dates) > 0,
             **calc,
         })
     return statutory, slips
@@ -700,12 +707,22 @@ async def preview_payroll_run(body: PayrollRunIn, user: dict = Depends(require_r
     statutory, slips = await _build_payroll_preview_rows(oid, body)
     total_gross = money(sum((D(s["gross_earnings"]) for s in slips), Decimal("0.00")))
     total_net = money(sum((D(s["net_pay_str"]) for s in slips), Decimal("0.00")))
+    unresolved_total = sum(int(s.get("unresolved_missed_checkouts_count", 0)) for s in slips)
+    affected_emps = sum(1 for s in slips if s.get("needs_hr_review"))
     return {
         "month": body.month,
         "employee_count": len(slips),
         "total_gross": str(total_gross),
         "total_net": str(total_net),
         "compliance_notice": statutory.get("compliance_notice"),
+        "unresolved_missed_checkouts_total": unresolved_total,
+        "employees_with_unresolved_missed_checkouts": affected_emps,
+        "hr_review_required": unresolved_total > 0,
+        "hr_review_warning": (
+            f"{unresolved_total} unresolved missed checkout(s) across {affected_emps} employee(s) require HR review before publishing payroll."
+            if unresolved_total > 0
+            else None
+        ),
         "slips": slips,
     }
 

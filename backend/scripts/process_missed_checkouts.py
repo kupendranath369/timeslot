@@ -46,9 +46,21 @@ def _extract_aggregate_counts(missed_res: dict, audit_res: dict) -> tuple[int, i
     return max(0, processed), max(0, failures), max(0, audits)
 
 
-async def _main(org_id: str | None, dry_run: bool, min_audit_age_sec: int, skip_audit_sweep: bool) -> int:
+async def _main(
+    org_id: str | None,
+    dry_run: bool,
+    min_audit_age_sec: int,
+    skip_audit_sweep: bool,
+    batch_size: int = 500,
+    interval_minutes: int | None = None,
+) -> int:
     t0 = time.perf_counter()
-    missed_res = await process_missed_checkouts(org_id=org_id, dry_run=dry_run, actor_id="system_cron_scheduler")
+    missed_res = await process_missed_checkouts(
+        org_id=org_id,
+        dry_run=dry_run,
+        actor_id="system_cron_scheduler",
+        batch_size=batch_size,
+    )
     audit_res = (
         {"skipped": True}
         if skip_audit_sweep
@@ -67,6 +79,7 @@ async def _main(org_id: str | None, dry_run: bool, min_audit_age_sec: int, skip_
                 failures_count=failures,
                 audits_recovered=audits,
                 error_code="UnhandledError" if failures > 0 else None,
+                interval_minutes=interval_minutes,
             )
         except Exception:
             mon_res = {"monitoring_configured": False, "monitoring_status_published": False, "monitoring_error_code": "UnhandledError"}
@@ -85,10 +98,12 @@ def main() -> None:
     parser.add_argument("--dry-run", action="store_true", help="Evaluate without mutating database records")
     parser.add_argument("--min-audit-age-sec", type=int, default=30, help="Minimum age in seconds before sweeping a pending audit outbox")
     parser.add_argument("--skip-audit-sweep", action="store_true", help="Skip pending attendance audit outbox recovery")
+    parser.add_argument("--batch-size", type=int, default=500, help="Cursor pagination batch size (default 500)")
+    parser.add_argument("--interval-minutes", type=int, default=None, choices=[15, 30, 60, 120], help="Configured cron interval in minutes (15, 30, 60, or 120)")
     args = parser.parse_args()
     t0 = time.perf_counter()
     try:
-        raise SystemExit(asyncio.run(_main(args.org_id, args.dry_run, args.min_audit_age_sec, args.skip_audit_sweep)))
+        raise SystemExit(asyncio.run(_main(args.org_id, args.dry_run, args.min_audit_age_sec, args.skip_audit_sweep, args.batch_size, args.interval_minutes)))
     except SystemExit:
         raise
     except Exception as exc:

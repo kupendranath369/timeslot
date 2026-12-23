@@ -75,7 +75,7 @@ DEFAULT_EXTENDED_POLICY: dict[str, Any] = {
     "geofence_on_checkout": False,
     "block_holiday_punch": False,
     "missed_checkout_action": "flag_for_review",  # flag_for_review | auto_close_shift_end | mark_half_day
-    "missed_checkout_grace_minutes": 120,
+    "missed_checkout_grace_minutes": 60,
     "correction_window_days": 7,
     "require_offline_approval": True,
     "allow_self_approval": False,
@@ -503,18 +503,8 @@ async def _find_open_record(oid: str, user_id: str, business_date: str, server_n
     if open_rec:
         if not _is_open_record_stale(open_rec, server_now, tz):
             return open_rec
-        _fire_and_forget(
-            db.attendance.update_one(
-                {"id": open_rec["id"], "org_id": oid, "punch_out": None},
-                {
-                    "$set": {
-                        "missed_checkout": True,
-                        "verification_status": "needs_hr_review",
-                        "missed_checkout_flagged_at": server_now.isoformat(),
-                    }
-                },
-            )
-        )
+        # Stage 5C.1B: Do NOT mutate attendance in a fire-and-forget background task without
+        # audit/notification/processed_at. Leave authoritative flagging to process_missed_checkouts().
     return next((c for c in candidates if c.get("date") == business_date), None)
 
 
@@ -1205,132 +1195,382 @@ async def record_unified_punch(
         }
 
 
+async def _send_missed_checkout_inapp_notification(
+    *,
+    oid: str,
+    rec: dict,
+    server_now: datetime,
+    tz: timezone | ZoneInfo,
+) -> tuple[bool, str]:
+    """
+    Create one persistent, idempotent in-app notification for an active employee
+    whose checkout was missed. Never sends external emails.
+    Returns `(sent_or_exists, status_reason)`.
+    """
+    uid = rec.get("user_id")
+    if not uid:
+        return False, "missing_user"
+
+    emp = await db.users.find_one(
+        {"id": uid, "org_id": oid},
+        {"_id": 0, "id": 1, "active": 1, "employment_status": 1},
+    )
+    if not emp or emp.get("active") is False or str(emp.get("employment_status") or "").lower() in ("exited", "terminated", "inactive"):
+        return False, "inactive_employee"
+
+    rec_date = str(rec.get("date") or "")
+    dedup_key = f"missed_checkout:{oid}:{rec['id']}"
+    existing = await db.notifications.find_one({"org_id": oid, "dedup_key": dedup_key}, {"_id": 1})
+    if existing:
+        return True, "already_exists"
+
+    pin_str = rec.get("punch_in") or ""
+    pin_display = pin_str
+    try:
+        pin_dt = datetime.fromisoformat(pin_str.replace("Z", "+00:00"))
+        if pin_dt.tzinfo is None:
+            pin_dt = pin_dt.replace(tzinfo=timezone.utc)
+        pin_display = pin_dt.astimezone(tz).strftime("%I:%M %p")
+    except Exception:
+        pass
+
+    shift_name = (rec.get("shift_snapshot") or {}).get("name") or "General Shift"
+    msg_text = f"You missed your checkout for {rec_date}. Please submit an attendance regularisation request."
+    notif_doc = {
+        "id": new_id(),
+        "org_id": oid,
+        "user_id": uid,
+        "dedup_key": dedup_key,
+        "kind": "missed_checkout",
+        "title": "Missed Checkout",
+        "body": msg_text,
+        "message": msg_text,
+        "attendance_id": rec["id"],
+        "attendance_date": rec_date,
+        "recorded_check_in": pin_display,
+        "recorded_check_in_iso": pin_str,
+        "assigned_shift": shift_name,
+        "action_link": f"/(tabs)/attendance?regularize_date={rec_date}",
+        "read": False,
+        "created_at": server_now.isoformat(),
+    }
+    try:
+        await db.notifications.insert_one(notif_doc)
+        return True, "created"
+    except DuplicateKeyError:
+        return True, "already_exists"
+
+
+def _compute_missed_checkout_cutoff_utc(
+    rec: dict,
+    pol: dict,
+    tz: timezone | ZoneInfo,
+    grace_min: int,
+) -> tuple[Optional[datetime], dict[str, Any]]:
+    """
+    Compute the UTC cutoff timestamp after which an open attendance record is
+    considered a missed checkout, respecting:
+    - Latest open session (multi-session support)
+    - Overnight shifts crossing midnight
+    - Flexible working hours & part-time shifts
+    - Approved overtime extensions
+    - Missing shift fallback to org policy
+    """
+    sessions = list(rec.get("sessions") or [])
+    open_sess = next((s for s in reversed(sessions) if s.get("in") and not s.get("out")), None)
+    pin_str = (open_sess or {}).get("in") or rec.get("punch_in")
+    if not pin_str:
+        return None, {}
+    try:
+        pin_dt = datetime.fromisoformat(str(pin_str).replace("Z", "+00:00"))
+        if pin_dt.tzinfo is None:
+            pin_dt = pin_dt.replace(tzinfo=timezone.utc)
+    except Exception:
+        return None, {}
+
+    shift_snap = rec.get("shift_snapshot")
+    shift_fallback = not bool(shift_snap)
+    shift = shift_snap or {
+        "shift_start": pol.get("shift_start", "09:30"),
+        "shift_end": pol.get("shift_end", "18:30"),
+    }
+    tpl = str(shift.get("template_type") or "").strip().lower()
+    is_flexible = tpl == "flexible" or bool(pol.get("flexible_hours", False))
+    is_part_time = tpl == "part_time"
+
+    meta: dict[str, Any] = {
+        "shift": shift,
+        "pin_dt": pin_dt,
+        "shift_fallback": shift_fallback,
+        "flexible": is_flexible,
+        "part_time": is_part_time,
+    }
+
+    if is_flexible:
+        max_flex_h = float(shift.get("max_flexible_hours") or pol.get("max_flexible_hours") or 12.0)
+        shift_end_utc = pin_dt + timedelta(hours=max_flex_h)
+        meta["shift_end_utc"] = shift_end_utc
+    elif is_part_time and not shift.get("shift_end") and shift.get("expected_hours"):
+        shift_end_utc = pin_dt + timedelta(hours=float(shift["expected_hours"]))
+        meta["shift_end_utc"] = shift_end_utc
+    else:
+        win = compute_shift_window_tz(pin_dt.astimezone(tz), shift)
+        shift_end_utc = win["shift_end_dt"].astimezone(timezone.utc)
+        meta["shift_end_utc"] = shift_end_utc
+        meta["win"] = win
+
+    cutoff_utc = shift_end_utc + timedelta(minutes=grace_min)
+
+    # Respect approved overtime extensions so staff on approved OT are not falsely flagged
+    ot_until_str = rec.get("overtime_approved_until")
+    if isinstance(ot_until_str, str) and ot_until_str:
+        try:
+            ot_dt = datetime.fromisoformat(ot_until_str.replace("Z", "+00:00"))
+            if ot_dt.tzinfo is None:
+                ot_dt = ot_dt.replace(tzinfo=timezone.utc)
+            cutoff_utc = max(cutoff_utc, ot_dt + timedelta(minutes=grace_min))
+            meta["approved_overtime_applied"] = True
+        except Exception:
+            pass
+    elif rec.get("approved_overtime_hours"):
+        try:
+            extra_h = max(0.0, float(rec["approved_overtime_hours"]))
+            cutoff_utc = cutoff_utc + timedelta(hours=extra_h)
+            meta["approved_overtime_applied"] = True
+        except Exception:
+            pass
+
+    return cutoff_utc, meta
+
+
 async def process_missed_checkouts(
     *,
     org_id: Optional[str] = None,
     dry_run: bool = False,
     actor_id: str = "system_scheduler",
+    batch_size: int = 500,
 ) -> dict:
-    """Idempotent, overnight-shift-safe missed checkout processor."""
+    """
+    Idempotent, overnight-shift-safe, cursor-paginated missed checkout processor (Stage 5C.1B).
+    - Removes hardcoded 2,000-record cap; paginates stably by `_id` in bounded batches.
+    - Preserves `punch_in`, never fabricates `punch_out` under default `flag_for_review`.
+    - Creates idempotent in-app employee notifications with failure recovery sweep.
+    - Skips suspended institutions and inactive employee notifications.
+    """
     server_now = now_utc()
-    query: dict[str, Any] = {
+    eff_batch = max(10, min(2000, int(batch_size or 500)))
+    base_query: dict[str, Any] = {
         "punch_out": None,
         "punch_in": {"$ne": None},
         "missed_checkout_processed_at": None,
     }
     if org_id:
-        query["org_id"] = org_id
+        base_query["org_id"] = org_id
 
-    open_recs = await db.attendance.find(query, NO_ID).to_list(2000)
-    org_cache: dict[str, dict] = {}
+    org_cache: dict[str, tuple[dict, dict]] = {}
     summary = {
-        "scanned": len(open_recs),
+        "scanned": 0,
         "processed": 0,
+        "batches": 0,
         "skipped_active_shift": 0,
+        "skipped_suspended_org": 0,
+        "notifications_sent": 0,
+        "notifications_recovered": 0,
+        "notifications_failed": 0,
+        "notifications_skipped_inactive": 0,
         "actions": {"flag_for_review": 0, "auto_close_shift_end": 0, "mark_half_day": 0},
         "dry_run": dry_run,
         "record_ids": [],
     }
 
-    for rec in open_recs:
-        oid = rec.get("org_id")
-        if not oid:
-            continue
-        if oid not in org_cache:
-            _, _, _, pol = await get_org_attendance_bundle(oid, bypass_cache=True)
-            org_cache[oid] = pol
-        pol = org_cache[oid]
-        tz = get_org_tz(pol.get("timezone"))
-        grace_min = int(pol.get("missed_checkout_grace_minutes", 120))
+    last_id: Any = None
+    while True:
+        page_q = dict(base_query)
+        if last_id is not None:
+            page_q["_id"] = {"$gt": last_id}
+        open_recs = await db.attendance.find(page_q).sort("_id", 1).limit(eff_batch).to_list(eff_batch)
+        if not open_recs:
+            break
+        summary["batches"] += 1
+        summary["scanned"] += len(open_recs)
+        last_id = open_recs[-1].get("_id")
 
-        try:
-            pin_dt = datetime.fromisoformat(rec["punch_in"].replace("Z", "+00:00"))
-            if pin_dt.tzinfo is None:
-                pin_dt = pin_dt.replace(tzinfo=timezone.utc)
-        except Exception:
-            continue
-
-        shift = rec.get("shift_snapshot") or {"shift_start": pol.get("shift_start", "09:30"), "shift_end": pol.get("shift_end", "18:30")}
-        win = compute_shift_window_tz(pin_dt.astimezone(tz), shift)
-        cutoff_utc = win["shift_end_dt"].astimezone(timezone.utc) + timedelta(minutes=grace_min)
-
-        if server_now < cutoff_utc:
-            summary["skipped_active_shift"] += 1
-            continue
-
-        action = str(pol.get("missed_checkout_action") or "flag_for_review").strip().lower()
-        if action not in ("flag_for_review", "auto_close_shift_end", "mark_half_day"):
-            action = "flag_for_review"
-
-        update_fields: dict[str, Any] = {
-            "missed_checkout": True,
-            "missed_checkout_action_applied": action,
-            "missed_checkout_processed_at": server_now.isoformat(),
-        }
-        risk_flags = list(set((rec.get("risk_flags") or []) + ["missed_checkout"]))
-        update_fields["risk_flags"] = risk_flags
-
-        if action == "flag_for_review":
-            update_fields["verification_status"] = "needs_hr_review"
-            update_fields["auto_closed"] = False
-            update_fields["auto_adjusted"] = False
-        elif action == "auto_close_shift_end":
-            close_utc = win["shift_end_dt"].astimezone(timezone.utc)
-            if close_utc <= pin_dt:
-                close_utc = pin_dt + timedelta(hours=1)
-            sessions = list(rec.get("sessions") or [])
-            if sessions and not sessions[-1].get("out"):
-                sessions[-1]["out"] = close_utc.isoformat()
-                sessions[-1]["out_source"] = "system_auto_close"
-            else:
-                sessions = [{"in": rec["punch_in"], "out": close_utc.isoformat(), "out_source": "system_auto_close"}]
-            work_h, break_h, ot_h, gross_h, ded_break_h = _compute_metrics(sessions, rec.get("policy_snapshot") or pol, shift)
-            update_fields.update({
-                "punch_out": close_utc.isoformat(),
-                "sessions": sessions,
-                "hours": work_h,
-                "gross_hours": gross_h,
-                "break_hours": break_h,
-                "deducted_break_hours": ded_break_h,
-                "overtime_hours": ot_h,
-                "auto_closed": True,
-                "auto_adjusted": True,
-                "checkout_source": "system_auto_close",
-                "verification_status": "auto_closed_review",
-            })
-        elif action == "mark_half_day":
-            update_fields.update({
-                "status": "half_day",
-                "auto_closed": False,
-                "auto_adjusted": True,
-                "verification_status": "needs_hr_review",
-            })
-
-        if not dry_run:
-            res = await db.attendance.update_one(
-                {
-                    "id": rec["id"],
-                    "org_id": oid,
-                    "punch_out": None,
-                    "missed_checkout_processed_at": None,
-                },
-                {"$set": update_fields},
-            )
-            if res.modified_count == 0:
+        for rec in open_recs:
+            oid = rec.get("org_id")
+            if not oid:
                 continue
-            await record_audit(
-                oid,
-                actor_id,
-                f"missed_checkout_{action}",
-                "attendance",
-                rec["id"],
-                before={"punch_out": None, "status": rec.get("status")},
-                after={"missed_checkout": True, "action": action, "auto_closed": update_fields.get("auto_closed", False)},
-            )
+            if oid not in org_cache:
+                org_doc, _, _, pol = await get_org_attendance_bundle(oid, bypass_cache=True)
+                org_cache[oid] = (org_doc, pol)
+            org_doc, pol = org_cache[oid]
 
-        summary["processed"] += 1
-        summary["actions"][action] += 1
-        summary["record_ids"].append(rec["id"])
+            # Skip suspended / inactive institutions
+            if str(org_doc.get("status") or "").lower() == "suspended" or org_doc.get("active") is False:
+                summary["skipped_suspended_org"] += 1
+                continue
+
+            tz = get_org_tz(pol.get("timezone"))
+            grace_min = int(pol.get("missed_checkout_grace_minutes", 60))
+            cutoff_utc, shift_meta = _compute_missed_checkout_cutoff_utc(rec, pol, tz, grace_min)
+            if cutoff_utc is None:
+                continue
+
+            if server_now < cutoff_utc:
+                summary["skipped_active_shift"] += 1
+                continue
+
+            action = str(pol.get("missed_checkout_action") or "flag_for_review").strip().lower()
+            if action not in ("flag_for_review", "auto_close_shift_end", "mark_half_day"):
+                action = "flag_for_review"
+
+            update_fields: dict[str, Any] = {
+                "missed_checkout": True,
+                "missed_checkout_action_applied": action,
+                "missed_checkout_processed_at": server_now.isoformat(),
+                "missed_checkout_notification_sent": False,
+            }
+            risk_flags = list(set((rec.get("risk_flags") or []) + ["missed_checkout"]))
+            update_fields["risk_flags"] = risk_flags
+
+            if action == "flag_for_review":
+                update_fields["verification_status"] = "needs_hr_review"
+                update_fields["auto_closed"] = False
+                update_fields["auto_adjusted"] = False
+            elif action == "auto_close_shift_end":
+                pin_dt = shift_meta["pin_dt"]
+                close_utc = shift_meta["shift_end_utc"]
+                if close_utc <= pin_dt:
+                    close_utc = pin_dt + timedelta(hours=1)
+                sessions = list(rec.get("sessions") or [])
+                if sessions and not sessions[-1].get("out"):
+                    sessions[-1]["out"] = close_utc.isoformat()
+                    sessions[-1]["out_source"] = "system_auto_close"
+                else:
+                    sessions = [{"in": rec["punch_in"], "out": close_utc.isoformat(), "out_source": "system_auto_close"}]
+                work_h, break_h, ot_h, gross_h, ded_break_h = _compute_metrics(sessions, rec.get("policy_snapshot") or pol, shift_meta["shift"])
+                update_fields.update({
+                    "punch_out": close_utc.isoformat(),
+                    "sessions": sessions,
+                    "hours": work_h,
+                    "gross_hours": gross_h,
+                    "break_hours": break_h,
+                    "deducted_break_hours": ded_break_h,
+                    "overtime_hours": ot_h,
+                    "auto_closed": True,
+                    "auto_adjusted": True,
+                    "checkout_source": "system_auto_close",
+                    "verification_status": "auto_closed_review",
+                })
+            elif action == "mark_half_day":
+                update_fields.update({
+                    "status": "half_day",
+                    "auto_closed": False,
+                    "auto_adjusted": True,
+                    "verification_status": "needs_hr_review",
+                })
+
+            if not dry_run:
+                res = await db.attendance.update_one(
+                    {
+                        "id": rec["id"],
+                        "org_id": oid,
+                        "punch_out": None,
+                        "missed_checkout_processed_at": None,
+                    },
+                    {"$set": update_fields},
+                )
+                if res.modified_count == 0:
+                    continue
+                await record_audit(
+                    oid,
+                    actor_id,
+                    f"missed_checkout_{action}",
+                    "attendance",
+                    rec["id"],
+                    before={"punch_out": None, "status": rec.get("status")},
+                    after={
+                        "missed_checkout": True,
+                        "action": action,
+                        "auto_closed": update_fields.get("auto_closed", False),
+                        "shift_fallback": shift_meta.get("shift_fallback", False),
+                    },
+                )
+                # Best-effort in-app notification with durable recovery flag
+                try:
+                    n_ok, n_reason = await _send_missed_checkout_inapp_notification(
+                        oid=oid, rec=rec, server_now=server_now, tz=tz
+                    )
+                    if n_ok:
+                        await db.attendance.update_one(
+                            {"id": rec["id"], "org_id": oid},
+                            {"$set": {"missed_checkout_notification_sent": True}},
+                        )
+                        summary["notifications_sent"] += 1
+                    elif n_reason == "inactive_employee":
+                        await db.attendance.update_one(
+                            {"id": rec["id"], "org_id": oid},
+                            {"$set": {"missed_checkout_notification_sent": None, "employee_inactive_at_flag": True}},
+                        )
+                        summary["notifications_skipped_inactive"] += 1
+                except Exception:
+                    summary["notifications_failed"] += 1
+
+            summary["processed"] += 1
+            summary["actions"][action] += 1
+            if len(summary["record_ids"]) < 2000:
+                summary["record_ids"].append(rec["id"])
+
+        if len(open_recs) < eff_batch:
+            break
+
+    # Recovery sweep for any previously flagged records whose notification failed
+    if not dry_run:
+        recov_q: dict[str, Any] = {
+            "missed_checkout": True,
+            "punch_out": None,
+            "missed_checkout_notification_sent": False,
+        }
+        if org_id:
+            recov_q["org_id"] = org_id
+        recov_last_id: Any = None
+        while True:
+            rq = dict(recov_q)
+            if recov_last_id is not None:
+                rq["_id"] = {"$gt": recov_last_id}
+            pending_notifs = await db.attendance.find(rq).sort("_id", 1).limit(eff_batch).to_list(eff_batch)
+            if not pending_notifs:
+                break
+            recov_last_id = pending_notifs[-1].get("_id")
+            for rec in pending_notifs:
+                oid = rec.get("org_id")
+                if not oid:
+                    continue
+                if oid not in org_cache:
+                    org_doc, _, _, pol = await get_org_attendance_bundle(oid, bypass_cache=True)
+                    org_cache[oid] = (org_doc, pol)
+                org_doc, pol = org_cache[oid]
+                if str(org_doc.get("status") or "").lower() == "suspended" or org_doc.get("active") is False:
+                    continue
+                tz = get_org_tz(pol.get("timezone"))
+                try:
+                    n_ok, n_reason = await _send_missed_checkout_inapp_notification(
+                        oid=oid, rec=rec, server_now=server_now, tz=tz
+                    )
+                    if n_ok:
+                        await db.attendance.update_one(
+                            {"id": rec["id"], "org_id": oid},
+                            {"$set": {"missed_checkout_notification_sent": True}},
+                        )
+                        summary["notifications_recovered"] += 1
+                    elif n_reason == "inactive_employee":
+                        await db.attendance.update_one(
+                            {"id": rec["id"], "org_id": oid},
+                            {"$set": {"missed_checkout_notification_sent": None, "employee_inactive_at_flag": True}},
+                        )
+                except Exception:
+                    summary["notifications_failed"] += 1
+            if len(pending_notifs) < eff_batch:
+                break
 
     from utils.monitoring import record_job_run
     record_job_run("missed_checkout_scheduler", "ok", f"scanned={summary['scanned']} processed={summary['processed']}")
