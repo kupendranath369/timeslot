@@ -21,7 +21,7 @@
           },
           {
             "key": "Content-Security-Policy",
-            "value": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://clockin-api-sg.onrender.com https://*.r2.cloudflarestorage.com; font-src 'self' data:; connect-src 'self' https://clockin-api-sg.onrender.com https://*.r2.cloudflarestorage.com; media-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'"
+            "value": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://clockin-api-sg.onrender.com https://*.r2.cloudflarestorage.com; font-src 'self' data:; connect-src 'self' https://clockin-api-sg.onrender.com https://*.r2.cloudflarestorage.com https://o4512634516078592.ingest.de.sentry.io; media-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'"
           },
           {
             "key": "X-Frame-Options",

@@ -288,6 +288,8 @@ const defaultFetchTransport: FrontendSentryTransport = {
     try {
       const resp = await fetch(url, {
         method: "POST",
+        credentials: "omit",
+        referrerPolicy: "no-referrer",
         headers: { "Content-Type": "application/x-sentry-envelope" },
         body: envelopeBody,
       });
