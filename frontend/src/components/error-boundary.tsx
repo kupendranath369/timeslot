@@ -7,6 +7,7 @@ import { Component, type ErrorInfo, type PropsWithChildren, useState } from "rea
 import { Platform, Pressable, ScrollView, Text, View } from "react-native";
 
 import { makeStyles } from "@/src/theme";
+import { captureFrontendException } from "@/src/utils/sentry";
 
 type ErrorBoundaryState = { error: Error | null };
 
@@ -19,6 +20,7 @@ export class ErrorBoundary extends Component<PropsWithChildren, ErrorBoundarySta
 
   componentDidCatch(error: Error, info: ErrorInfo): void {
     console.error("[ErrorBoundary] render crash:", error, info.componentStack ?? "");
+    captureFrontendException(error, { source: "ErrorBoundary" });
   }
 
   resetError = (): void => {
