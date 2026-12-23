@@ -806,5 +806,5 @@ const styles = StyleSheet.create({
   gridRow: { flexDirection: "row", flexWrap: "wrap", gap: spacing.sm },
   gridCol: { flex: 1, minWidth: 150 },
   toggleRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingVertical: spacing.xs, borderBottomWidth: 1, gap: spacing.sm },
-  kpiBox: { flex: 1, minWidth: 140, padding: spacing.sm, borderRadius: radius.md, borderWidth: 1, gap: 4 },
+  kpiBox: { flex: 1, minWidth: 215, maxWidth: "100%", padding: spacing.sm, borderRadius: radius.md, borderWidth: 1, gap: 4 },
 });
