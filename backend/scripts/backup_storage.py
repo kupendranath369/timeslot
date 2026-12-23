@@ -593,7 +593,14 @@ def main() -> None:
             pass
         try:
             from backup_db import send_failure_alert
-            send_failure_alert("[Clock-In] Employee Storage Backup FAILED", f"Error type: {type(exc).__name__}")
+            from utils.backup_monitoring import sanitize_allowlisted_error_code
+            err_code = sanitize_allowlisted_error_code(exc)
+            send_failure_alert(
+                "[Clock-In] Employee Storage Backup FAILED",
+                f"Error code: {err_code}",
+                alert_type="storage_backup",
+                error_code=err_code,
+            )
         except Exception:
             pass
         print(f"STORAGE BACKUP FAILED: {type(exc).__name__}", file=sys.stderr)

@@ -54,6 +54,12 @@ def record_attendance_metric(success: bool) -> None:
 
 
 def record_email_failure() -> None:
+    """
+    Increment the in-memory per-worker counter for final failed outbound email
+    submissions (transactional or operational alerts after retries are exhausted).
+    Scope: current API/worker process lifetime; resets on process restart/redeploy.
+    Never raises or triggers recursive alerts.
+    """
     _COUNTERS["email_failures"] += 1
 
 

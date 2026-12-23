@@ -262,26 +262,76 @@ def encrypt_snapshot(collections_data: dict[str, list[dict[str, Any]]], key_str:
     return encrypted, digest
 
 
+MAX_RETRY_AFTER_WAIT_SECONDS = 30.0
+
+
+def _parse_retry_after_seconds(header_val: str | None) -> float | None:
+    """Parse HTTP Retry-After header (delta-seconds or HTTP-date) without truncating."""
+    if not header_val:
+        return None
+    raw = str(header_val).strip()
+    if not raw:
+        return None
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        pass
+    try:
+        from email.utils import parsedate_to_datetime
+        dt = parsedate_to_datetime(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        delta = (dt - datetime.now(timezone.utc)).total_seconds()
+        return max(0.0, delta)
+    except Exception:
+        return None
+
+
 def send_failure_alert(
     subject: str,
     error_detail: str,
     *,
     alert_type: str = "system",
+    error_code: Any = None,
     record_monitoring: bool = True,
+    max_retries: int = 2,
+    backoff_base_sec: float = 0.5,
+    jitter_max_sec: float = 0.25,
+    cooldown_minutes: int | None = None,
+    store: Any = None,
+    sleep_fn: Any = None,
+    now_fn: Any = None,
 ) -> bool:
     """
     Dispatch privacy-scrubbed failure alert over HTTPS via Resend API (port 443).
-    Records provider submission status (never confirmed inbox delivery) into isolated
-    monitoring without ever triggering recursive alerts.
+    - Bounded retry: up to `max_retries` (default 2) after initial attempt on transient
+      network errors, HTTP 5xx, and HTTP 429 (respecting Retry-After). Never retries
+      permanent 4xx validation/auth errors.
+    - Stable `Idempotency-Key` header across retries to prevent duplicates on timeout.
+    - Persistent R2-backed cooldown/deduplication keyed by (alert_type, error_code).
+    - Increments `record_email_failure()` exactly once on final failure (never per retry).
+    - Records provider submission status (never confirmed inbox delivery) into isolated
+      monitoring without ever triggering recursive alerts.
     """
+    import random
+    import time as _time
     from utils.backup_monitoring import (
+        acquire_alert_dispatch_slot,
+        build_alert_idempotency_key,
+        finalize_alert_dispatch_slot,
         publish_alert_submission_status,
+        renew_alert_dispatch_lease,
         sanitize_alert_summary,
         sanitize_allowlisted_error_code,
     )
 
     safe_subject = sanitize_alert_summary(subject, max_len=140)
-    safe_detail = sanitize_alert_summary(error_detail, max_len=240)
+    safe_code = sanitize_allowlisted_error_code(error_code) if error_code is not None else sanitize_allowlisted_error_code(error_detail)
+    safe_detail = (
+        f"Error code: {safe_code}"
+        if error_code is not None
+        else sanitize_alert_summary(error_detail, max_len=240)
+    )
 
     api_key = (os.environ.get("RESEND_API_KEY") or "").strip()
     alert_to = (os.environ.get("BACKUP_ALERT_EMAIL") or "").strip()
@@ -294,52 +344,169 @@ def send_failure_alert(
                     alert_type=alert_type,
                     configured=False,
                     error_code="AlertNotConfigured",
+                    store=store,
                 )
             except Exception:
                 pass
         return False
-    try:
-        resp = requests.post(
-            "https://api.resend.com/emails",
-            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-            json={
-                "from": alert_from,
-                "to": [e.strip() for e in alert_to.split(",") if e.strip()],
-                "subject": safe_subject,
-                "text": (
-                    f"Clock-In Automated Monitoring Alert\n"
-                    f"Timestamp (UTC): {datetime.now(timezone.utc).isoformat()}\n\n"
-                    f"Sanitized Summary:\n{safe_detail}\n\n"
-                    f"Action Required: Inspect Render Cron Job logs and verify MongoDB Atlas / R2 connectivity."
-                ),
-            },
-            timeout=15,
+
+    ref_now = (now_fn() if callable(now_fn) else datetime.now(timezone.utc)).astimezone(timezone.utc)
+    sleeper = sleep_fn if callable(sleep_fn) else _time.sleep
+    retries = max(0, min(2, int(max_retries)))
+
+    allowed, _slot_reason, incident_id = acquire_alert_dispatch_slot(
+        alert_type,
+        safe_code,
+        cooldown_minutes=cooldown_minutes,
+        store=store,
+        now=ref_now,
+    )
+    if not allowed:
+        log.info(
+            "Operational alert suppressed by cooldown/dedup (alert_type=%s, error_code=%s, reason=%s)",
+            alert_type,
+            safe_code,
+            _slot_reason,
         )
-        ok = resp.status_code in (200, 201, 202)
-        if record_monitoring:
-            try:
-                publish_alert_submission_status(
-                    submitted=ok,
-                    alert_type=alert_type,
-                    http_status=resp.status_code,
-                    error_code=None if ok else "AlertHttpError",
-                    configured=True,
-                )
-            except Exception:
-                pass
-        return ok
-    except Exception as exc:
-        if record_monitoring:
-            try:
-                publish_alert_submission_status(
-                    submitted=False,
-                    alert_type=alert_type,
-                    error_code=sanitize_allowlisted_error_code(exc),
-                    configured=True,
-                )
-            except Exception:
-                pass
         return False
+
+    idem_key = build_alert_idempotency_key(
+        alert_type,
+        safe_code,
+        incident_id=incident_id,
+    )
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+        "Idempotency-Key": idem_key,
+    }
+    payload = {
+        "from": alert_from,
+        "to": [e.strip() for e in alert_to.split(",") if e.strip()],
+        "subject": safe_subject,
+        "text": (
+            f"Clock-In Automated Monitoring Alert\n"
+            f"Timestamp (UTC): {ref_now.isoformat()}\n\n"
+            f"Sanitized Summary:\n{safe_detail}\n\n"
+            f"Action Required: Inspect Render Cron Job logs and verify MongoDB Atlas / R2 connectivity."
+        ),
+    }
+
+    last_http_status: int | None = None
+    last_error_code: str = "AlertTransportError"
+
+    for attempt in range(retries + 1):
+        try:
+            resp = requests.post(
+                "https://api.resend.com/emails",
+                headers=headers,
+                json=payload,
+                timeout=15,
+            )
+            last_http_status = int(resp.status_code)
+            if last_http_status in (200, 201, 202):
+                finalize_alert_dispatch_slot(
+                    alert_type,
+                    safe_code,
+                    submitted=True,
+                    incident_id=incident_id,
+                    store=store,
+                    now=ref_now,
+                )
+                if record_monitoring:
+                    try:
+                        publish_alert_submission_status(
+                            submitted=True,
+                            alert_type=alert_type,
+                            http_status=last_http_status,
+                            error_code=None,
+                            configured=True,
+                            store=store,
+                        )
+                    except Exception:
+                        pass
+                return True
+
+            if last_http_status == 429:
+                last_error_code = "AlertRateLimited"
+                if attempt < retries:
+                    resp_headers = getattr(resp, "headers", None) or {}
+                    ra_val = resp_headers.get("Retry-After") or resp_headers.get("retry-after") if hasattr(resp_headers, "get") else None
+                    ra_secs = _parse_retry_after_seconds(ra_val)
+                    if ra_secs is not None and ra_secs > MAX_RETRY_AFTER_WAIT_SECONDS:
+                        # Never retry prematurely before server's Retry-After window
+                        break
+                    delay = (
+                        ra_secs
+                        if ra_secs is not None
+                        else (backoff_base_sec * (2 ** attempt)) + random.uniform(0.0, max(0.0, jitter_max_sec))
+                    )
+                    renew_alert_dispatch_lease(
+                        alert_type, safe_code, incident_id, store=store, now=ref_now
+                    )
+                    sleeper(delay)
+                    continue
+                break
+
+            if 500 <= last_http_status <= 599:
+                last_error_code = "AlertHttpError"
+                if attempt < retries:
+                    delay = (backoff_base_sec * (2 ** attempt)) + random.uniform(0.0, max(0.0, jitter_max_sec))
+                    renew_alert_dispatch_lease(
+                        alert_type, safe_code, incident_id, store=store, now=ref_now
+                    )
+                    sleeper(delay)
+                    continue
+                break
+
+            # Permanent 4xx validation / auth rejection — do NOT retry
+            last_error_code = "AlertHttpError"
+            break
+        except Exception as exc:
+            last_http_status = None
+            last_error_code = sanitize_allowlisted_error_code(exc)
+            if attempt < retries:
+                delay = (backoff_base_sec * (2 ** attempt)) + random.uniform(0.0, max(0.0, jitter_max_sec))
+                renew_alert_dispatch_lease(
+                    alert_type, safe_code, incident_id, store=store, now=ref_now
+                )
+                sleeper(delay)
+                continue
+            break
+
+    # Final failure path: release lease without activating cooldown, count failure ONCE
+    finalize_alert_dispatch_slot(
+        alert_type,
+        safe_code,
+        submitted=False,
+        incident_id=incident_id,
+        store=store,
+        now=ref_now,
+    )
+    try:
+        from utils.monitoring import record_email_failure
+        record_email_failure()
+    except Exception:
+        pass
+    log.warning(
+        "Operational alert delivery failed after retries (alert_type=%s, error_code=%s, http_status=%s)",
+        alert_type,
+        last_error_code,
+        last_http_status,
+    )
+    if record_monitoring:
+        try:
+            publish_alert_submission_status(
+                submitted=False,
+                alert_type=alert_type,
+                http_status=last_http_status,
+                error_code=last_error_code,
+                configured=True,
+                store=store,
+            )
+        except Exception:
+            pass
+    return False
 
 
 def _record_meta_status(mongo_url: str, db_name: str, payload: dict[str, Any]) -> None:
@@ -472,7 +639,12 @@ def main() -> None:
 
     if not args.mongo_url or not args.db_name:
         msg = "BACKUP_MONGO_URL (or MONGO_URL) and DB_NAME must be configured."
-        send_failure_alert("[Clock-In] Backup FAILED: Missing DB Configuration", msg)
+        send_failure_alert(
+            "[Clock-In] Backup FAILED: Missing DB Configuration",
+            "Error code: MissingConfig",
+            alert_type="database_backup",
+            error_code="MissingConfig",
+        )
         raise SystemExit(f"ERROR: {msg}")
 
     import time as _time
@@ -510,16 +682,22 @@ def main() -> None:
         print(json.dumps(out_summary, indent=2))
     except Exception as exc:
         dur_ms = int((_time.perf_counter() - t0) * 1000)
-        err_text = f"{type(exc).__name__}: {exc}"
-        publish_backup_status("database", success=False, duration_ms=dur_ms, error_code=exc)
+        from utils.backup_monitoring import sanitize_allowlisted_error_code
+        err_code = sanitize_allowlisted_error_code(exc)
+        publish_backup_status("database", success=False, duration_ms=dur_ms, error_code=err_code)
         if not args.no_record_meta and os.environ.get("MONGO_URL"):
             _record_meta_status(
                 os.environ["MONGO_URL"],
                 args.db_name,
-                {"status": "failed", "last_error": err_text[:400], "failed_at": datetime.now(timezone.utc).isoformat()},
+                {"status": "failed", "last_error": err_code, "failed_at": datetime.now(timezone.utc).isoformat()},
             )
-        send_failure_alert(f"[Clock-In] Automated Backup FAILED ({args.db_name})", err_text)
-        raise SystemExit(f"BACKUP FAILED: {err_text}")
+        send_failure_alert(
+            "[Clock-In] Automated Backup FAILED",
+            f"Error code: {err_code}",
+            alert_type="database_backup",
+            error_code=err_code,
+        )
+        raise SystemExit(f"BACKUP FAILED: {err_code}")
 
 
 if __name__ == "__main__":
