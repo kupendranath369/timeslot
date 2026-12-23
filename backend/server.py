@@ -85,6 +85,16 @@ INDEXES: dict[str, list[IndexModel]] = {
         IndexModel([("user_id", ASCENDING), ("date", ASCENDING)], name="user_date", unique=True),
         IndexModel([("org_id", ASCENDING), ("date", ASCENDING)], name="org_date"),
         IndexModel([("org_id", ASCENDING), ("user_id", ASCENDING), ("punch_out", ASCENDING), ("date", DESCENDING)], name="org_user_open_date"),
+        IndexModel(
+            [("punch_out", ASCENDING), ("missed_checkout_processed_at", ASCENDING), ("org_id", ASCENDING), ("_id", ASCENDING)],
+            name="missed_checkout_open_partial",
+            partialFilterExpression={"punch_out": None},
+        ),
+        IndexModel(
+            [("org_id", ASCENDING), ("missed_checkout", ASCENDING), ("missed_checkout_notification_sent", ASCENDING), ("_id", ASCENDING)],
+            name="missed_checkout_notif_recovery_partial",
+            partialFilterExpression={"missed_checkout": True, "missed_checkout_notification_sent": False},
+        ),
     ],
     "leaves": [
         IndexModel([("org_id", ASCENDING), ("user_id", ASCENDING), ("created_at", DESCENDING)], name="org_user_created"),
@@ -118,7 +128,16 @@ INDEXES: dict[str, list[IndexModel]] = {
     "face_profiles": [IndexModel([("org_id", ASCENDING), ("user_id", ASCENDING)], name="org_user", unique=True)],
     "face_verifications": [IndexModel([("org_id", ASCENDING), ("status", ASCENDING), ("created_at", DESCENDING)], name="org_status_created")],
     "punch_requests": [IndexModel([("org_id", ASCENDING), ("request_id", ASCENDING)], name="org_punch_req", unique=True)],
-    "notifications": [IndexModel([("user_id", ASCENDING), ("created_at", DESCENDING)], name="user_created_desc"), IndexModel([("org_id", ASCENDING), ("user_id", ASCENDING), ("read", ASCENDING)], name="org_user_read")],
+    "notifications": [
+        IndexModel([("user_id", ASCENDING), ("created_at", DESCENDING)], name="user_created_desc"),
+        IndexModel([("org_id", ASCENDING), ("user_id", ASCENDING), ("read", ASCENDING)], name="org_user_read"),
+        IndexModel(
+            [("org_id", ASCENDING), ("dedup_key", ASCENDING)],
+            name="notif_dedup_unique",
+            unique=True,
+            partialFilterExpression={"dedup_key": {"$type": "string"}},
+        ),
+    ],
     "audit_logs": [
         IndexModel([("id", ASCENDING)], name="audit_id_unique", unique=True, sparse=True),
         IndexModel([("org_id", ASCENDING), ("created_at", DESCENDING)], name="org_created_desc"),
@@ -904,15 +923,78 @@ async def attendance_month(month: str = Query(..., pattern=r"^\d{4}-\d{2}$"), us
 @api.post("/attendance/regularize")
 async def regularize(body: RegularizeIn, user: dict = Depends(current_user)):
     d = parse_date(body.date)
-    if d >= today_ist() + timedelta(days=1):
-        raise HTTPException(400, "You can't regularize a future date")
-    if hhmm_to_min(body.punch_out) <= hhmm_to_min(body.punch_in):
-        raise HTTPException(400, "Punch-out must be after punch-in")
     oid = org_id_of(user)
+    from services.attendance_service import get_org_tz
+    _, _, _, org_policy = await get_org_attendance_bundle(oid, user.get("office_id"))
+    tz = get_org_tz(org_policy.get("timezone"))
+    now_srv = now_utc()
+    today_org = now_srv.astimezone(tz).date()
+    if d > today_org:
+        raise HTTPException(400, "You can't regularize a future date")
+
+    # Strict 24-hour HH:MM validation (00:00 - 23:59)
+    try:
+        ph_in, pm_in = [int(x) for x in body.punch_in.split(":")]
+        ph_out, pm_out = [int(x) for x in body.punch_out.split(":")]
+        if not (0 <= ph_in <= 23 and 0 <= pm_in <= 59 and 0 <= ph_out <= 23 and 0 <= pm_out <= 59):
+            raise ValueError("out of range")
+    except Exception:
+        raise HTTPException(400, "Invalid time format; use 24-hour HH:MM (00:00–23:59)")
+
+    original_rec = await db.attendance.find_one({"org_id": oid, "user_id": user["id"], "date": body.date}, NO_ID)
+    shift_snap = (original_rec or {}).get("shift_snapshot") or {}
+    allow_overnight = bool(shift_snap.get("is_overnight") or org_policy.get("allow_overnight_shifts", True))
+
+    pin_local = datetime(d.year, d.month, d.day, ph_in, pm_in, tzinfo=tz)
+    pout_local = datetime(d.year, d.month, d.day, ph_out, pm_out, tzinfo=tz)
+    if pout_local <= pin_local:
+        if allow_overnight:
+            pout_local = pout_local + timedelta(days=1)
+        else:
+            raise HTTPException(400, "Punch-out must be after punch-in")
+
+    dur_h = (pout_local - pin_local).total_seconds() / 3600.0
+    if dur_h <= 0 or dur_h > 20.0:
+        raise HTTPException(400, "Corrected shift duration must be between 1 minute and 20 hours; escalate longer spans to HR.")
+
+    pout_utc = pout_local.astimezone(timezone.utc)
+    if pout_utc > now_srv + timedelta(minutes=2):
+        raise HTTPException(400, "Check-out time cannot be in the future")
+
+    # Reject overlapping attendance sessions on adjacent/same days at submission time
+    pin_utc = pin_local.astimezone(timezone.utc)
+    adj_dates = [(d - timedelta(days=1)).isoformat(), d.isoformat(), (d + timedelta(days=1)).isoformat()]
+    adj_recs = await db.attendance.find(
+        {"org_id": oid, "user_id": user["id"], "date": {"$in": adj_dates}},
+        NO_ID,
+    ).to_list(20)
+    for other in adj_recs:
+        if original_rec and other.get("id") == original_rec.get("id"):
+            continue
+        o_in_raw = other.get("punch_in")
+        if not o_in_raw:
+            continue
+        try:
+            o_in = datetime.fromisoformat(str(o_in_raw).replace("Z", "+00:00"))
+            if o_in.tzinfo is None:
+                o_in = o_in.replace(tzinfo=timezone.utc)
+            o_out_raw = other.get("punch_out")
+            if o_out_raw:
+                o_out = datetime.fromisoformat(str(o_out_raw).replace("Z", "+00:00"))
+                if o_out.tzinfo is None:
+                    o_out = o_out.replace(tzinfo=timezone.utc)
+            else:
+                o_out = o_in + timedelta(minutes=1)
+            if pin_utc < o_out and pout_utc > o_in:
+                raise HTTPException(409, f"Requested checkout overlaps with attendance record on {other.get('date')}")
+        except HTTPException:
+            raise
+        except Exception:
+            continue
+
     if await db.regularizations.find_one({"org_id": oid, "user_id": user["id"], "date": body.date, "status": "pending"}):
         raise HTTPException(400, "A request for this date is already pending")
-    original_rec = await db.attendance.find_one({"user_id": user["id"], "date": body.date}, NO_ID)
-    now_iso = now_utc().isoformat()
+    now_iso = now_srv.isoformat()
     doc = {
         "id": new_id(),
         "org_id": oid,
@@ -1191,16 +1273,43 @@ async def decide(kind: Literal["leave", "regularization", "claim"], item_id: str
         await db.users.update_one({"id": item["user_id"], "org_id": oid}, {"$inc": {f"leave_balance.{item['leave_type']}": -item["days"]}})
         await coll.update_one({"id": item_id, "org_id": oid}, {"$set": {"balance_deducted": True}})
     if status == "approved" and kind == "regularization":
+        from services.attendance_service import validate_and_prepare_checkout_correction
+
+        async def _revert_reg_claim() -> None:
+            await coll.update_one(
+                {"id": item_id, "org_id": oid},
+                {"$set": {"status": "pending"}, "$unset": {"decided_by": "", "decided_at": "", "comment": ""}},
+            )
+
         settings = await get_settings(oid)
-        d = date.fromisoformat(item["date"])
-        pin = datetime.combine(d, datetime.strptime(item["punch_in"], "%H:%M").time(), IST)
-        pout = datetime.combine(d, datetime.strptime(item["punch_out"], "%H:%M").time(), IST)
-        new_status = "on_duty" if item.get("kind") == "official_external_duty" else status_for(pin, False, settings)
+        existing_att = await db.attendance.find_one({"org_id": oid, "user_id": item["user_id"], "date": item["date"]}, NO_ID)
+        try:
+            prepared = await validate_and_prepare_checkout_correction(
+                oid=oid,
+                user_id=item["user_id"],
+                target_date=item["date"],
+                punch_in_hhmm=item["punch_in"],
+                punch_out_hhmm=item["punch_out"],
+                existing_att=existing_att,
+                actor=user,
+                source_tag="regularization_approved",
+                reason=item.get("reason", ""),
+                remarks=body.comment or "",
+                allow_override_genuine_checkout=(user.get("role") in ("hr_admin", "org_admin")),
+            )
+        except HTTPException:
+            await _revert_reg_claim()
+            raise
+
+        new_status = "on_duty" if item.get("kind") == "official_external_duty" else status_for(prepared["pin_local"], False, settings)
+        att_set = {**prepared["att_set"], "status": new_status}
         await db.attendance.update_one(
             {"user_id": item["user_id"], "date": item["date"]},
-            {"$set": {"org_id": oid, "punch_in": pin.astimezone(timezone.utc).isoformat(), "punch_out": pout.astimezone(timezone.utc).isoformat(),
-                      "hours": round((pout - pin).total_seconds() / 3600, 2), "status": new_status, "regularized": True, "verification_status": "verified"},
-             "$setOnInsert": {"id": new_id(), "mode": "on_duty" if item.get("kind") == "official_external_duty" else "office"}},
+            {
+                "$set": att_set,
+                "$push": {"approval_history": prepared["hist_entry"]},
+                "$setOnInsert": {"id": new_id(), "mode": "on_duty" if item.get("kind") == "official_external_duty" else "office"},
+            },
             upsert=True,
         )
     update: dict = {"$set": {"status": status, "comment": body.comment, "decided_by": user["id"], "decided_at": now_iso}}

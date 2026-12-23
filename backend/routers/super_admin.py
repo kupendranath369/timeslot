@@ -270,6 +270,11 @@ async def create_organisation(body: CreateOrganisationIn, user: dict = Depends(r
         "logo_url": (body.logo_url or "").strip() or None,
         "logo_key": None,
         "subscription": {"plan": "standard", "max_employees": body.max_employees, "status": "active"},
+        "attendance_policy": {
+            "policy_version": 2,
+            "missed_checkout_action": "flag_for_review",
+            "missed_checkout_grace_minutes": 60,
+        },
         "created_by": user["id"],
         "created_at": now_iso,
         "activated_at": now_iso if body.status == "active" else None,

@@ -1,14 +1,15 @@
 import { Ionicons } from "@react-native-vector-icons/ionicons";
 import { useQuery } from "@tanstack/react-query";
 import dayjs from "dayjs";
-import { useState } from "react";
+import { useLocalSearchParams, useRouter } from "expo-router";
+import { useEffect, useRef, useState } from "react";
 import { Linking, RefreshControl, ScrollView, StyleSheet, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { API_BASE, api, buildAuthorizedUrl } from "@/src/api";
 import { MonthGrid, MonthNav } from "@/src/components/calendar";
 import { CancelRequestButton } from "@/src/components/CancelRequestButton";
-import { RegularizeSheet } from "@/src/components/RegularizeSheet";
+import { type RegKind, RegularizeSheet } from "@/src/components/RegularizeSheet";
 import {
   Button,
   Card,
@@ -24,6 +25,7 @@ import {
 import { fmtDay, fmtHours, fmtTime } from "@/src/format";
 import { usesNativeTabs } from "@/src/navigation";
 import { radius, spacing, useTheme } from "@/src/theme";
+import { useToast } from "@/src/toast";
 
 import { useDashboard } from "@/src/hooks";
 
@@ -54,12 +56,21 @@ const LEGEND: { key: string; label: string }[] = [
 
 export default function Attendance() {
   const { colors } = useTheme();
+  const toast = useToast();
+  const router = useRouter();
+  const params = useLocalSearchParams<{ regularize_date?: string; attendance_id?: string }>();
   const insets = useSafeAreaInsets();
   const bottomChrome = usesNativeTabs ? insets.bottom : 0;
-  const [month, setMonth] = useState(dayjs().format("YYYY-MM"));
+  const [month, setMonth] = useState(() => {
+    const rd = typeof params.regularize_date === "string" ? params.regularize_date : "";
+    return /^\d{4}-\d{2}-\d{2}$/.test(rd) ? rd.slice(0, 7) : dayjs().format("YYYY-MM");
+  });
   const [tab, setTab] = useState<"log" | "requests">("log");
   const [selectedDay, setSelectedDay] = useState<string | null>(null);
   const [regDate, setRegDate] = useState<string | null>(null);
+  const [regKind, setRegKind] = useState<RegKind | undefined>(undefined);
+  const [regRecordOverride, setRegRecordOverride] = useState<any | null>(null);
+  const handledDeepLinkRef = useRef<string | null>(null);
   const dash = useDashboard();
   const q = useQuery({
     queryKey: ["attendance", month],
@@ -69,6 +80,42 @@ export default function Attendance() {
     queryKey: ["regs"],
     queryFn: () => api<any[]>("/attendance/regularizations"),
   });
+
+  // Stage 5C.1D D-2: Direct deep-link from Missed Checkout notification into prefilled RegularizeSheet
+  const paramRegDate = typeof params.regularize_date === "string" ? params.regularize_date : "";
+  const paramAttId = typeof params.attendance_id === "string" ? params.attendance_id : "";
+  const linkKey = paramRegDate && /^\d{4}-\d{2}-\d{2}$/.test(paramRegDate) ? `${paramRegDate}:${paramAttId}` : "";
+
+  useEffect(() => {
+    if (!linkKey || handledDeepLinkRef.current === linkKey) return;
+    const targetMonth = paramRegDate.slice(0, 7);
+    if (month !== targetMonth) {
+      const id = setTimeout(() => setMonth(targetMonth), 0);
+      return () => clearTimeout(id);
+    }
+    if (q.isLoading || !q.data) return;
+
+    handledDeepLinkRef.current = linkKey;
+    const logs: any[] = q.data?.logs ?? [];
+    const matched =
+      (paramAttId ? logs.find((l: any) => l.id === paramAttId) : null) ??
+      logs.find((l: any) => l.date === paramRegDate) ??
+      null;
+
+    if (matched && matched.punch_out && !matched.missed_checkout) {
+      toast(`Attendance for ${fmtDay(paramRegDate)} is already resolved.`);
+      router.setParams({ regularize_date: undefined, attendance_id: undefined });
+      return;
+    }
+
+    const id = setTimeout(() => {
+      setRegRecordOverride(matched);
+      setRegKind("missed_check_out");
+      setRegDate(paramRegDate);
+      router.setParams({ regularize_date: undefined, attendance_id: undefined });
+    }, 0);
+    return () => clearTimeout(id);
+  }, [linkKey, paramRegDate, paramAttId, month, q.isLoading, q.data, router, toast]);
 
   const statusByDate: Record<string, string> = {};
   const holidayByDate: Record<string, string> = {};
@@ -82,7 +129,11 @@ export default function Attendance() {
   });
   const holidays = (q.data?.days ?? []).filter((d: any) => d.holiday);
   const selLog = selectedDay ? logByDate[selectedDay] : null;
-  const regLog = regDate ? logByDate[regDate] : null;
+  const regLog = regRecordOverride ?? (regDate ? logByDate[regDate] : null);
+  const regShiftSnap = regLog?.shift_snapshot ?? dash.data?.shift;
+  const regShiftLabel = regShiftSnap
+    ? `${regShiftSnap.name || "Assigned Shift"} (${regShiftSnap.shift_start || regShiftSnap.start_time || "09:30"} – ${regShiftSnap.shift_end || regShiftSnap.end_time || "18:30"})`
+    : undefined;
 
   const dayStyle = (d: string) => {
     const s = statusByDate[d];
@@ -330,17 +381,31 @@ export default function Attendance() {
                     <View style={{ width: 1, height: 28, backgroundColor: colors.divider }} />
                     <View style={{ flex: 1 }}>
                       <T variant="caption" color="muted">Out</T>
-                      <T variant="bodyMedium" color="onSurface">{l.punch_out ? fmtTime(l.punch_out) : "On shift"}</T>
+                      <T variant="bodyMedium" color={l.missed_checkout && !l.punch_out ? "warning" : "onSurface"}>
+                        {l.punch_out ? fmtTime(l.punch_out) : l.missed_checkout ? "Missed Checkout" : "On shift"}
+                      </T>
                     </View>
                   </View>
                   <View style={{ alignItems: "flex-end", gap: 2 }}>
                     <Ionicons
-                      name={l.status === "absent" ? "close-circle-outline" : "checkmark"}
+                      name={
+                        l.status === "absent"
+                          ? "close-circle-outline"
+                          : l.missed_checkout && !l.punch_out
+                            ? "alert-circle-outline"
+                            : "checkmark"
+                      }
                       size={20}
-                      color={l.status === "absent" ? colors.error : colors.success}
+                      color={
+                        l.status === "absent"
+                          ? colors.error
+                          : l.missed_checkout && !l.punch_out
+                            ? colors.warning
+                            : colors.success
+                      }
                     />
-                    <T variant="caption" color="muted" style={{ fontSize: 10 }}>
-                      {fmtHours(l.hours)}
+                    <T variant="caption" color={l.missed_checkout && !l.punch_out ? "warning" : "muted"} style={{ fontSize: 10 }}>
+                      {l.missed_checkout && !l.punch_out ? "Needs review" : fmtHours(l.hours)}
                     </T>
                   </View>
                 </Card>
@@ -472,9 +537,18 @@ export default function Attendance() {
       <RegularizeSheet
         visible={!!regDate}
         initialDate={regDate ?? undefined}
+        initialKind={regKind ?? (regLog?.missed_checkout && !regLog?.punch_out ? "missed_check_out" : "missed_check_in")}
         initialIn={regLog?.punch_in ? dayjs(regLog.punch_in).format("HH:mm") : undefined}
         initialOut={regLog?.punch_out ? dayjs(regLog.punch_out).format("HH:mm") : undefined}
-        onClose={() => setRegDate(null)}
+        recordedCheckInLabel={regLog?.punch_in ? fmtTime(regLog.punch_in) : undefined}
+        assignedShiftLabel={regLog?.missed_checkout || regKind === "missed_check_out" ? regShiftLabel : undefined}
+        scheduledShiftEnd={regShiftSnap?.shift_end || regShiftSnap?.end_time || undefined}
+        isOvernightShift={Boolean(regShiftSnap?.is_overnight)}
+        onClose={() => {
+          setRegDate(null);
+          setRegKind(undefined);
+          setRegRecordOverride(null);
+        }}
       />
     </View>
   );

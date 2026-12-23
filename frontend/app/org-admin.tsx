@@ -417,6 +417,11 @@ export default function OrgAdminPortal() {
   });
 
   // --- Stage 3E.1 Part B: Leave Policy Configuration ---
+  const payrollPreviewQ = useQuery({
+    queryKey: ["hr-payroll-preview", payMonth],
+    queryFn: () => api<any>("/payroll/runs/preview", { body: { month: payMonth } }),
+    enabled: allowed && section === "hr_payroll" && /^\d{4}-\d{2}$/.test(payMonth),
+  });
   const leavePolQ = useQuery({
     queryKey: ["hr-leave-policies"],
     queryFn: () => api<any>("/hr/leave-policies"),
@@ -1321,6 +1326,37 @@ export default function OrgAdminPortal() {
                 EPF {statCfgQ.data?.epf_employee_pct ?? "12.00"}% (ceiling ₹{statCfgQ.data?.epf_wage_ceiling ?? "15000.00"}) · ESI {statCfgQ.data?.esi_employee_pct ?? "0.75"}% (ceiling ₹{statCfgQ.data?.esi_wage_ceiling ?? "21000.00"}) · OT {statCfgQ.data?.overtime_hourly_multiplier ?? "1.50"}x · Statutory Status: {statCfgQ.data?.statutory_validated ? "VALIDATED" : "UNVALIDATED (Demo Publish Only)"}
               </T>
               <Field label="Payroll / Accrual Month (YYYY-MM)" value={payMonth} onChangeText={setPayMonth} placeholder="2026-12" />
+              {payrollPreviewQ.data?.hr_review_required && (
+                <View
+                  testID="payroll-missed-checkout-warning"
+                  style={{
+                    backgroundColor: colors.warningSoft,
+                    borderColor: colors.warning,
+                    borderWidth: 1,
+                    borderRadius: radius.md,
+                    padding: spacing.md,
+                    gap: spacing.xs,
+                  }}
+                >
+                  <T variant="bodyMedium" color="warning">
+                    HR Review Required — {payrollPreviewQ.data.unresolved_missed_checkouts_total} Unresolved Missed Checkout(s)
+                  </T>
+                  <T variant="caption" color="onSurfaceSecondary">
+                    {payrollPreviewQ.data.hr_review_warning} No salary is deducted automatically.
+                  </T>
+                  {(payrollPreviewQ.data.slips ?? [])
+                    .filter((s: any) => s.needs_hr_review)
+                    .slice(0, 5)
+                    .map((s: any) => (
+                      <T key={s.user_id} variant="caption" color="onSurface">
+                        • {s.employee_name} ({s.employee_code}): {s.unresolved_missed_checkouts_count} unresolved ({(s.unresolved_missed_checkout_dates ?? []).join(", ")})
+                      </T>
+                    ))}
+                  <View style={{ alignSelf: "flex-start", marginTop: 4 }}>
+                    <Button small variant="secondary" title="Review Missed Checkouts" icon="alert-circle-outline" onPress={() => setSection("missed_checkouts")} />
+                  </View>
+                </View>
+              )}
               <View style={styles.navRow}>
                 <Button small title="Generate Draft Payroll" icon="calculator-outline" loading={genPayroll.isPending} onPress={() => genPayroll.mutate()} />
                 <Button small variant="secondary" title="Run Monthly Leave Accrual" icon="calendar-outline" loading={runAccrual.isPending} onPress={() => runAccrual.mutate()} />

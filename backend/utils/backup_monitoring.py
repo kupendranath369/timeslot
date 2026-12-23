@@ -141,16 +141,46 @@ def sanitize_alert_summary(detail: str, *, max_len: int = 240) -> str:
     return cleaned[:max_len]
 
 
-def compute_next_scheduler_run_utc(now: Optional[datetime] = None, *, interval_hours: int = 2) -> str:
-    """Next expected missed-checkout scheduler run (`0 */2 * * *` UTC)."""
+ALLOWED_SCHEDULER_INTERVAL_MINUTES = (15, 30, 60, 120)
+DEFAULT_SCHEDULER_INTERVAL_MINUTES = 120
+
+
+def get_scheduler_interval_minutes(override: Optional[int] = None) -> int:
+    """Resolve configured missed-checkout scheduler interval (15, 30, 60, or 120 minutes)."""
+    raw = override if override is not None else (os.environ.get("MISSED_CHECKOUT_SCHEDULER_INTERVAL_MINUTES") or "").strip()
+    if raw == "" or raw is None:
+        return DEFAULT_SCHEDULER_INTERVAL_MINUTES
+    try:
+        val = int(raw)
+        if val in ALLOWED_SCHEDULER_INTERVAL_MINUTES:
+            return val
+    except ValueError:
+        pass
+    return DEFAULT_SCHEDULER_INTERVAL_MINUTES
+
+
+def compute_next_scheduler_run_utc(
+    now: Optional[datetime] = None,
+    *,
+    interval_hours: Optional[int] = None,
+    interval_minutes: Optional[int] = None,
+) -> str:
+    """
+    Next expected missed-checkout scheduler run aligned to UTC clock boundaries
+    for supported intervals: 15, 30, 60, or 120 minutes.
+    """
     ref = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
-    step = max(1, int(interval_hours))
-    next_hour = ((ref.hour // step) + 1) * step
-    base = ref.replace(minute=0, second=0, microsecond=0)
-    if next_hour >= 24:
-        candidate = (base + timedelta(days=1)).replace(hour=0)
+    if interval_minutes is not None:
+        step_min = get_scheduler_interval_minutes(interval_minutes)
+    elif interval_hours is not None:
+        step_min = max(15, int(interval_hours) * 60)
     else:
-        candidate = base.replace(hour=next_hour)
+        step_min = get_scheduler_interval_minutes()
+
+    minutes_since_midnight = ref.hour * 60 + ref.minute
+    next_slot_min = ((minutes_since_midnight // step_min) + 1) * step_min
+    day_start = ref.replace(hour=0, minute=0, second=0, microsecond=0)
+    candidate = day_start + timedelta(minutes=next_slot_min)
     return candidate.isoformat()
 
 
@@ -791,6 +821,7 @@ def publish_scheduler_status(
     failures_count: int = 0,
     audits_recovered: int = 0,
     error_code: Any = None,
+    interval_minutes: Optional[int] = None,
     store: Optional[Any] = None,
 ) -> dict[str, Any]:
     """
@@ -828,6 +859,7 @@ def publish_scheduler_status(
         doc["schema_version"] = 1
         doc["kind"] = "missed_checkout_scheduler"
         doc["updated_at"] = now_iso
+        doc["interval_minutes"] = get_scheduler_interval_minutes(interval_minutes)
 
         attempt: dict[str, Any] = {
             "at": now_iso,
@@ -881,15 +913,30 @@ def evaluate_scheduler_health(
     *,
     now: Optional[datetime] = None,
     configured: Optional[bool] = None,
-    delay_hours: float = SCHEDULER_DELAY_HOURS,
+    delay_hours: Optional[float] = None,
+    interval_minutes: Optional[int] = None,
 ) -> dict[str, Any]:
     """
     Evaluate persistent missed-checkout scheduler status into one of 6 canonical states:
     Not configured | Pending first run | Healthy | Delayed | Failed | Monitoring unavailable.
     Never reports Healthy when no successful execution has occurred.
+    Automatically scales next-run and Delayed thresholds to 15/30/60/120 min intervals.
     """
     ref_now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     is_cfg = is_scheduler_configured() if configured is None else bool(configured)
+    doc_interval = doc.get("interval_minutes") if isinstance(doc, dict) else None
+    eff_interval_min = get_scheduler_interval_minutes(
+        interval_minutes if interval_minutes is not None else doc_interval
+    )
+    eff_delay_hours = (
+        float(delay_hours)
+        if delay_hours is not None
+        else (
+            max(round((eff_interval_min * 2.5) / 60.0, 2), 0.75)
+            if eff_interval_min < 120
+            else float(SCHEDULER_DELAY_HOURS)
+        )
+    )
 
     base: dict[str, Any] = {
         "status": "Not configured",
@@ -901,7 +948,8 @@ def evaluate_scheduler_health(
         "records_processed": None,
         "failures_count": None,
         "error_code": None,
-        "next_expected_execution": compute_next_scheduler_run_utc(ref_now) if is_cfg else None,
+        "interval_minutes": eff_interval_min,
+        "next_expected_execution": compute_next_scheduler_run_utc(ref_now, interval_minutes=eff_interval_min) if is_cfg else None,
         "last_monitoring_update": None,
         "age_hours": None,
         "source": "r2_monitor" if fetch_status != "not_configured" else "none",
@@ -934,7 +982,7 @@ def evaluate_scheduler_health(
     base["last_failed_execution"] = last_fail.get("at") if last_fail else None
     # Once a manifest exists, scheduler has executed at least once -> expose next expected execution if configured
     if is_cfg or last_ok or last_att:
-        base["next_expected_execution"] = compute_next_scheduler_run_utc(ref_now)
+        base["next_expected_execution"] = compute_next_scheduler_run_utc(ref_now, interval_minutes=eff_interval_min)
 
     ok_dt = _parse_iso(last_ok.get("at")) if last_ok else None
     fail_dt = _parse_iso(last_fail.get("at")) if last_fail else None
@@ -953,7 +1001,7 @@ def evaluate_scheduler_health(
             base["status"] = "Failed"
             base["severity"] = "red"
             base["error_code"] = last_fail.get("error_code") if last_fail else None
-        elif age_hours > delay_hours:
+        elif age_hours > eff_delay_hours:
             base["status"] = "Delayed"
             base["severity"] = "amber"
         else:

@@ -291,33 +291,21 @@ async def missed_checkout_review_action(
     elif body.action == "correct_and_approve":
         if not body.punch_out_time:
             raise HTTPException(400, "punch_out_time (HH:MM) is required to correct and approve")
-        from services.attendance_service import get_org_tz, _compute_metrics
-        _, _, _, pol = await get_org_attendance_bundle(oid)
-        tz = get_org_tz(pol.get("timezone"))
-        pin_dt = datetime.fromisoformat(rec["punch_in"].replace("Z", "+00:00"))
-        eh, em = map(int, body.punch_out_time.split(":"))
-        d_rec = date.fromisoformat(rec["date"])
-        pout_local = datetime(d_rec.year, d_rec.month, d_rec.day, eh, em, tzinfo=tz)
-        if pout_local.astimezone(timezone.utc) <= pin_dt:
-            pout_local = pout_local + timedelta(days=1)
-        pout_utc = pout_local.astimezone(timezone.utc)
-        sessions = list(rec.get("sessions") or [{"in": rec["punch_in"], "out": None}])
-        sessions[-1]["out"] = pout_utc.isoformat()
-        sessions[-1]["out_source"] = "hr_correction"
-        work_h, break_h, ot_h, gross_h, ded_break_h = _compute_metrics(sessions, rec.get("policy_snapshot") or pol, rec.get("shift_snapshot"))
-        upd.update({
-            "punch_out": pout_utc.isoformat(),
-            "sessions": sessions,
-            "hours": work_h,
-            "gross_hours": gross_h,
-            "break_hours": break_h,
-            "deducted_break_hours": ded_break_h,
-            "overtime_hours": ot_h,
-            "regularized": True,
-            "auto_closed": False,
-            "checkout_source": "hr_correction",
-            "verification_status": "verified",
-        })
+        from services.attendance_service import validate_and_prepare_checkout_correction
+        prepared = await validate_and_prepare_checkout_correction(
+            oid=oid,
+            user_id=rec["user_id"],
+            target_date=rec["date"],
+            punch_in_hhmm=None,
+            punch_out_hhmm=body.punch_out_time,
+            existing_att=rec,
+            actor=user,
+            source_tag="hr_correction",
+            reason=body.remarks.strip(),
+            remarks=body.remarks.strip(),
+            allow_override_genuine_checkout=False,
+        )
+        upd.update(prepared["att_set"])
 
     hist_entry = {
         "action": body.action,
