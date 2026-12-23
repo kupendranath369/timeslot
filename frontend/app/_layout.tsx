@@ -12,7 +12,11 @@ import { ErrorBoundary } from "@/src/components/error-boundary";
 import { queryClient } from "@/src/query-client";
 import { ColorScheme, setColorScheme, THEME_KEY, useTheme } from "@/src/theme";
 import { ToastProvider } from "@/src/toast";
+import { initFrontendSentry } from "@/src/utils/sentry";
 import { storage } from "@/src/utils/storage";
+
+// Privacy-strict, error-only frontend Sentry (disabled by default unless EXPO_PUBLIC_SENTRY_ENABLED=true)
+initFrontendSentry();
 
 // Disable logbox errors etc so that users can see the app
 // and agent works as expected.

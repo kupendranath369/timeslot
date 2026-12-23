@@ -7,6 +7,15 @@ import { api } from "@/src/api";
 import { Button, Card, Field, StatusBadge, T } from "@/src/components/ui";
 import { font, radius, spacing, useTheme } from "@/src/theme";
 import { useToast } from "@/src/toast";
+import {
+  classifyFailureState,
+  formatAgeHoursLabel,
+  formatAlertSubmissionNote,
+  formatByteSize,
+  formatISTTimestamp,
+  formatMonitoringFreshness,
+  getMonitoringBadgeSeverity,
+} from "@/src/utils/monitoring-helpers";
 
 export function CampusAndEmployeeOpsPanel() {
   const { colors } = useTheme();
@@ -406,51 +415,20 @@ export function EmployeePrivacyCard() {
 }
 
 export function formatIST(iso?: string | null): string {
-  if (!iso) return "Not configured";
-  try {
-    const dt = new Date(iso);
-    if (Number.isNaN(dt.getTime())) return String(iso);
-    const formatted = new Intl.DateTimeFormat("en-IN", {
-      timeZone: "Asia/Kolkata",
-      day: "2-digit",
-      month: "short",
-      year: "numeric",
-      hour: "2-digit",
-      minute: "2-digit",
-      hour12: true,
-    })
-      .format(dt)
-      .replace(/\b(am|pm)\b/gi, (m) => m.toUpperCase());
-    return `${formatted} IST`;
-  } catch {
-    return String(iso);
-  }
+  return formatISTTimestamp(iso);
 }
 
 function formatBytes(bytes?: number | null): string {
-  if (bytes == null || Number.isNaN(bytes)) return "—";
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  return formatByteSize(bytes);
 }
 
 function formatAgeHours(hours?: number | null): string {
-  if (hours == null || Number.isNaN(hours)) return "—";
-  if (hours < 1) return `${Math.max(1, Math.round(hours * 60))} min ago`;
-  return `${hours.toFixed(1)} hrs ago`;
+  return formatAgeHoursLabel(hours);
 }
 
 function BackupHealthBadge({ status, severity }: { status?: string; severity?: string }) {
   const label = status || "Not configured";
-  const sev =
-    severity ||
-    (label === "Healthy"
-      ? "green"
-      : label === "Warning"
-        ? "amber"
-        : label === "Failed" || label === "Stale"
-          ? "red"
-          : "grey");
+  const sev = getMonitoringBadgeSeverity(label, severity);
   const palette: Record<string, { bg: string; fg: string; border: string }> = {
     green: { bg: "#ECFDF5", fg: "#047857", border: "#A7F3D0" },
     amber: { bg: "#FFFBEB", fg: "#B45309", border: "#FDE68A" },
@@ -476,6 +454,52 @@ function BackupHealthBadge({ status, severity }: { status?: string; severity?: s
   );
 }
 
+function FailureNoticeBanner({
+  title,
+  lastSuccessIso,
+  lastFailureIso,
+  errorCode,
+  testID,
+}: {
+  title: string;
+  lastSuccessIso?: string | null;
+  lastFailureIso?: string | null;
+  errorCode?: string | null;
+  testID?: string;
+}) {
+  const state = classifyFailureState(lastSuccessIso, lastFailureIso);
+  if (state === "none") return null;
+  const isActive = state === "active";
+  return (
+    <View
+      style={{
+        padding: spacing.sm,
+        borderRadius: radius.md,
+        backgroundColor: isActive ? "#FEF2F2" : "#F8FAFC",
+        borderWidth: 1,
+        borderColor: isActive ? "#FECACA" : "#CBD5E1",
+        gap: 2,
+      }}
+      testID={testID}
+    >
+      <T
+        variant="caption"
+        style={{
+          color: isActive ? "#B91C1C" : "#475569",
+          fontFamily: font.semibold,
+        }}
+      >
+        {isActive ? `Active Failure — ${title}` : `Historical Failure (Resolved) — ${title}`}:{" "}
+        {formatIST(lastFailureIso)}
+      </T>
+      <T variant="caption" style={{ color: isActive ? "#991B1B" : "#64748B" }}>
+        Error code: {errorCode ?? "UnknownError"}
+        {!isActive ? " · Superseded by a newer successful run" : ""}
+      </T>
+    </View>
+  );
+}
+
 export function SuperAdminSystemHealthPanel() {
   const { colors } = useTheme();
   const healthQ = useQuery({
@@ -487,6 +511,17 @@ export function SuperAdminSystemHealthPanel() {
   const bk = d?.backup;
   const stBk = d?.private_storage_backup;
   const jrBk = d?.incremental_journal;
+  const sched = d?.missed_checkout_scheduler;
+  const alertSub = d?.alert_submission;
+  const freshnessLabel = formatMonitoringFreshness(d?.monitoring_freshness);
+  const lastCheckIso = d?.monitoring_checked_at ?? d?.checked_at;
+  const sentryLabel = d?.external_monitoring?.sentry ?? "Not configured";
+  const uptimeLabel = d?.external_monitoring?.uptime_monitor ?? "Not configured";
+  const schedStatus = healthQ.isLoading
+    ? "Loading"
+    : healthQ.isError
+      ? "Monitoring unavailable"
+      : sched?.status ?? d?.background_jobs?.missed_checkout_scheduler?.status ?? "Not configured";
 
   return (
     <View style={{ gap: spacing.md }} testID="sa-system-health-panel">
@@ -512,35 +547,114 @@ export function SuperAdminSystemHealthPanel() {
         </View>
       </Card>
 
+      <Card style={{ gap: spacing.md }} testID="sa-external-monitoring-card">
+        <View style={styles.rowBetween}>
+          <T variant="h3">External Monitoring, Alerts &amp; Scheduler</T>
+          <BackupHealthBadge
+            status={healthQ.isLoading ? "Loading" : healthQ.isError ? "Monitoring unavailable" : freshnessLabel}
+          />
+        </View>
+
+        <View style={styles.gridRow}>
+          {[
+            { lbl: "Backend Sentry", val: sentryLabel, badge: true },
+            { lbl: "Uptime Monitor", val: uptimeLabel, badge: true },
+            { lbl: "Monitoring Freshness", val: freshnessLabel, badge: false },
+            { lbl: "Last Monitoring Check", val: formatIST(lastCheckIso), badge: false },
+            {
+              lbl: "Alert Submission",
+              val: alertSub?.last_submission_status ?? "Not configured",
+              badge: true,
+            },
+            {
+              lbl: "Last Alert Submitted",
+              val: alertSub?.last_successful_submission ? formatIST(alertSub.last_successful_submission) : "—",
+              badge: false,
+            },
+          ].map((m) => (
+            <View key={m.lbl} style={[styles.kpiBox, { backgroundColor: colors.surfaceSecondary, borderColor: colors.border }]}>
+              <T variant="caption" color="muted">{m.lbl}</T>
+              {m.badge ? (
+                <View style={{ alignSelf: "flex-start" }}>
+                  <BackupHealthBadge status={m.val} />
+                </View>
+              ) : (
+                <T variant="caption" style={{ fontFamily: font.semibold, color: colors.onSurface }}>{m.val}</T>
+              )}
+            </View>
+          ))}
+        </View>
+
+        <T variant="caption" color="muted" testID="sa-alert-submission-note">
+          Alert Status: {formatAlertSubmissionNote(alertSub)} · Runtime Email Failures: {d?.email_failures ?? 0}
+        </T>
+
+        <View
+          style={{ gap: spacing.xs, borderTopWidth: 1, borderTopColor: colors.divider, paddingTop: spacing.sm }}
+          testID="sa-missed-checkout-scheduler-section"
+        >
+          <View style={styles.rowBetween}>
+            <T variant="caption" style={{ fontFamily: font.semibold }}>Missed Checkout Scheduler</T>
+            <BackupHealthBadge
+              status={schedStatus}
+              severity={healthQ.isLoading || healthQ.isError ? "grey" : sched?.severity}
+            />
+          </View>
+
+          <FailureNoticeBanner
+            title="Missed Checkout Scheduler"
+            lastSuccessIso={sched?.last_successful_execution}
+            lastFailureIso={sched?.last_failed_execution}
+            errorCode={sched?.error_code}
+            testID="sa-scheduler-failure-banner"
+          />
+
+          <View style={styles.gridRow}>
+            {[
+              { lbl: "Last Successful Run", val: sched?.last_successful_execution ? formatIST(sched.last_successful_execution) : "Not run yet" },
+              { lbl: "Last Attempted Run", val: sched?.last_attempted_execution ? formatIST(sched.last_attempted_execution) : "Not run yet" },
+              { lbl: "Execution Duration", val: sched?.duration_ms != null ? `${sched.duration_ms} ms` : "—" },
+              {
+                lbl: "Records / Failures",
+                val:
+                  sched?.records_processed != null || sched?.failures_count != null
+                    ? `${sched?.records_processed ?? 0} processed · ${sched?.failures_count ?? 0} failed`
+                    : "—",
+              },
+              {
+                lbl: "Next Expected Run",
+                val: sched?.next_expected_execution ? formatIST(sched.next_expected_execution) : "Not scheduled",
+              },
+              {
+                lbl: "Last Scheduler Update",
+                val: sched?.last_monitoring_update ? formatIST(sched.last_monitoring_update) : "—",
+              },
+            ].map((m) => (
+              <View key={m.lbl} style={[styles.kpiBox, { backgroundColor: colors.surfaceSecondary, borderColor: colors.border }]}>
+                <T variant="caption" color="muted">{m.lbl}</T>
+                <T variant="caption" style={{ fontFamily: font.semibold, color: colors.onSurface }}>{m.val}</T>
+              </View>
+            ))}
+          </View>
+        </View>
+      </Card>
+
       <Card style={{ gap: spacing.md }} testID="sa-backup-monitoring-card">
         <View style={styles.rowBetween}>
-          <T variant="h3">Backup, Storage &amp; External Monitoring</T>
+          <T variant="h3">Backup, Storage &amp; Recovery Status</T>
           <BackupHealthBadge
             status={healthQ.isLoading ? "Loading" : healthQ.isError ? "Monitoring unavailable" : bk?.status}
             severity={healthQ.isLoading || healthQ.isError ? "grey" : bk?.severity}
           />
         </View>
 
-        {bk?.last_failed_backup ? (
-          <View
-            style={{
-              padding: spacing.sm,
-              borderRadius: radius.md,
-              backgroundColor: "#FEF2F2",
-              borderWidth: 1,
-              borderColor: "#FECACA",
-              gap: 2,
-            }}
-            testID="sa-backup-failure-banner"
-          >
-            <T variant="caption" style={{ color: "#B91C1C", fontFamily: font.semibold }}>
-              Latest Failed Backup Attempt: {formatIST(bk.last_failed_backup.at)}
-            </T>
-            <T variant="caption" style={{ color: "#991B1B" }}>
-              Error code: {bk.last_failed_backup.error_code ?? "UnknownError"}
-            </T>
-          </View>
-        ) : null}
+        <FailureNoticeBanner
+          title="Daily Database Backup"
+          lastSuccessIso={bk?.last_successful_backup}
+          lastFailureIso={bk?.last_failed_backup?.at}
+          errorCode={bk?.last_failed_backup?.error_code}
+          testID="sa-backup-failure-banner"
+        />
 
         <View style={styles.gridRow}>
           {[
@@ -605,26 +719,13 @@ export function SuperAdminSystemHealthPanel() {
             />
           </View>
 
-          {jrBk?.last_failed_backup ? (
-            <View
-              style={{
-                padding: spacing.sm,
-                borderRadius: radius.md,
-                backgroundColor: "#FEF2F2",
-                borderWidth: 1,
-                borderColor: "#FECACA",
-                gap: 2,
-              }}
-              testID="sa-journal-failure-banner"
-            >
-              <T variant="caption" style={{ color: "#B91C1C", fontFamily: font.semibold }}>
-                Latest Failed Journal Export: {formatIST(jrBk.last_failed_backup.at)}
-              </T>
-              <T variant="caption" style={{ color: "#991B1B" }}>
-                Error code: {jrBk.last_failed_backup.error_code ?? "UnknownError"}
-              </T>
-            </View>
-          ) : null}
+          <FailureNoticeBanner
+            title="Incremental Attendance Journal"
+            lastSuccessIso={jrBk?.last_successful_backup}
+            lastFailureIso={jrBk?.last_failed_backup?.at}
+            errorCode={jrBk?.last_failed_backup?.error_code}
+            testID="sa-journal-failure-banner"
+          />
 
           {!jrBk || jrBk.status === "Not configured" ? (
             <T variant="caption" color="muted">
@@ -673,10 +774,10 @@ export function SuperAdminSystemHealthPanel() {
             Database Storage: {d?.storage?.data_size_mb != null ? `${d.storage.data_size_mb} MB data / ${d.storage.storage_size_mb} MB allocated (${d.storage.collections} collections)` : "Not configured"}
           </T>
           <T variant="caption" color="muted">
-            Sentry Error Tracking: {d?.external_monitoring?.sentry ?? "Not configured"} · Uptime Monitor: {d?.external_monitoring?.uptime_monitor ?? "Not configured"}
+            Sentry Error Tracking: {sentryLabel} · Uptime Monitor: {uptimeLabel}
           </T>
           <T variant="caption" color="muted">
-            Missed Checkout Scheduler: {d?.background_jobs?.missed_checkout_scheduler?.status ?? "Not run yet"} · Email Failures: {d?.email_failures ?? 0}
+            Missed Checkout Scheduler: {schedStatus} · Email Failures: {d?.email_failures ?? 0}
           </T>
         </View>
       </Card>
@@ -705,5 +806,5 @@ const styles = StyleSheet.create({
   gridRow: { flexDirection: "row", flexWrap: "wrap", gap: spacing.sm },
   gridCol: { flex: 1, minWidth: 150 },
   toggleRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingVertical: spacing.xs, borderBottomWidth: 1, gap: spacing.sm },
-  kpiBox: { flex: 1, minWidth: 140, padding: spacing.sm, borderRadius: radius.md, borderWidth: 1, gap: 4 },
+  kpiBox: { flex: 1, minWidth: 215, maxWidth: "100%", padding: spacing.sm, borderRadius: radius.md, borderWidth: 1, gap: 4 },
 });

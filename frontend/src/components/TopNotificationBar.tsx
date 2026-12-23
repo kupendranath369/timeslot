@@ -10,13 +10,26 @@ import { api } from "@/src/api";
 import { useAuth } from "@/src/auth";
 import { T } from "@/src/components/ui";
 import { radius, spacing, useTheme } from "@/src/theme";
+import { useToastVisible } from "@/src/toast";
 
 export function TopNotificationBar() {
   const { user } = useAuth();
   const { colors } = useTheme();
   const insets = useSafeAreaInsets();
   const qc = useQueryClient();
-  const [dismissedIds, setDismissedIds] = useState<string[]>([]);
+  const toastVisible = useToastVisible();
+  const [dismissedByUser, setDismissedByUser] = useState<{ userId: string | null; ids: string[] }>({
+    userId: user?.id ?? null,
+    ids: [],
+  });
+  const dismissedIds = dismissedByUser.userId === (user?.id ?? null) ? dismissedByUser.ids : [];
+  const addDismissed = (id: string) => {
+    const uid = user?.id ?? null;
+    setDismissedByUser((prev) => ({
+      userId: uid,
+      ids: prev.userId === uid ? [...prev.ids, id] : [id],
+    }));
+  };
 
   const q = useQuery({
     queryKey: ["notifications"],
@@ -33,10 +46,11 @@ export function TopNotificationBar() {
   const unreadItems = (q.data?.items ?? []).filter((n: any) => !n.read && !dismissedIds.includes(n.id));
   const latest = unreadItems[0];
 
-  if (!user || !latest) return null;
+  // Queue behind active welcome/status toast so notifications never overlap simultaneously
+  if (!user || !latest || toastVisible) return null;
 
   const handleOpen = () => {
-    setDismissedIds((prev) => [...prev, latest.id]);
+    addDismissed(latest.id);
     markRead.mutate(latest.id);
     if (latest.kind === "leave" || latest.kind === "leave_approval") {
       router.push("/(tabs)/leaves");
@@ -46,7 +60,7 @@ export function TopNotificationBar() {
   };
 
   const handleDismiss = () => {
-    setDismissedIds((prev) => [...prev, latest.id]);
+    addDismissed(latest.id);
     markRead.mutate(latest.id);
   };
 
@@ -56,7 +70,10 @@ export function TopNotificationBar() {
       exiting={FadeOutUp.duration(180)}
       style={[
         styles.wrapper,
-        { paddingTop: Math.max(insets.top, spacing.xs) + 4 },
+        {
+          backgroundColor: colors.surface,
+          paddingTop: Math.max(insets.top, spacing.xs) + 4,
+        },
       ]}
       testID="top-notification-bar"
     >
@@ -107,13 +124,10 @@ export function TopNotificationBar() {
 
 const styles = StyleSheet.create({
   wrapper: {
-    position: "absolute",
-    top: 0,
-    left: 0,
-    right: 0,
-    zIndex: 1000,
+    width: "100%",
     paddingHorizontal: spacing.md,
-    pointerEvents: "box-none",
+    paddingBottom: spacing.xs,
+    zIndex: 20,
   },
   bar: {
     maxWidth: 560,
