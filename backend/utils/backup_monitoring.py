@@ -15,12 +15,14 @@ Security Isolation Guarantees:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
 import re
 import threading
 import time
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -85,7 +87,8 @@ ALLOWLISTED_ERROR_CODES = frozenset({
 
 _ALERT_DEDUP_LOCK = threading.Lock()
 DEFAULT_ALERT_COOLDOWN_MINUTES = 60
-ALERT_INFLIGHT_LEASE_SECONDS = 45
+ALERT_INFLIGHT_LEASE_SECONDS = 120
+CAS_MAX_ATTEMPTS = 4
 
 _BACKUP_KIND_TO_ALERT_TYPE = {
     "database": "database_backup",
@@ -292,30 +295,64 @@ def _parse_iso(ts: Optional[str]) -> Optional[datetime]:
 class LocalMonitorStore:
     """File-backed monitoring store for isolated local/CI testing (zero network calls)."""
 
+    _LOCK = threading.Lock()
+
     def __init__(self, root_dir: Path) -> None:
         self.root = root_dir
 
     def is_configured(self) -> bool:
         return True
 
-    def get_json(self, key: str) -> tuple[Optional[dict[str, Any]], str]:
+    @staticmethod
+    def _etag_for_bytes(raw: bytes) -> str:
+        return f'"{hashlib.sha256(raw).hexdigest()}"'
+
+    def get_json_with_etag(self, key: str) -> tuple[Optional[dict[str, Any]], str, Optional[str]]:
         p = self.root / key
-        if not p.exists():
-            return None, "missing"
-        try:
-            data = json.loads(p.read_text(encoding="utf-8"))
-            if not isinstance(data, dict):
-                return None, "corrupt"
-            return data, "ok"
-        except Exception:
-            return None, "corrupt"
+        with self._LOCK:
+            if not p.exists():
+                return None, "missing", None
+            try:
+                raw = p.read_bytes()
+                data = json.loads(raw.decode("utf-8"))
+                if not isinstance(data, dict):
+                    return None, "corrupt", None
+                return data, "ok", self._etag_for_bytes(raw)
+            except Exception:
+                return None, "corrupt", None
+
+    def get_json(self, key: str) -> tuple[Optional[dict[str, Any]], str]:
+        data, status, _etag = self.get_json_with_etag(key)
+        return data, status
+
+    def put_json_conditional(
+        self,
+        key: str,
+        payload: dict[str, Any],
+        *,
+        if_match: Optional[str] = None,
+        if_none_match: Optional[str] = None,
+    ) -> tuple[bool, Optional[str]]:
+        p = self.root / key
+        raw = json.dumps(payload, indent=2).encode("utf-8")
+        with self._LOCK:
+            exists = p.exists()
+            if if_none_match == "*" and exists:
+                return False, "PreconditionFailed"
+            if if_match is not None:
+                if not exists:
+                    return False, "PreconditionFailed"
+                current_etag = self._etag_for_bytes(p.read_bytes())
+                if current_etag != if_match:
+                    return False, "PreconditionFailed"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            tmp = p.with_suffix(f".{uuid.uuid4().hex[:8]}.tmp")
+            tmp.write_bytes(raw)
+            tmp.replace(p)
+            return True, self._etag_for_bytes(raw)
 
     def put_json(self, key: str, payload: dict[str, Any]) -> None:
-        p = self.root / key
-        p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-        tmp.replace(p)
+        self.put_json_conditional(key, payload)
 
 
 class R2MonitorStore:
@@ -323,6 +360,7 @@ class R2MonitorStore:
     Separate Cloudflare R2 client scoped exclusively to BACKUP_MONITOR_S3_* credentials.
     Enforces bounded timeouts (3s connect, 4s read, max 1 attempt) so R2 outages never
     hang the Super Admin System Health endpoint.
+    Supports atomic ETag conditional PutObject (`If-None-Match: "*"` and `If-Match`).
     """
 
     def __init__(self) -> None:
@@ -357,36 +395,65 @@ class R2MonitorStore:
             )
         return self._client
 
-    def get_json(self, key: str) -> tuple[Optional[dict[str, Any]], str]:
+    def get_json_with_etag(self, key: str) -> tuple[Optional[dict[str, Any]], str, Optional[str]]:
         if not self.is_configured():
-            return None, "not_configured"
+            return None, "not_configured", None
         try:
             resp = self._get_client().get_object(Bucket=self.bucket, Key=key)
             raw = resp["Body"].read()
+            etag = resp.get("ETag")
         except Exception as exc:
             err_code = str(getattr(exc, "response", {}).get("Error", {}).get("Code", ""))
             if err_code in ("NoSuchKey", "404") or "NoSuchKey" in str(exc):
-                return None, "missing"
+                return None, "missing", None
             logger.warning("Backup monitor R2 read unavailable (%s)", type(exc).__name__)
-            return None, "unavailable"
+            return None, "unavailable", None
         try:
             data = json.loads(raw.decode("utf-8"))
             if not isinstance(data, dict):
-                return None, "corrupt"
-            return data, "ok"
+                return None, "corrupt", None
+            return data, "ok", str(etag) if etag else None
         except Exception:
-            return None, "corrupt"
+            return None, "corrupt", None
 
-    def put_json(self, key: str, payload: dict[str, Any]) -> None:
+    def get_json(self, key: str) -> tuple[Optional[dict[str, Any]], str]:
+        data, status, _etag = self.get_json_with_etag(key)
+        return data, status
+
+    def put_json_conditional(
+        self,
+        key: str,
+        payload: dict[str, Any],
+        *,
+        if_match: Optional[str] = None,
+        if_none_match: Optional[str] = None,
+    ) -> tuple[bool, Optional[str]]:
         if not self.is_configured():
             raise RuntimeError("Backup monitoring R2 credentials not configured")
         body = json.dumps(payload, indent=2).encode("utf-8")
-        self._get_client().put_object(
-            Bucket=self.bucket,
-            Key=key,
-            Body=body,
-            ContentType="application/json",
-        )
+        kwargs: dict[str, Any] = {
+            "Bucket": self.bucket,
+            "Key": key,
+            "Body": body,
+            "ContentType": "application/json",
+        }
+        if if_none_match is not None:
+            kwargs["IfNoneMatch"] = if_none_match
+        elif if_match is not None:
+            kwargs["IfMatch"] = if_match
+        try:
+            resp = self._get_client().put_object(**kwargs)
+            return True, str(resp.get("ETag")) if isinstance(resp, dict) and resp.get("ETag") else None
+        except Exception as exc:
+            resp_meta = getattr(exc, "response", None) if isinstance(getattr(exc, "response", None), dict) else {}
+            err_code = str(resp_meta.get("Error", {}).get("Code", ""))
+            http_code = resp_meta.get("ResponseMetadata", {}).get("HTTPStatusCode")
+            if err_code in ("PreconditionFailed", "ConditionalRequestConflict") or http_code in (409, 412):
+                return False, "PreconditionFailed"
+            raise
+
+    def put_json(self, key: str, payload: dict[str, Any]) -> None:
+        self.put_json_conditional(key, payload)
 
 
 def get_default_monitor_store() -> Optional[Any]:
@@ -926,24 +993,50 @@ def _normalize_alert_type(alert_type: str) -> str:
     return re.sub(r"[^a-z0-9_]", "", str(alert_type or "system").lower())[:40] or "system"
 
 
+def _read_store_with_etag(active_store: Any, key: str) -> tuple[Optional[dict[str, Any]], str, Optional[str]]:
+    if hasattr(active_store, "get_json_with_etag"):
+        return active_store.get_json_with_etag(key)
+    data, status = active_store.get_json(key)
+    return data, status, None
+
+
+def _write_store_conditional(
+    active_store: Any,
+    key: str,
+    payload: dict[str, Any],
+    *,
+    status: str,
+    etag: Optional[str],
+) -> tuple[bool, Optional[str]]:
+    if hasattr(active_store, "put_json_conditional"):
+        if status == "missing":
+            return active_store.put_json_conditional(key, payload, if_none_match="*")
+        if etag:
+            return active_store.put_json_conditional(key, payload, if_match=etag)
+        return active_store.put_json_conditional(key, payload)
+    active_store.put_json(key, payload)
+    return True, None
+
+
 def build_alert_idempotency_key(
     alert_type: str,
     error_code: Any,
     *,
+    incident_id: Optional[str] = None,
     now: Optional[datetime] = None,
     cooldown_minutes: Optional[int] = None,
 ) -> str:
     """
-    Build a deterministic Resend Idempotency-Key stable across retries and concurrent
-    workers within the same cooldown window for a given (alert_type, error_code).
+    Build a Resend Idempotency-Key that stays identical across all retries of the
+    same incident, while generating a fresh key for each genuine new incident after
+    recovery or cooldown expiry (avoiding Resend's 24-hour key retention conflicts).
     """
-    ref = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
-    cd = get_alert_cooldown_minutes(cooldown_minutes)
-    window_sec = max(60, cd * 60)
-    bucket = int(ref.timestamp()) // window_sec
     safe_type = _normalize_alert_type(alert_type)
     safe_code = sanitize_allowlisted_error_code(error_code)
-    return f"clockin-alert-{safe_type}-{safe_code}-{bucket}"[:200]
+    token = re.sub(r"[^A-Za-z0-9_-]", "", str(incident_id or ""))[:24]
+    if not token:
+        token = uuid.uuid4().hex[:12]
+    return f"clockin-alert-{safe_type}-{safe_code}-{token}"[:200]
 
 
 def acquire_alert_dispatch_slot(
@@ -953,18 +1046,23 @@ def acquire_alert_dispatch_slot(
     cooldown_minutes: Optional[int] = None,
     store: Optional[Any] = None,
     now: Optional[datetime] = None,
-) -> tuple[bool, str]:
+) -> tuple[bool, str, str]:
     """
     Check persistent R2 alert deduplication state (`status/alert_submission.json`)
-    and claim a short in-flight lease before dispatching an operational alert.
+    and atomically claim an in-flight lease using ETag conditional PutObject
+    (`If-None-Match: "*"` on creation, `If-Match: <etag>` on update).
     - Separate alert types and error codes never suppress one another.
     - Failed submissions do NOT activate cooldown (only confirmed submissions do).
-    - If R2 monitoring is unconfigured or unavailable, fails open so critical alerts
-      are still attempted safely (with deterministic Idempotency-Key protection).
+    - Concurrent workers racing for the same (alert_type, error_code) resolve via
+      CAS conflict re-read so at most one worker dispatches.
+    - Returns `(allowed, reason, incident_id)` where `incident_id` is a fresh token
+      for this genuine incident (preventing Resend 24h idempotency collisions after
+      recovery or cooldown expiry).
     """
     cd_min = get_alert_cooldown_minutes(cooldown_minutes)
+    fresh_incident = uuid.uuid4().hex[:12]
     if cd_min <= 0:
-        return True, "cooldown_disabled"
+        return True, "cooldown_disabled", fresh_incident
 
     ref = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     safe_type = _normalize_alert_type(alert_type)
@@ -975,51 +1073,102 @@ def acquire_alert_dispatch_slot(
     with _ALERT_DEDUP_LOCK:
         active_store = store if store is not None else get_default_monitor_store()
         if active_store is None:
-            return True, "store_unconfigured"
+            return True, "store_unconfigured", fresh_incident
         try:
-            existing, status = active_store.get_json(key)
-            if status in ("unavailable", "corrupt"):
-                return True, "store_unavailable"
-            doc: dict[str, Any] = dict(existing) if (status == "ok" and isinstance(existing, dict)) else {}
-            dedup = dict(doc.get("dedup_state") or {}) if isinstance(doc.get("dedup_state"), dict) else {}
-            entry = dedup.get(dedup_key) if isinstance(dedup.get(dedup_key), dict) else {}
+            for _attempt in range(CAS_MAX_ATTEMPTS):
+                existing, status, etag = _read_store_with_etag(active_store, key)
+                if status in ("unavailable", "corrupt"):
+                    return True, "store_unavailable", fresh_incident
+                doc: dict[str, Any] = dict(existing) if (status == "ok" and isinstance(existing, dict)) else {}
+                dedup = dict(doc.get("dedup_state") or {}) if isinstance(doc.get("dedup_state"), dict) else {}
+                entry = dedup.get(dedup_key) if isinstance(dedup.get(dedup_key), dict) else {}
 
-            last_sub = entry.get("last_submitted_at")
-            if isinstance(last_sub, str) and last_sub:
-                try:
-                    last_dt = datetime.fromisoformat(last_sub.replace("Z", "+00:00"))
-                    if last_dt.tzinfo is None:
-                        last_dt = last_dt.replace(tzinfo=timezone.utc)
-                    if (ref - last_dt) < timedelta(minutes=cd_min):
-                        return False, "cooldown_active"
-                except Exception:
-                    pass
+                last_sub = entry.get("last_submitted_at")
+                if isinstance(last_sub, str) and last_sub:
+                    last_dt = _parse_iso(last_sub)
+                    if last_dt is not None and (ref - last_dt) < timedelta(minutes=cd_min):
+                        return False, "cooldown_active", ""
 
-            inflight = entry.get("inflight_until")
-            if isinstance(inflight, str) and inflight:
-                try:
-                    inf_dt = datetime.fromisoformat(inflight.replace("Z", "+00:00"))
-                    if inf_dt.tzinfo is None:
-                        inf_dt = inf_dt.replace(tzinfo=timezone.utc)
-                    if ref < inf_dt:
-                        return False, "inflight_duplicate"
-                except Exception:
-                    pass
+                inflight = entry.get("inflight_until")
+                if isinstance(inflight, str) and inflight:
+                    inf_dt = _parse_iso(inflight)
+                    if inf_dt is not None and ref < inf_dt:
+                        return False, "inflight_duplicate", ""
 
-            new_entry = dict(entry)
-            new_entry["inflight_until"] = (ref + timedelta(seconds=ALERT_INFLIGHT_LEASE_SECONDS)).isoformat()
-            dedup[dedup_key] = new_entry
-            doc["schema_version"] = 1
-            doc["kind"] = "alert_submission"
-            doc["dedup_state"] = dedup
-            active_store.put_json(key, doc)
-            return True, "acquired"
+                new_entry = dict(entry)
+                new_entry["inflight_until"] = (ref + timedelta(seconds=ALERT_INFLIGHT_LEASE_SECONDS)).isoformat()
+                new_entry["incident_id"] = fresh_incident
+                dedup[dedup_key] = new_entry
+                doc["schema_version"] = 1
+                doc["kind"] = "alert_submission"
+                doc["dedup_state"] = dedup
+                written, err_reason = _write_store_conditional(
+                    active_store, key, doc, status=status, etag=etag
+                )
+                if written:
+                    return True, "acquired", fresh_incident
+                if err_reason != "PreconditionFailed":
+                    return True, "store_unavailable", fresh_incident
+            # CAS conflict persisted across all rounds -> another worker won the slot
+            return False, "cas_conflict", ""
         except Exception as exc:
             logger.warning(
                 "Alert dedup store unavailable; proceeding fail-open (error_code=%s)",
                 sanitize_allowlisted_error_code(exc),
             )
-            return True, "store_unavailable"
+            return True, "store_unavailable", fresh_incident
+
+
+def renew_alert_dispatch_lease(
+    alert_type: str,
+    error_code: Any,
+    incident_id: str,
+    *,
+    store: Optional[Any] = None,
+    now: Optional[datetime] = None,
+) -> bool:
+    """
+    Extend the in-flight lease before a retry sleep so slow HTTP timeouts or
+    Retry-After waits cannot let another worker dispatch a duplicate alert.
+    """
+    if not incident_id:
+        return False
+    ref = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    safe_type = _normalize_alert_type(alert_type)
+    safe_code = sanitize_allowlisted_error_code(error_code)
+    dedup_key = f"{safe_type}:{safe_code}"
+    key = STATUS_KEYS["alert_submission"]
+
+    with _ALERT_DEDUP_LOCK:
+        active_store = store if store is not None else get_default_monitor_store()
+        if active_store is None:
+            return False
+        try:
+            for _attempt in range(CAS_MAX_ATTEMPTS):
+                existing, status, etag = _read_store_with_etag(active_store, key)
+                if status != "ok" or not isinstance(existing, dict):
+                    return False
+                dedup = dict(existing.get("dedup_state") or {}) if isinstance(existing.get("dedup_state"), dict) else {}
+                entry = dict(dedup.get(dedup_key) or {}) if isinstance(dedup.get(dedup_key), dict) else {}
+                if entry.get("incident_id") != incident_id:
+                    return False
+                entry["inflight_until"] = (ref + timedelta(seconds=ALERT_INFLIGHT_LEASE_SECONDS)).isoformat()
+                dedup[dedup_key] = entry
+                doc = dict(existing)
+                doc["dedup_state"] = dedup
+                written, err_reason = _write_store_conditional(
+                    active_store, key, doc, status=status, etag=etag
+                )
+                if written:
+                    return True
+                if err_reason != "PreconditionFailed":
+                    return False
+        except Exception as exc:
+            logger.warning(
+                "Alert lease renewal failed (non-fatal, error_code=%s)",
+                sanitize_allowlisted_error_code(exc),
+            )
+    return False
 
 
 def finalize_alert_dispatch_slot(
@@ -1027,12 +1176,14 @@ def finalize_alert_dispatch_slot(
     error_code: Any,
     *,
     submitted: bool,
+    incident_id: Optional[str] = None,
     store: Optional[Any] = None,
     now: Optional[datetime] = None,
 ) -> None:
     """
     Release in-flight lease and record cooldown timestamp ONLY when the provider
-    accepted the alert submission (`submitted=True`). Non-fatal on R2 errors.
+    accepted the alert submission (`submitted=True`), using ETag CAS so concurrent
+    updates to other alert keys are never overwritten. Non-fatal on R2 errors.
     """
     ref = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     safe_type = _normalize_alert_type(alert_type)
@@ -1045,23 +1196,33 @@ def finalize_alert_dispatch_slot(
         if active_store is None:
             return
         try:
-            existing, status = active_store.get_json(key)
-            if status in ("unavailable", "corrupt"):
-                return
-            doc: dict[str, Any] = dict(existing) if (status == "ok" and isinstance(existing, dict)) else {}
-            dedup = dict(doc.get("dedup_state") or {}) if isinstance(doc.get("dedup_state"), dict) else {}
-            entry = dict(dedup.get(dedup_key) or {}) if isinstance(dedup.get(dedup_key), dict) else {}
-            entry.pop("inflight_until", None)
-            if submitted:
-                entry["last_submitted_at"] = ref.isoformat()
-            if entry:
-                dedup[dedup_key] = entry
-            else:
-                dedup.pop(dedup_key, None)
-            doc["schema_version"] = 1
-            doc["kind"] = "alert_submission"
-            doc["dedup_state"] = dedup
-            active_store.put_json(key, doc)
+            for _attempt in range(CAS_MAX_ATTEMPTS):
+                existing, status, etag = _read_store_with_etag(active_store, key)
+                if status in ("unavailable", "corrupt"):
+                    return
+                doc: dict[str, Any] = dict(existing) if (status == "ok" and isinstance(existing, dict)) else {}
+                dedup = dict(doc.get("dedup_state") or {}) if isinstance(doc.get("dedup_state"), dict) else {}
+                entry = dict(dedup.get(dedup_key) or {}) if isinstance(dedup.get(dedup_key), dict) else {}
+                if incident_id and entry.get("incident_id") not in (None, incident_id):
+                    # Another incident already owns this slot; do not clobber it
+                    return
+                entry.pop("inflight_until", None)
+                if submitted:
+                    entry["last_submitted_at"] = ref.isoformat()
+                else:
+                    entry.pop("incident_id", None)
+                if entry:
+                    dedup[dedup_key] = entry
+                else:
+                    dedup.pop(dedup_key, None)
+                doc["schema_version"] = 1
+                doc["kind"] = "alert_submission"
+                doc["dedup_state"] = dedup
+                written, err_reason = _write_store_conditional(
+                    active_store, key, doc, status=status, etag=etag
+                )
+                if written or err_reason != "PreconditionFailed":
+                    return
         except Exception as exc:
             logger.warning(
                 "Alert dedup finalize failed (non-fatal, error_code=%s)",
@@ -1076,7 +1237,7 @@ def clear_alert_cooldown(
 ) -> None:
     """
     Clear deduplication suppression entries for `alert_type` after a successful
-    recovery run so any subsequent new failure alerts immediately. Non-fatal.
+    recovery run using ETag CAS so any subsequent new failure alerts immediately.
     """
     safe_type = _normalize_alert_type(alert_type)
     prefix = f"{safe_type}:"
@@ -1087,18 +1248,23 @@ def clear_alert_cooldown(
         if active_store is None:
             return
         try:
-            existing, status = active_store.get_json(key)
-            if status != "ok" or not isinstance(existing, dict):
-                return
-            dedup = existing.get("dedup_state")
-            if not isinstance(dedup, dict):
-                return
-            filtered = {k: v for k, v in dedup.items() if not str(k).startswith(prefix)}
-            if len(filtered) == len(dedup):
-                return
-            doc = dict(existing)
-            doc["dedup_state"] = filtered
-            active_store.put_json(key, doc)
+            for _attempt in range(CAS_MAX_ATTEMPTS):
+                existing, status, etag = _read_store_with_etag(active_store, key)
+                if status != "ok" or not isinstance(existing, dict):
+                    return
+                dedup = existing.get("dedup_state")
+                if not isinstance(dedup, dict):
+                    return
+                filtered = {k: v for k, v in dedup.items() if not str(k).startswith(prefix)}
+                if len(filtered) == len(dedup):
+                    return
+                doc = dict(existing)
+                doc["dedup_state"] = filtered
+                written, err_reason = _write_store_conditional(
+                    active_store, key, doc, status=status, etag=etag
+                )
+                if written or err_reason != "PreconditionFailed":
+                    return
         except Exception as exc:
             logger.warning(
                 "Alert cooldown clear failed (non-fatal, error_code=%s)",
@@ -1145,33 +1311,44 @@ def publish_alert_submission_status(
     attempt_status = "submitted" if submitted else ("not_configured" if not configured else "failed")
 
     try:
-        existing, status = active_store.get_json(key)
-        doc: dict[str, Any] = dict(existing) if (status == "ok" and isinstance(existing, dict)) else {}
-        doc["schema_version"] = 1
-        doc["kind"] = "alert_submission"
-        doc["updated_at"] = now_iso
-        doc["last_attempt"] = {
-            "at": now_iso,
-            "status": attempt_status,
-            "channel": "resend_https",
-            "alert_type": safe_type,
-            "http_status": int(http_status) if http_status is not None else None,
-            "error_code": safe_err,
-            "delivery_confirmed": False,
-        }
-        if submitted:
-            doc["last_successful_submission"] = {
+        for _attempt in range(CAS_MAX_ATTEMPTS):
+            existing, status, etag = _read_store_with_etag(active_store, key)
+            doc: dict[str, Any] = dict(existing) if (status == "ok" and isinstance(existing, dict)) else {}
+            doc["schema_version"] = 1
+            doc["kind"] = "alert_submission"
+            doc["updated_at"] = now_iso
+            doc["last_attempt"] = {
                 "at": now_iso,
+                "status": attempt_status,
                 "channel": "resend_https",
                 "alert_type": safe_type,
                 "http_status": int(http_status) if http_status is not None else None,
+                "error_code": safe_err,
                 "delivery_confirmed": False,
             }
-        active_store.put_json(key, doc)
+            if submitted:
+                doc["last_successful_submission"] = {
+                    "at": now_iso,
+                    "channel": "resend_https",
+                    "alert_type": safe_type,
+                    "http_status": int(http_status) if http_status is not None else None,
+                    "delivery_confirmed": False,
+                }
+            written, err_reason = _write_store_conditional(
+                active_store, key, doc, status=status, etag=etag
+            )
+            if written:
+                return {
+                    "monitoring_configured": True,
+                    "monitoring_status_published": True,
+                    "monitoring_error_code": None,
+                }
+            if err_reason != "PreconditionFailed":
+                break
         return {
             "monitoring_configured": True,
-            "monitoring_status_published": True,
-            "monitoring_error_code": None,
+            "monitoring_status_published": False,
+            "monitoring_error_code": "UnhandledError",
         }
     except Exception as exc:
         err = sanitize_allowlisted_error_code(exc)

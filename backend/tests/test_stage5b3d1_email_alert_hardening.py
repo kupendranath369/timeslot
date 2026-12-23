@@ -149,14 +149,13 @@ class Stage5B3D1EmailAlertHardeningTests(unittest.TestCase):
         self.assertEqual(len(sleeps), 2)
         self.assertEqual(monitoring._COUNTERS["email_failures"], self.before_failures + 1)
 
-    def test_05_rate_limiting_429_respects_retry_after(self):
+    def test_05_rate_limiting_429_respects_retry_after_without_premature_retry(self):
         sleeps: list[float] = []
-        r429 = MagicMock(status_code=429, headers={"Retry-After": "3"})
-        r429_capped = MagicMock(status_code=429, headers={"Retry-After": "999"})
+        r429_ok = MagicMock(status_code=429, headers={"Retry-After": "3"})
         r200 = MagicMock(status_code=200, headers={})
         with patch.dict(os.environ, self.base_env, clear=False), patch(
             "backup_db.requests.post",
-            side_effect=[r429, r429_capped, r200],
+            side_effect=[r429_ok, r200],
         ) as mp:
             ok = backup_db.send_failure_alert(
                 "[Clock-In] Employee Storage Backup FAILED",
@@ -166,9 +165,26 @@ class Stage5B3D1EmailAlertHardeningTests(unittest.TestCase):
                 sleep_fn=sleeps.append,
             )
         self.assertTrue(ok)
-        self.assertEqual(mp.call_count, 3)
-        self.assertEqual(sleeps[0], 3.0)
-        self.assertEqual(sleeps[1], 10.0, "Retry-After must be safely capped at 10s")
+        self.assertEqual(mp.call_count, 2)
+        self.assertEqual(sleeps, [3.0])
+
+        # Long Retry-After (>30s) must NOT retry prematurely — fail cleanly as AlertRateLimited
+        sleeps_long: list[float] = []
+        r429_long = MagicMock(status_code=429, headers={"Retry-After": "120"})
+        with patch.dict(os.environ, self.base_env, clear=False), patch(
+            "backup_db.requests.post",
+            return_value=r429_long,
+        ) as mp2:
+            ok2 = backup_db.send_failure_alert(
+                "[Clock-In] Employee Storage Backup FAILED",
+                "Error code: TimeoutError",
+                alert_type="storage_backup",
+                error_code="TimeoutError",
+                sleep_fn=sleeps_long.append,
+            )
+        self.assertFalse(ok2)
+        self.assertEqual(mp2.call_count, 1, "Must not retry prematurely when Retry-After exceeds max wait")
+        self.assertEqual(sleeps_long, [])
 
     def test_06_duplicate_suppression_isolates_alert_types_and_error_codes(self):
         mock_ok = MagicMock(status_code=200, headers={})
@@ -299,6 +315,173 @@ class Stage5B3D1EmailAlertHardeningTests(unittest.TestCase):
                 )
         self.assertEqual(ctx.exception.status_code, 503)
         self.assertEqual(monitoring._COUNTERS["email_failures"], before + 1)
+
+    def test_12_r2_etag_conditional_cas_initial_create_and_conflict(self):
+        from utils.backup_monitoring import R2MonitorStore, acquire_alert_dispatch_slot
+
+        class _FakeR2S3:
+            def __init__(self):
+                self.lock = threading.Lock()
+                self.objects: dict[str, tuple[bytes, str]] = {}
+                self.ver = 0
+                self.if_none_match_seen = 0
+                self.if_match_seen = 0
+                self.conflicts = 0
+
+            def get_object(self, Bucket, Key):
+                with self.lock:
+                    if Key not in self.objects:
+                        err = Exception("NoSuchKey")
+                        err.response = {"Error": {"Code": "NoSuchKey"}}
+                        raise err
+                    raw, etag = self.objects[Key]
+                    body = MagicMock()
+                    body.read.return_value = raw
+                    return {"Body": body, "ETag": etag}
+
+            def put_object(self, Bucket, Key, Body, ContentType="application/json", **kwargs):
+                with self.lock:
+                    if kwargs.get("IfNoneMatch") == "*":
+                        self.if_none_match_seen += 1
+                        if Key in self.objects:
+                            self.conflicts += 1
+                            err = Exception("PreconditionFailed")
+                            err.response = {"Error": {"Code": "PreconditionFailed"}, "ResponseMetadata": {"HTTPStatusCode": 412}}
+                            raise err
+                    elif "IfMatch" in kwargs:
+                        self.if_match_seen += 1
+                        if Key not in self.objects or self.objects[Key][1] != kwargs["IfMatch"]:
+                            self.conflicts += 1
+                            err = Exception("PreconditionFailed")
+                            err.response = {"Error": {"Code": "PreconditionFailed"}, "ResponseMetadata": {"HTTPStatusCode": 412}}
+                            raise err
+                    self.ver += 1
+                    etag = f'"etag-v{self.ver}"'
+                    self.objects[Key] = (Body, etag)
+                    return {"ETag": etag}
+
+        fake_s3 = _FakeR2S3()
+        r2_env = {
+            **self.base_env,
+            "BACKUP_MONITOR_LOCAL_DIR": "",
+            "BACKUP_MONITOR_S3_BUCKET": "clockin-backup-status",
+            "BACKUP_MONITOR_S3_ENDPOINT_URL": "https://acct.r2.cloudflarestorage.com",
+            "BACKUP_MONITOR_S3_ACCESS_KEY_ID": "ak",
+            "BACKUP_MONITOR_S3_SECRET_ACCESS_KEY": "sk",
+        }
+        with patch.dict(os.environ, r2_env, clear=False):
+            store = R2MonitorStore()
+            store._client = fake_s3
+            t0 = datetime(2026, 12, 23, 12, 0, 0, tzinfo=timezone.utc)
+
+            # Initial creation uses IfNoneMatch="*"
+            ok1, reason1, inc1 = acquire_alert_dispatch_slot("database_backup", "TimeoutError", store=store, now=t0)
+            self.assertTrue(ok1)
+            self.assertEqual(reason1, "acquired")
+            self.assertTrue(bool(inc1))
+            self.assertEqual(fake_s3.if_none_match_seen, 1)
+
+            # Direct conditional conflict test: stale IfMatch fails with PreconditionFailed
+            written, err_reason = store.put_json_conditional(
+                STATUS_KEYS["alert_submission"], {"stale": True}, if_match='"stale-etag"'
+            )
+            self.assertFalse(written)
+            self.assertEqual(err_reason, "PreconditionFailed")
+            self.assertEqual(fake_s3.conflicts, 1)
+
+            # Second independent worker attempting same alert sees inflight_duplicate
+            ok2, reason2, _ = acquire_alert_dispatch_slot("database_backup", "TimeoutError", store=store, now=t0)
+            self.assertFalse(ok2)
+            self.assertEqual(reason2, "inflight_duplicate")
+
+    def test_13_concurrent_different_alert_types_preserve_both_states(self):
+        mock_ok = MagicMock(status_code=200, headers={})
+        t0 = datetime(2026, 12, 23, 12, 0, 0, tzinfo=timezone.utc)
+        barrier = threading.Barrier(2)
+        results: list[bool] = []
+
+        def run_alert(atype: str):
+            barrier.wait()
+            results.append(
+                backup_db.send_failure_alert(
+                    f"Fail {atype}",
+                    "Error code: TimeoutError",
+                    alert_type=atype,
+                    error_code="TimeoutError",
+                    sleep_fn=lambda _: None,
+                    now_fn=lambda: t0,
+                )
+            )
+
+        with patch.dict(os.environ, self.base_env, clear=False), patch("backup_db.requests.post", return_value=mock_ok) as mp:
+            t1 = threading.Thread(target=run_alert, args=("database_backup",))
+            t2 = threading.Thread(target=run_alert, args=("incremental_journal",))
+            t1.start()
+            t2.start()
+            t1.join(timeout=5)
+            t2.join(timeout=5)
+            store = get_default_monitor_store()
+            doc, st = store.get_json(STATUS_KEYS["alert_submission"])
+        self.assertEqual(st, "ok")
+        self.assertEqual(results, [True, True])
+        self.assertEqual(mp.call_count, 2)
+        dedup = doc.get("dedup_state") or {}
+        self.assertIn("database_backup:TimeoutError", dedup)
+        self.assertIn("incremental_journal:TimeoutError", dedup)
+
+    def test_14_idempotency_identical_across_retries_and_fresh_after_recovery(self):
+        t0 = datetime(2026, 12, 23, 12, 0, 0, tzinfo=timezone.utc)
+        t_after_recovery = t0 + timedelta(minutes=5)  # Still inside same 60m clock window!
+        mock_ok = MagicMock(status_code=200, headers={})
+        with patch.dict(os.environ, self.base_env, clear=False), patch(
+            "backup_db.requests.post",
+            side_effect=[TimeoutError("slow net"), mock_ok, mock_ok],
+        ) as mp:
+            # Incident 1: fails on attempt 1, succeeds on retry 2
+            self.assertTrue(
+                backup_db.send_failure_alert(
+                    "[Clock-In] Automated Backup FAILED",
+                    "Error code: TimeoutError",
+                    alert_type="database_backup",
+                    error_code="TimeoutError",
+                    sleep_fn=lambda _: None,
+                    now_fn=lambda: t0,
+                )
+            )
+            # Recovery clears cooldown
+            publish_backup_status_detailed("database", success=True, duration_ms=80, encrypted=True, uploaded_to_r2=True, verified_in_r2=True)
+            # Incident 2 (5 min later, same hour): MUST get a fresh Idempotency-Key!
+            self.assertTrue(
+                backup_db.send_failure_alert(
+                    "[Clock-In] Automated Backup FAILED",
+                    "Error code: TimeoutError",
+                    alert_type="database_backup",
+                    error_code="TimeoutError",
+                    sleep_fn=lambda _: None,
+                    now_fn=lambda: t_after_recovery,
+                )
+            )
+        self.assertEqual(mp.call_count, 3)
+        # Retries of Incident 1 have identical Idempotency-Key AND identical payload
+        self.assertEqual(mp.call_args_list[0][1]["headers"]["Idempotency-Key"], mp.call_args_list[1][1]["headers"]["Idempotency-Key"])
+        self.assertEqual(mp.call_args_list[0][1]["json"], mp.call_args_list[1][1]["json"])
+        # Incident 2 after recovery has a FRESH Idempotency-Key (never collides with Resend 24h cache)
+        self.assertNotEqual(mp.call_args_list[1][1]["headers"]["Idempotency-Key"], mp.call_args_list[2][1]["headers"]["Idempotency-Key"])
+
+    def test_15_lease_duration_exceeds_retry_window_and_blocks_slow_duplicate(self):
+        from utils.backup_monitoring import ALERT_INFLIGHT_LEASE_SECONDS, acquire_alert_dispatch_slot
+
+        self.assertGreaterEqual(ALERT_INFLIGHT_LEASE_SECONDS, 90)
+        t0 = datetime(2026, 12, 23, 12, 0, 0, tzinfo=timezone.utc)
+        t_during_slow_retry = t0 + timedelta(seconds=55)  # Beyond old 45s lease, within new 120s lease
+        with patch.dict(os.environ, self.base_env, clear=False):
+            store = get_default_monitor_store()
+            ok1, reason1, _ = acquire_alert_dispatch_slot("database_backup", "TimeoutError", store=store, now=t0)
+            self.assertTrue(ok1)
+            self.assertEqual(reason1, "acquired")
+            ok2, reason2, _ = acquire_alert_dispatch_slot("database_backup", "TimeoutError", store=store, now=t_during_slow_retry)
+            self.assertFalse(ok2)
+            self.assertEqual(reason2, "inflight_duplicate")
 
 
 if __name__ == "__main__":

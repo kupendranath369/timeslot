@@ -262,16 +262,18 @@ def encrypt_snapshot(collections_data: dict[str, list[dict[str, Any]]], key_str:
     return encrypted, digest
 
 
-def _parse_retry_after_seconds(header_val: str | None, *, cap_seconds: float = 10.0) -> float | None:
-    """Parse HTTP Retry-After header (delta-seconds or HTTP-date), capped safely."""
+MAX_RETRY_AFTER_WAIT_SECONDS = 30.0
+
+
+def _parse_retry_after_seconds(header_val: str | None) -> float | None:
+    """Parse HTTP Retry-After header (delta-seconds or HTTP-date) without truncating."""
     if not header_val:
         return None
     raw = str(header_val).strip()
     if not raw:
         return None
     try:
-        secs = float(raw)
-        return max(0.0, min(cap_seconds, secs))
+        return max(0.0, float(raw))
     except ValueError:
         pass
     try:
@@ -280,7 +282,7 @@ def _parse_retry_after_seconds(header_val: str | None, *, cap_seconds: float = 1
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
         delta = (dt - datetime.now(timezone.utc)).total_seconds()
-        return max(0.0, min(cap_seconds, delta))
+        return max(0.0, delta)
     except Exception:
         return None
 
@@ -318,6 +320,7 @@ def send_failure_alert(
         build_alert_idempotency_key,
         finalize_alert_dispatch_slot,
         publish_alert_submission_status,
+        renew_alert_dispatch_lease,
         sanitize_alert_summary,
         sanitize_allowlisted_error_code,
     )
@@ -351,7 +354,7 @@ def send_failure_alert(
     sleeper = sleep_fn if callable(sleep_fn) else _time.sleep
     retries = max(0, min(2, int(max_retries)))
 
-    allowed, _slot_reason = acquire_alert_dispatch_slot(
+    allowed, _slot_reason, incident_id = acquire_alert_dispatch_slot(
         alert_type,
         safe_code,
         cooldown_minutes=cooldown_minutes,
@@ -370,8 +373,7 @@ def send_failure_alert(
     idem_key = build_alert_idempotency_key(
         alert_type,
         safe_code,
-        now=ref_now,
-        cooldown_minutes=cooldown_minutes,
+        incident_id=incident_id,
     )
     headers = {
         "Authorization": f"Bearer {api_key}",
@@ -407,6 +409,7 @@ def send_failure_alert(
                     alert_type,
                     safe_code,
                     submitted=True,
+                    incident_id=incident_id,
                     store=store,
                     now=ref_now,
                 )
@@ -429,9 +432,18 @@ def send_failure_alert(
                 if attempt < retries:
                     resp_headers = getattr(resp, "headers", None) or {}
                     ra_val = resp_headers.get("Retry-After") or resp_headers.get("retry-after") if hasattr(resp_headers, "get") else None
-                    delay = _parse_retry_after_seconds(ra_val)
-                    if delay is None:
-                        delay = (backoff_base_sec * (2 ** attempt)) + random.uniform(0.0, max(0.0, jitter_max_sec))
+                    ra_secs = _parse_retry_after_seconds(ra_val)
+                    if ra_secs is not None and ra_secs > MAX_RETRY_AFTER_WAIT_SECONDS:
+                        # Never retry prematurely before server's Retry-After window
+                        break
+                    delay = (
+                        ra_secs
+                        if ra_secs is not None
+                        else (backoff_base_sec * (2 ** attempt)) + random.uniform(0.0, max(0.0, jitter_max_sec))
+                    )
+                    renew_alert_dispatch_lease(
+                        alert_type, safe_code, incident_id, store=store, now=ref_now
+                    )
                     sleeper(delay)
                     continue
                 break
@@ -440,6 +452,9 @@ def send_failure_alert(
                 last_error_code = "AlertHttpError"
                 if attempt < retries:
                     delay = (backoff_base_sec * (2 ** attempt)) + random.uniform(0.0, max(0.0, jitter_max_sec))
+                    renew_alert_dispatch_lease(
+                        alert_type, safe_code, incident_id, store=store, now=ref_now
+                    )
                     sleeper(delay)
                     continue
                 break
@@ -452,6 +467,9 @@ def send_failure_alert(
             last_error_code = sanitize_allowlisted_error_code(exc)
             if attempt < retries:
                 delay = (backoff_base_sec * (2 ** attempt)) + random.uniform(0.0, max(0.0, jitter_max_sec))
+                renew_alert_dispatch_lease(
+                    alert_type, safe_code, incident_id, store=store, now=ref_now
+                )
                 sleeper(delay)
                 continue
             break
@@ -461,6 +479,7 @@ def send_failure_alert(
         alert_type,
         safe_code,
         submitted=False,
+        incident_id=incident_id,
         store=store,
         now=ref_now,
     )
