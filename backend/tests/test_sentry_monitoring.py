@@ -62,6 +62,7 @@ class TestSentrySecureMonitoring(unittest.TestCase):
         sentry_sdk.init()  # disable client
         from utils import sentry_config
         sentry_config._SENTRY_ACTIVE = False
+        sentry_config._SENTRY_LAST_ERROR = None
         for k, v in self._saved_env.items():
             if v is None:
                 os.environ.pop(k, None)
@@ -247,6 +248,84 @@ class TestSentrySecureMonitoring(unittest.TestCase):
         os.environ["SENTRY_DSN"] = SYNTHETIC_DSN
         self.assertTrue(init_sentry(transport=FailingTransport()))
         capture_exception_safe(RuntimeError("Transport failure should be swallowed safely"))
+
+    def test_stage5b2a_dsn_validation_quotes_prefixes_and_accurate_status_labels(self):
+        from unittest.mock import patch
+        from utils.monitoring import get_runtime_telemetry
+        from utils.sentry_config import get_sentry_last_error, get_sentry_status_label, init_sentry
+
+        # 1. Missing and empty DSN -> "Not configured"
+        os.environ["SENTRY_ENABLED"] = "true"
+        os.environ.pop("SENTRY_DSN", None)
+        self.assertFalse(init_sentry(transport=MockTransport()))
+        self.assertEqual(get_sentry_status_label(), "Not configured")
+        self.assertIsNone(get_sentry_last_error())
+
+        os.environ["SENTRY_DSN"] = "   "
+        self.assertFalse(init_sentry(transport=MockTransport()))
+        self.assertEqual(get_sentry_status_label(), "Not configured")
+
+        # 2. Matching surrounding quotes (double & single) -> safely normalized -> "Configured"
+        for wrapped in (f'"{SYNTHETIC_DSN}"', f"'{SYNTHETIC_DSN}'", f'  "{SYNTHETIC_DSN}"  '):
+            os.environ["SENTRY_DSN"] = wrapped
+            self.assertTrue(init_sentry(transport=MockTransport()))
+            self.assertEqual(get_sentry_status_label(), "Configured")
+            self.assertEqual(get_runtime_telemetry()["external_monitoring"]["sentry"], "Configured")
+            self.assertIsNone(get_sentry_last_error())
+
+        # 3. Incorrect env-var prefix -> "Invalid DSN"
+        os.environ["SENTRY_DSN"] = f"SENTRY_DSN={SYNTHETIC_DSN}"
+        self.assertFalse(init_sentry(transport=MockTransport()))
+        self.assertEqual(get_sentry_status_label(), "Invalid DSN")
+        self.assertEqual(get_sentry_last_error(), "InvalidDsn")
+
+        # 4. Dashboard URL instead of ingest DSN -> "Invalid DSN"
+        os.environ["SENTRY_DSN"] = "https://sentry.io/organizations/redether/projects/clockin/"
+        self.assertFalse(init_sentry(transport=MockTransport()))
+        self.assertEqual(get_sentry_status_label(), "Invalid DSN")
+        self.assertEqual(get_sentry_last_error(), "InvalidDsn")
+
+        # 5. Disabled tracking clears stale error and returns "Disabled"
+        os.environ["SENTRY_ENABLED"] = "false"
+        os.environ["SENTRY_DSN"] = SYNTHETIC_DSN
+        self.assertFalse(init_sentry(transport=MockTransport()))
+        self.assertEqual(get_sentry_status_label(), "Disabled")
+        self.assertIsNone(get_sentry_last_error())
+
+        # 6. SDK import failure -> "Initialization failed" (SdkImportError)
+        os.environ["SENTRY_ENABLED"] = "true"
+        os.environ["SENTRY_DSN"] = SYNTHETIC_DSN
+        real_import = __import__
+
+        def _fail_sentry_import(name, *args, **kwargs):
+            if name == "sentry_sdk" or str(name).startswith("sentry_sdk."):
+                raise ImportError("Simulated missing sentry_sdk")
+            return real_import(name, *args, **kwargs)
+
+        with patch("builtins.__import__", side_effect=_fail_sentry_import):
+            self.assertFalse(init_sentry(transport=MockTransport()))
+            self.assertEqual(get_sentry_status_label(), "Initialization failed")
+            self.assertEqual(get_sentry_last_error(), "SdkImportError")
+
+        # 7. SDK initialization failure -> "Initialization failed" (SdkInitError), zero DSN/raw exception in logs
+        with (
+            patch("sentry_sdk.init", side_effect=RuntimeError(f"Secret crash with {SYNTHETIC_DSN}")),
+            self.assertLogs("clockin.sentry", level="WARNING") as log_cm,
+        ):
+            self.assertFalse(init_sentry(transport=MockTransport()))
+            self.assertEqual(get_sentry_status_label(), "Initialization failed")
+            self.assertEqual(get_sentry_last_error(), "SdkInitError")
+        log_text = "\n".join(log_cm.output)
+        self.assertIn("SdkInitError", log_text)
+        self.assertNotIn(SYNTHETIC_DSN, log_text)
+        self.assertNotIn("Secret crash", log_text)
+
+        # 8. Successful recovery after configuration correction clears stale error -> "Configured"
+        os.environ["SENTRY_DSN"] = SYNTHETIC_DSN
+        self.assertTrue(init_sentry(transport=MockTransport()))
+        self.assertEqual(get_sentry_status_label(), "Configured")
+        self.assertEqual(get_runtime_telemetry()["external_monitoring"]["sentry"], "Configured")
+        self.assertIsNone(get_sentry_last_error())
 
 
 if __name__ == "__main__":
