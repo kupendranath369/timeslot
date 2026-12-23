@@ -20,6 +20,8 @@ export type RegKind =
   | "face_verification_failure"
   | "official_external_duty";
 
+const VALID_HHMM = /^([01]\d|2[0-3]):[0-5]\d$/;
+
 export function RegularizeSheet({
   visible,
   onClose,
@@ -29,6 +31,8 @@ export function RegularizeSheet({
   initialKind,
   recordedCheckInLabel,
   assignedShiftLabel,
+  scheduledShiftEnd,
+  isOvernightShift,
 }: {
   visible: boolean;
   onClose: () => void;
@@ -38,14 +42,20 @@ export function RegularizeSheet({
   initialKind?: RegKind;
   recordedCheckInLabel?: string;
   assignedShiftLabel?: string;
+  scheduledShiftEnd?: string;
+  isOvernightShift?: boolean;
 }) {
   const { colors } = useTheme();
   const toast = useToast();
   const qc = useQueryClient();
+  const resolvedInitKind: RegKind = initialKind ?? "missed_check_in";
   const [date, setDate] = useState(initialDate ?? dayjs().subtract(1, "day").format("YYYY-MM-DD"));
-  const [kind, setKind] = useState<RegKind>(initialKind ?? "missed_check_in");
+  const [kind, setKind] = useState<RegKind>(resolvedInitKind);
   const [pin, setPin] = useState(initialIn || "09:30");
-  const [pout, setPout] = useState(initialOut || "18:30");
+  // Stage 5C.1F: For missed_check_out, NEVER prefill a fabricated or shift-end checkout time.
+  const [pout, setPout] = useState(
+    resolvedInitKind === "missed_check_out" ? (initialOut || "") : (initialOut || "18:30"),
+  );
   const [reason, setReason] = useState("");
   const [error, setError] = useState("");
 
@@ -53,14 +63,25 @@ export function RegularizeSheet({
   if (visible !== prevVisible) {
     setPrevVisible(visible);
     if (visible) {
+      const nextKind: RegKind = initialKind ?? "missed_check_in";
       setDate(initialDate ?? dayjs().subtract(1, "day").format("YYYY-MM-DD"));
-      setKind(initialKind ?? "missed_check_in");
+      setKind(nextKind);
       setPin(initialIn || "09:30");
-      setPout(initialOut || "18:30");
+      setPout(nextKind === "missed_check_out" ? (initialOut || "") : (initialOut || "18:30"));
       setError("");
       setReason("");
     }
   }
+
+  const handleKindChange = (nextKind: RegKind) => {
+    setKind(nextKind);
+    setError("");
+    if (nextKind === "missed_check_out" && !initialOut) {
+      setPout("");
+    } else if (nextKind !== "missed_check_out" && !pout) {
+      setPout(initialOut || "18:30");
+    }
+  };
 
   const m = useMutation({
     mutationFn: () => api("/attendance/regularize", { body: { date, kind, punch_in: pin, punch_out: pout, reason } }),
@@ -73,7 +94,30 @@ export function RegularizeSheet({
     onError: (e: Error) => setError(e.message),
   });
 
-  const valid = /^\d{2}:\d{2}$/.test(pin) && /^\d{2}:\d{2}$/.test(pout) && reason.trim().length >= 3;
+  const pinValid = VALID_HHMM.test(pin);
+  const poutValid = VALID_HHMM.test(pout);
+  const isToday = date === dayjs().format("YYYY-MM-DD");
+  const isFutureCheckout =
+    poutValid && isToday && !isOvernightShift && pout > dayjs().format("HH:mm");
+  const sameDayOrderInvalid =
+    pinValid && poutValid && !isOvernightShift && pout <= pin;
+  const validationHint =
+    kind === "missed_check_out" && !pout
+      ? "Enter your actual check-out time (HH:MM) before submitting."
+      : pout && !poutValid
+        ? "Enter a valid 24-hour check-out time (00:00–23:59)."
+        : isFutureCheckout
+          ? "Check-out time cannot be in the future."
+          : sameDayOrderInvalid
+            ? "Check-out time must be after check-in time for same-day shifts."
+            : "";
+
+  const valid =
+    pinValid &&
+    poutValid &&
+    !isFutureCheckout &&
+    !sameDayOrderInvalid &&
+    reason.trim().length >= 3;
 
   return (
     <Sheet
@@ -83,7 +127,7 @@ export function RegularizeSheet({
       testID="regularize-sheet"
       footer={<Button testID="regularize-submit-button" title="Submit request" icon="send" disabled={!valid} loading={m.isPending} onPress={() => m.mutate()} />}
     >
-      {(recordedCheckInLabel || assignedShiftLabel) && (
+      {(recordedCheckInLabel || assignedShiftLabel || scheduledShiftEnd) && (
         <View
           testID="regularize-context-banner"
           style={{
@@ -109,12 +153,17 @@ export function RegularizeSheet({
               Assigned shift: {assignedShiftLabel}
             </T>
           )}
+          {kind === "missed_check_out" && !!scheduledShiftEnd && (
+            <T variant="caption" color="muted" testID="regularize-scheduled-end-ref">
+              Scheduled shift end (reference only): {scheduledShiftEnd}
+            </T>
+          )}
         </View>
       )}
       <ChipRow
         testID="regularize-kind"
         value={kind}
-        onChange={setKind}
+        onChange={handleKindChange}
         options={[
           { key: "missed_check_in", label: "Missed check-in", icon: "log-in-outline" },
           { key: "missed_check_out", label: "Missed check-out", icon: "log-out-outline" },
@@ -129,8 +178,13 @@ export function RegularizeSheet({
       <DateField label="Date" value={date} onChange={setDate} testID="regularize-date" isDisabled={(d) => d > dayjs().format("YYYY-MM-DD")} />
       <View style={{ flexDirection: "row", gap: spacing.md }}>
         <TimeField label="Punch in" value={pin} onChange={setPin} testID="regularize-punch-in-input" />
-        <TimeField label="Punch out" value={pout} onChange={setPout} testID="regularize-punch-out-input" />
+        <TimeField label={kind === "missed_check_out" ? "Actual punch out *" : "Punch out"} value={pout} onChange={setPout} testID="regularize-punch-out-input" />
       </View>
+      {!!validationHint && (
+        <T variant="caption" color={isFutureCheckout || sameDayOrderInvalid || (pout && !poutValid) ? "error" : "warning"} testID="regularize-validation-hint">
+          {validationHint}
+        </T>
+      )}
       <Field label="Reason" testID="regularize-reason-input" value={reason} onChangeText={setReason} placeholder="e.g. Forgot to punch out after a client call" multiline />
       {!!error && (
         <T variant="bodyMedium" color="error" testID="regularize-error">

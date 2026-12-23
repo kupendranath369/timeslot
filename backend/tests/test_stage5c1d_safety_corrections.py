@@ -398,6 +398,53 @@ class Stage5C1DSafetyCorrectionsTests(unittest.IsolatedAsyncioTestCase):
         doc = await self.mock_db.attendance.find_one({"id": "a-race"})
         self.assertEqual(doc["punch_out"], genuine_pout)
 
+    # ── Stage 5C.1F: Explicit Checkout-Time Submission Validation ─────────────
+
+    async def test_5c1f_regularize_submission_validation_invalid_future_overnight_overlap(self):
+        emp = await self.mock_db.users.find_one({"id": "u-e1"})
+        # 1. Invalid 24-hour time (25:99) -> 400
+        with patch.object(server, "now_utc", return_value=self.now_t):
+            with self.assertRaises(HTTPException) as c_inv:
+                await server.regularize(
+                    server.RegularizeIn(date="2026-12-22", kind="missed_check_out", punch_in="09:00", punch_out="25:99", reason="Forgot checkout"),
+                    emp,
+                )
+        self.assertEqual(c_inv.exception.status_code, 400)
+
+        # 2. Future checkout time on today's date (now is 20:00 IST, requesting 22:30 IST) -> 400
+        with patch.object(server, "now_utc", return_value=self.now_t):
+            with self.assertRaises(HTTPException) as c_fut:
+                await server.regularize(
+                    server.RegularizeIn(date="2026-12-23", kind="missed_check_out", punch_in="09:00", punch_out="22:30", reason="Forgot checkout"),
+                    emp,
+                )
+        self.assertEqual(c_fut.exception.status_code, 400)
+
+        # 3. Overlapping checkout against next-day record -> 409 at submission time
+        pin_d1 = datetime(2026, 12, 22, 22, 0, tzinfo=IST).astimezone(timezone.utc).isoformat()
+        pin_d2 = datetime(2026, 12, 23, 5, 0, tzinfo=IST).astimezone(timezone.utc).isoformat()
+        pout_d2 = datetime(2026, 12, 23, 13, 0, tzinfo=IST).astimezone(timezone.utc).isoformat()
+        await self.mock_db.attendance.insert_many([
+            {"id": "a-sub-ovn", "org_id": "org-new", "user_id": "u-e1", "date": "2026-12-22", "punch_in": pin_d1, "punch_out": None, "missed_checkout": True, "shift_snapshot": {"shift_start": "22:00", "shift_end": "06:00", "is_overnight": True}},
+            {"id": "a-sub-next", "org_id": "org-new", "user_id": "u-e1", "date": "2026-12-23", "punch_in": pin_d2, "punch_out": pout_d2, "status": "present"},
+        ])
+        with patch.object(server, "now_utc", return_value=self.now_t):
+            with self.assertRaises(HTTPException) as c_ovl:
+                await server.regularize(
+                    server.RegularizeIn(date="2026-12-22", kind="missed_check_out", punch_in="22:00", punch_out="06:00", reason="Night shift checkout"),
+                    emp,
+                )
+        self.assertEqual(c_ovl.exception.status_code, 409)
+
+        # 4. Valid overnight checkout (22:00 -> 04:30) succeeds cleanly and creates pending request for HR/HOD approval
+        with patch.object(server, "now_utc", return_value=self.now_t):
+            created = await server.regularize(
+                server.RegularizeIn(date="2026-12-22", kind="missed_check_out", punch_in="22:00", punch_out="04:30", reason="Actual night shift exit"),
+                emp,
+            )
+        self.assertEqual(created["status"], "pending")
+        self.assertEqual(created["punch_out"], "04:30")
+
 
 if __name__ == "__main__":
     unittest.main()

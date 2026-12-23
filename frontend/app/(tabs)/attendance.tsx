@@ -539,9 +539,11 @@ export default function Attendance() {
         initialDate={regDate ?? undefined}
         initialKind={regKind ?? (regLog?.missed_checkout && !regLog?.punch_out ? "missed_check_out" : "missed_check_in")}
         initialIn={regLog?.punch_in ? dayjs(regLog.punch_in).format("HH:mm") : undefined}
-        initialOut={regLog?.punch_out ? dayjs(regLog.punch_out).format("HH:mm") : (regShiftSnap?.shift_end || regShiftSnap?.end_time || undefined)}
+        initialOut={regLog?.punch_out ? dayjs(regLog.punch_out).format("HH:mm") : undefined}
         recordedCheckInLabel={regLog?.punch_in ? fmtTime(regLog.punch_in) : undefined}
         assignedShiftLabel={regLog?.missed_checkout || regKind === "missed_check_out" ? regShiftLabel : undefined}
+        scheduledShiftEnd={regShiftSnap?.shift_end || regShiftSnap?.end_time || undefined}
+        isOvernightShift={Boolean(regShiftSnap?.is_overnight)}
         onClose={() => {
           setRegDate(null);
           setRegKind(undefined);

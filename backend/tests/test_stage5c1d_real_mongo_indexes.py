@@ -139,11 +139,12 @@ class Stage5C1DRealMongoIndexTests(unittest.IsolatedAsyncioTestCase):
             {
                 "id": f"att-{i:04d}",
                 "org_id": "org-a",
-                "user_id": f"u-{i % 50}",
+                "user_id": f"u-{i:04d}",
                 "date": "2026-12-22",
                 "punch_in": f"2026-12-22T03:{i % 60:02d}:00+00:00",
                 "punch_out": None if i % 10 == 0 else "2026-12-22T12:00:00+00:00",
                 "missed_checkout": False,
+                "missed_checkout_processed_at": None,
                 "status": "present",
             }
             for i in range(200)
@@ -157,16 +158,60 @@ class Stage5C1DRealMongoIndexTests(unittest.IsolatedAsyncioTestCase):
                 "filter": {
                     "org_id": "org-a",
                     "punch_out": None,
+                    "punch_in": {"$ne": None},
                     "missed_checkout": {"$ne": True},
-                    "id": {"$gt": ""},
+                    "missed_checkout_processed_at": None,
                 },
-                "sort": {"id": 1},
-                "limit": 50,
+                "sort": {"_id": 1},
+                "limit": 500,
             },
             verbosity="executionStats",
         )
         stages = _extract_winning_stages(explain_out.get("queryPlanner", {}))
+        es = explain_out.get("executionStats", {})
         self.assertIn("IXSCAN", stages, f"Expected IXSCAN in query plan, got: {stages}")
+        self.assertNotIn("SORT", stages, f"Unexpected blocking SORT stage in org-scoped scheduler plan: {stages}")
+        self.assertEqual(es.get("nReturned"), 20)
+        self.assertEqual(es.get("totalDocsExamined"), 20)
+
+    async def test_04_notification_recovery_partial_index_explain_plan(self):
+        await self.db.attendance.create_indexes(server.INDEXES["attendance"])
+        docs = [
+            {
+                "id": f"att-nr-{i:04d}",
+                "org_id": "org-a",
+                "user_id": f"u-nr-{i:04d}",
+                "date": "2026-12-22",
+                "punch_in": "2026-12-22T03:30:00+00:00",
+                "punch_out": None if i < 15 else "2026-12-22T12:00:00+00:00",
+                "missed_checkout": i < 15,
+                "missed_checkout_notification_sent": False if i < 15 else True,
+                "status": "present",
+            }
+            for i in range(300)
+        ]
+        await self.db.attendance.insert_many(docs)
+
+        explain_out = await self.db.command(
+            "explain",
+            {
+                "find": "attendance",
+                "filter": {
+                    "org_id": "org-a",
+                    "missed_checkout": True,
+                    "missed_checkout_notification_sent": False,
+                },
+                "sort": {"_id": 1},
+                "limit": 500,
+            },
+            verbosity="executionStats",
+        )
+        stages = _extract_winning_stages(explain_out.get("queryPlanner", {}))
+        es = explain_out.get("executionStats", {})
+        self.assertIn("IXSCAN", stages, f"Expected IXSCAN in recovery plan, got: {stages}")
+        self.assertNotIn("SORT", stages, f"Unexpected blocking SORT stage in recovery plan: {stages}")
+        self.assertEqual(es.get("nReturned"), 15)
+        self.assertEqual(es.get("totalDocsExamined"), 15)
 
 
 if __name__ == "__main__":
