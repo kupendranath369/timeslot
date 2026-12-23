@@ -386,6 +386,16 @@ async def super_admin_system_health(user: dict = Depends(require_roles("super_ad
                 backup_info["file"] = latest.name
 
     telemetry = get_runtime_telemetry()
+    scheduler_health = monitor_snap["missed_checkout_scheduler"]
+    alert_health = monitor_snap["alert_submission"]
+    bg_jobs = dict(telemetry["background_jobs"])
+    bg_jobs["missed_checkout_scheduler"] = {
+        "status": scheduler_health.get("status", "Not configured"),
+        "last_successful_execution": scheduler_health.get("last_successful_execution"),
+        "last_attempted_execution": scheduler_health.get("last_attempted_execution"),
+        "error_code": scheduler_health.get("error_code"),
+        "source": scheduler_health.get("source", "none"),
+    }
     return {
         "backend_health": "ok" if db_ok else "degraded",
         "database_connectivity": "connected" if db_ok else "disconnected",
@@ -395,7 +405,11 @@ async def super_admin_system_health(user: dict = Depends(require_roles("super_ad
         "backup": backup_info,
         "private_storage_backup": monitor_snap["storage"],
         "incremental_journal": monitor_snap["journal"],
-        "background_jobs": telemetry["background_jobs"] or {"missed_checkout_scheduler": {"status": "Not run yet"}},
+        "missed_checkout_scheduler": scheduler_health,
+        "alert_submission": alert_health,
+        "monitoring_checked_at": monitor_snap.get("checked_at"),
+        "monitoring_freshness": monitor_snap.get("monitoring_freshness"),
+        "background_jobs": bg_jobs,
         "attendance_metrics": {
             "success_count": telemetry["counters"]["attendance_success"],
             "failure_count": telemetry["counters"]["attendance_failure"],

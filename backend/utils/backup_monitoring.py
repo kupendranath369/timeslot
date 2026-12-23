@@ -42,14 +42,118 @@ STATUS_KEYS = {
     "database": "status/database_backup.json",
     "storage": "status/storage_backup.json",
     "journal": "status/incremental_journal.json",
+    "missed_checkout_scheduler": "status/missed_checkout_scheduler.json",
+    "alert_submission": "status/alert_submission.json",
 }
 
-_CACHE: dict[str, Any] = {"fetched_at": 0.0, "data": None}
+SCHEDULER_DELAY_HOURS = 3.0
+
+ALLOWLISTED_ERROR_CODES = frozenset({
+    "ConnectionError",
+    "TimeoutError",
+    "PermissionError",
+    "AccessDenied",
+    "NoSuchBucket",
+    "NoSuchKey",
+    "ValueError",
+    "RuntimeError",
+    "OSError",
+    "PyMongoError",
+    "ServerSelectionTimeoutError",
+    "AutoReconnect",
+    "NetworkTimeout",
+    "OperationFailure",
+    "ClientError",
+    "EndpointConnectionError",
+    "ReadTimeoutError",
+    "ConnectTimeoutError",
+    "HTTPException",
+    "StorageBackupSizeLimitExceeded",
+    "IncompleteSourceListingError",
+    "EmptySourceStorage",
+    "MissingConfig",
+    "InvalidConfig",
+    "AlertNotConfigured",
+    "AlertHttpError",
+    "AlertTransportError",
+    "UnhandledError",
+})
+
+_CACHE: dict[str, Any] = {"fetched_at": 0.0, "checked_at": None, "data": None}
 
 
 def clear_monitoring_cache() -> None:
     _CACHE["fetched_at"] = 0.0
+    _CACHE["checked_at"] = None
     _CACHE["data"] = None
+
+
+def sanitize_allowlisted_error_code(err: Any) -> str:
+    """
+    Map an exception or code string strictly to an allowlisted privacy-safe error code.
+    Never exposes raw exception messages, stack traces, credentials, or employee data.
+    """
+    if isinstance(err, BaseException):
+        resp_code = (
+            getattr(err, "response", {}).get("Error", {}).get("Code")
+            if isinstance(getattr(err, "response", None), dict)
+            else None
+        )
+        candidates = [str(resp_code)] if resp_code else []
+        candidates.append(type(err).__name__)
+        for base in type(err).__mro__:
+            candidates.append(base.__name__)
+        for cand in candidates:
+            cleaned = re.sub(r"[^A-Za-z0-9_]", "", str(cand or ""))[:48]
+            if cleaned in ALLOWLISTED_ERROR_CODES:
+                return cleaned
+        return "UnhandledError"
+    cleaned = re.sub(r"[^A-Za-z0-9_]", "", str(err or ""))[:48]
+    return cleaned if cleaned in ALLOWLISTED_ERROR_CODES else "UnhandledError"
+
+
+def sanitize_alert_summary(detail: str, *, max_len: int = 240) -> str:
+    """
+    Scrub outbound alert text using the centralized privacy-strict Sentry scrubber
+    so credentials, tokens, DB URIs, PII, salaries, GPS, and biometrics never leak.
+    """
+    from utils.sentry_config import scrub_text
+
+    cleaned = scrub_text(str(detail or ""))
+    cleaned = re.sub(r"[\r\n\t]+", " ", cleaned).strip()
+    return cleaned[:max_len]
+
+
+def compute_next_scheduler_run_utc(now: Optional[datetime] = None, *, interval_hours: int = 2) -> str:
+    """Next expected missed-checkout scheduler run (`0 */2 * * *` UTC)."""
+    ref = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    step = max(1, int(interval_hours))
+    next_hour = ((ref.hour // step) + 1) * step
+    base = ref.replace(minute=0, second=0, microsecond=0)
+    if next_hour >= 24:
+        candidate = (base + timedelta(days=1)).replace(hour=0)
+    else:
+        candidate = base.replace(hour=next_hour)
+    return candidate.isoformat()
+
+
+def is_scheduler_configured() -> bool:
+    """Check whether missed-checkout scheduler is explicitly marked enabled via env var."""
+    return str(os.environ.get("MISSED_CHECKOUT_SCHEDULER_ENABLED") or "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+def is_uptime_monitor_configured() -> bool:
+    """Validate UPTIME_MONITOR_URL is a non-empty https:// URL before reporting Configured."""
+    raw = (os.environ.get("UPTIME_MONITOR_URL") or "").strip()
+    if not raw:
+        return False
+    parsed = urlparse(raw)
+    return parsed.scheme == "https" and bool(parsed.netloc)
 
 
 def sanitize_error_code(err: Any) -> str:
@@ -594,6 +698,327 @@ def evaluate_backup_health(
     return base
 
 
+def publish_scheduler_status(
+    *,
+    success: bool,
+    duration_ms: int,
+    records_processed: int = 0,
+    failures_count: int = 0,
+    audits_recovered: int = 0,
+    error_code: Any = None,
+    store: Optional[Any] = None,
+) -> dict[str, Any]:
+    """
+    Publish strictly sanitized persistent status for the missed-checkout scheduler
+    to `status/missed_checkout_scheduler.json` in the isolated monitoring bucket.
+    - Non-fatal: never raises and never interrupts attendance processing.
+    - Preserves `last_successful_run` untouched when a subsequent execution fails.
+    - Never triggers outbound alerts (prevents recursive monitoring alerts).
+    """
+    key = STATUS_KEYS["missed_checkout_scheduler"]
+    if store is None:
+        diag = diagnose_monitor_configuration()
+        if not diag["configured"]:
+            return {
+                "monitoring_configured": False,
+                "monitoring_status_published": False,
+                "monitoring_error_code": diag["error_code"],
+            }
+        active_store = get_default_monitor_store()
+    else:
+        active_store = store
+
+    if active_store is None:
+        return {
+            "monitoring_configured": False,
+            "monitoring_status_published": False,
+            "monitoring_error_code": "MissingMonitorConfig",
+        }
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    safe_err = sanitize_allowlisted_error_code(error_code) if not success else None
+    try:
+        existing, status = active_store.get_json(key)
+        doc: dict[str, Any] = dict(existing) if (status == "ok" and isinstance(existing, dict)) else {}
+        doc["schema_version"] = 1
+        doc["kind"] = "missed_checkout_scheduler"
+        doc["updated_at"] = now_iso
+
+        attempt: dict[str, Any] = {
+            "at": now_iso,
+            "status": "ok" if success else "failed",
+            "duration_ms": max(0, int(duration_ms)),
+            "records_processed": max(0, int(records_processed)),
+            "failures_count": max(0, int(failures_count)),
+        }
+        if safe_err:
+            attempt["error_code"] = safe_err
+        doc["last_attempt"] = attempt
+
+        if success:
+            doc["last_successful_run"] = {
+                "at": now_iso,
+                "duration_ms": max(0, int(duration_ms)),
+                "records_processed": max(0, int(records_processed)),
+                "failures_count": max(0, int(failures_count)),
+                "audits_recovered": max(0, int(audits_recovered)),
+            }
+        else:
+            doc["last_failed_run"] = {
+                "at": now_iso,
+                "duration_ms": max(0, int(duration_ms)),
+                "records_processed": max(0, int(records_processed)),
+                "failures_count": max(0, int(failures_count)),
+                "error_code": safe_err,
+            }
+
+        active_store.put_json(key, doc)
+        return {
+            "monitoring_configured": True,
+            "monitoring_status_published": True,
+            "monitoring_error_code": None,
+        }
+    except Exception as exc:
+        err = sanitize_allowlisted_error_code(exc)
+        logger.warning("Scheduler monitoring publication failed (non-fatal, error_code=%s)", err)
+        return {
+            "monitoring_configured": True,
+            "monitoring_status_published": False,
+            "monitoring_error_code": err,
+        }
+
+
+def evaluate_scheduler_health(
+    doc: Optional[dict[str, Any]],
+    fetch_status: str,
+    *,
+    now: Optional[datetime] = None,
+    configured: Optional[bool] = None,
+    delay_hours: float = SCHEDULER_DELAY_HOURS,
+) -> dict[str, Any]:
+    """
+    Evaluate persistent missed-checkout scheduler status into one of 6 canonical states:
+    Not configured | Pending first run | Healthy | Delayed | Failed | Monitoring unavailable.
+    Never reports Healthy when no successful execution has occurred.
+    """
+    ref_now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    is_cfg = is_scheduler_configured() if configured is None else bool(configured)
+
+    base: dict[str, Any] = {
+        "status": "Not configured",
+        "severity": "grey",
+        "last_attempted_execution": None,
+        "last_successful_execution": None,
+        "last_failed_execution": None,
+        "duration_ms": None,
+        "records_processed": None,
+        "failures_count": None,
+        "error_code": None,
+        "next_expected_execution": compute_next_scheduler_run_utc(ref_now) if is_cfg else None,
+        "last_monitoring_update": None,
+        "age_hours": None,
+        "source": "r2_monitor" if fetch_status != "not_configured" else "none",
+    }
+
+    if fetch_status == "not_configured":
+        return base
+    if fetch_status in ("unavailable", "corrupt"):
+        base["status"] = "Monitoring unavailable"
+        base["severity"] = "grey"
+        base["reason"] = "corrupt_manifest" if fetch_status == "corrupt" else "monitor_unreachable"
+        return base
+    if fetch_status == "missing" or not isinstance(doc, dict):
+        if is_cfg:
+            base["status"] = "Pending first run"
+            base["severity"] = "amber"
+            base["reason"] = "awaiting_first_execution"
+        else:
+            base["status"] = "Not configured"
+            base["severity"] = "grey"
+            base["reason"] = "manifest_missing"
+        return base
+
+    last_ok = doc.get("last_successful_run") if isinstance(doc.get("last_successful_run"), dict) else None
+    last_att = doc.get("last_attempt") if isinstance(doc.get("last_attempt"), dict) else None
+    last_fail = doc.get("last_failed_run") if isinstance(doc.get("last_failed_run"), dict) else None
+
+    base["last_monitoring_update"] = doc.get("updated_at")
+    base["last_attempted_execution"] = last_att.get("at") if last_att else None
+    base["last_failed_execution"] = last_fail.get("at") if last_fail else None
+    # Once a manifest exists, scheduler has executed at least once -> expose next expected execution if configured
+    if is_cfg or last_ok or last_att:
+        base["next_expected_execution"] = compute_next_scheduler_run_utc(ref_now)
+
+    ok_dt = _parse_iso(last_ok.get("at")) if last_ok else None
+    fail_dt = _parse_iso(last_fail.get("at")) if last_fail else None
+
+    if last_ok and ok_dt:
+        age_hours = round(max(0.0, (ref_now - ok_dt).total_seconds() / 3600.0), 2)
+        base.update({
+            "last_successful_execution": last_ok.get("at"),
+            "duration_ms": last_ok.get("duration_ms"),
+            "records_processed": last_ok.get("records_processed"),
+            "failures_count": last_ok.get("failures_count"),
+            "age_hours": age_hours,
+        })
+        newer_failure = bool(fail_dt and fail_dt > ok_dt)
+        if newer_failure:
+            base["status"] = "Failed"
+            base["severity"] = "red"
+            base["error_code"] = last_fail.get("error_code") if last_fail else None
+        elif age_hours > delay_hours:
+            base["status"] = "Delayed"
+            base["severity"] = "amber"
+        else:
+            base["status"] = "Healthy"
+            base["severity"] = "green"
+    elif last_fail and fail_dt:
+        base.update({
+            "status": "Failed",
+            "severity": "red",
+            "duration_ms": last_fail.get("duration_ms"),
+            "records_processed": last_fail.get("records_processed"),
+            "failures_count": last_fail.get("failures_count"),
+            "error_code": last_fail.get("error_code"),
+        })
+    else:
+        base["status"] = "Monitoring unavailable"
+        base["severity"] = "grey"
+        base["reason"] = "corrupt_manifest"
+
+    return base
+
+
+def publish_alert_submission_status(
+    *,
+    submitted: bool,
+    alert_type: str = "system",
+    http_status: Optional[int] = None,
+    error_code: Any = None,
+    configured: bool = True,
+    store: Optional[Any] = None,
+) -> dict[str, Any]:
+    """
+    Record outbound alert provider submission status (NOT confirmed inbox delivery)
+    in `status/alert_submission.json`. Non-fatal and never triggers recursive alerts.
+    """
+    key = STATUS_KEYS["alert_submission"]
+    if store is None:
+        diag = diagnose_monitor_configuration()
+        if not diag["configured"]:
+            return {
+                "monitoring_configured": False,
+                "monitoring_status_published": False,
+                "monitoring_error_code": diag["error_code"],
+            }
+        active_store = get_default_monitor_store()
+    else:
+        active_store = store
+
+    if active_store is None:
+        return {
+            "monitoring_configured": False,
+            "monitoring_status_published": False,
+            "monitoring_error_code": "MissingMonitorConfig",
+        }
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    safe_type = re.sub(r"[^a-z0-9_]", "", str(alert_type or "system").lower())[:40] or "system"
+    safe_err = None if submitted else sanitize_allowlisted_error_code(error_code or ("AlertNotConfigured" if not configured else "AlertTransportError"))
+    attempt_status = "submitted" if submitted else ("not_configured" if not configured else "failed")
+
+    try:
+        existing, status = active_store.get_json(key)
+        doc: dict[str, Any] = dict(existing) if (status == "ok" and isinstance(existing, dict)) else {}
+        doc["schema_version"] = 1
+        doc["kind"] = "alert_submission"
+        doc["updated_at"] = now_iso
+        doc["last_attempt"] = {
+            "at": now_iso,
+            "status": attempt_status,
+            "channel": "resend_https",
+            "alert_type": safe_type,
+            "http_status": int(http_status) if http_status is not None else None,
+            "error_code": safe_err,
+            "delivery_confirmed": False,
+        }
+        if submitted:
+            doc["last_successful_submission"] = {
+                "at": now_iso,
+                "channel": "resend_https",
+                "alert_type": safe_type,
+                "http_status": int(http_status) if http_status is not None else None,
+                "delivery_confirmed": False,
+            }
+        active_store.put_json(key, doc)
+        return {
+            "monitoring_configured": True,
+            "monitoring_status_published": True,
+            "monitoring_error_code": None,
+        }
+    except Exception as exc:
+        err = sanitize_allowlisted_error_code(exc)
+        logger.warning("Alert submission monitoring write failed (non-fatal, error_code=%s)", err)
+        return {
+            "monitoring_configured": True,
+            "monitoring_status_published": False,
+            "monitoring_error_code": err,
+        }
+
+
+def evaluate_alert_submission_health(
+    doc: Optional[dict[str, Any]],
+    fetch_status: str,
+) -> dict[str, Any]:
+    """
+    Evaluate alert submission status while explicitly distinguishing provider
+    submission acceptance from confirmed email delivery (`delivery_confirmed` is
+    always False without provider delivery-webhook evidence).
+    """
+    base: dict[str, Any] = {
+        "last_submission_status": "Not configured",
+        "last_successful_submission": None,
+        "last_attempt": None,
+        "delivery_confirmed": False,
+        "last_monitoring_update": None,
+        "source": "r2_monitor" if fetch_status != "not_configured" else "none",
+    }
+    if fetch_status == "not_configured":
+        return base
+    if fetch_status in ("unavailable", "corrupt"):
+        base["last_submission_status"] = "Monitoring unavailable"
+        base["reason"] = "corrupt_manifest" if fetch_status == "corrupt" else "monitor_unreachable"
+        return base
+    if fetch_status == "missing" or not isinstance(doc, dict):
+        base["last_submission_status"] = "No alerts submitted"
+        return base
+
+    last_att = doc.get("last_attempt") if isinstance(doc.get("last_attempt"), dict) else None
+    last_ok = doc.get("last_successful_submission") if isinstance(doc.get("last_successful_submission"), dict) else None
+    base["last_monitoring_update"] = doc.get("updated_at")
+    base["last_attempt"] = last_att
+    base["last_successful_submission"] = last_ok.get("at") if last_ok else None
+    base["delivery_confirmed"] = False
+
+    if last_att:
+        st = last_att.get("status")
+        if st == "submitted":
+            base["last_submission_status"] = "Submitted"
+        elif st == "not_configured":
+            base["last_submission_status"] = "Not configured"
+        elif st == "failed":
+            base["last_submission_status"] = "Failed"
+        else:
+            base["last_submission_status"] = "Monitoring unavailable"
+    elif last_ok:
+        base["last_submission_status"] = "Submitted"
+    else:
+        base["last_submission_status"] = "Monitoring unavailable"
+        base["reason"] = "corrupt_manifest"
+
+    return base
+
+
 def get_cached_backup_monitoring_snapshot(
     store: Optional[Any] = None,
     *,
@@ -601,8 +1026,8 @@ def get_cached_backup_monitoring_snapshot(
     now_monotonic: Optional[float] = None,
 ) -> dict[str, Any]:
     """
-    Fetch & evaluate database, private storage, and incremental journal monitoring
-    statuses with a 60-second in-memory cache.
+    Fetch & evaluate database, private storage, incremental journal, missed-checkout
+    scheduler, and alert-submission monitoring statuses with a 60-second in-memory cache.
     """
     mono = now_monotonic if now_monotonic is not None else time.monotonic()
     if (
@@ -611,26 +1036,57 @@ def get_cached_backup_monitoring_snapshot(
         and _CACHE["data"] is not None
         and (mono - _CACHE["fetched_at"]) < CACHE_TTL_SECONDS
     ):
-        return _CACHE["data"]
+        age_sec = round(max(0.0, mono - _CACHE["fetched_at"]), 1)
+        cached = dict(_CACHE["data"])
+        cached["monitoring_freshness"] = {
+            "status": "cached" if age_sec > 5.0 else "fresh",
+            "cache_age_seconds": age_sec,
+            "cache_ttl_seconds": int(CACHE_TTL_SECONDS),
+            "checked_at": _CACHE["checked_at"],
+        }
+        return cached
 
+    checked_at = datetime.now(timezone.utc).isoformat()
     active_store = store if store is not None else get_default_monitor_store()
     if active_store is None:
         snap = {
             "database": evaluate_backup_health(None, "not_configured", include_next_schedule=True),
             "storage": evaluate_backup_health(None, "not_configured", include_next_schedule=True),
             "journal": evaluate_backup_health(None, "not_configured", include_next_schedule=False),
+            "missed_checkout_scheduler": evaluate_scheduler_health(None, "not_configured"),
+            "alert_submission": evaluate_alert_submission_health(None, "not_configured"),
+            "checked_at": checked_at,
+            "monitoring_freshness": {
+                "status": "unavailable",
+                "cache_age_seconds": 0.0,
+                "cache_ttl_seconds": int(CACHE_TTL_SECONDS),
+                "checked_at": checked_at,
+            },
         }
     else:
         db_doc, db_st = active_store.get_json(STATUS_KEYS["database"])
         st_doc, st_st = active_store.get_json(STATUS_KEYS["storage"])
         jr_doc, jr_st = active_store.get_json(STATUS_KEYS["journal"])
+        sc_doc, sc_st = active_store.get_json(STATUS_KEYS["missed_checkout_scheduler"])
+        al_doc, al_st = active_store.get_json(STATUS_KEYS["alert_submission"])
+        any_unavailable = any(s in ("unavailable", "corrupt") for s in (db_st, st_st, jr_st, sc_st, al_st))
         snap = {
             "database": evaluate_backup_health(db_doc, db_st, warn_hours=26.0, crit_hours=48.0, include_next_schedule=True, schedule_mode="daily"),
             "storage": evaluate_backup_health(st_doc, st_st, warn_hours=26.0, crit_hours=48.0, include_next_schedule=True, schedule_mode="daily"),
             "journal": evaluate_backup_health(jr_doc, jr_st, warn_hours=2.0, crit_hours=6.0, include_next_schedule=True, schedule_mode="hourly"),
+            "missed_checkout_scheduler": evaluate_scheduler_health(sc_doc, sc_st),
+            "alert_submission": evaluate_alert_submission_health(al_doc, al_st),
+            "checked_at": checked_at,
+            "monitoring_freshness": {
+                "status": "unavailable" if any_unavailable else "fresh",
+                "cache_age_seconds": 0.0,
+                "cache_ttl_seconds": int(CACHE_TTL_SECONDS),
+                "checked_at": checked_at,
+            },
         }
 
     if store is None:
         _CACHE["fetched_at"] = mono
+        _CACHE["checked_at"] = checked_at
         _CACHE["data"] = snap
     return snap

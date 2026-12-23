@@ -14,6 +14,7 @@ import argparse
 import asyncio
 import json
 import sys
+import time
 from pathlib import Path
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
@@ -23,16 +24,58 @@ if str(BACKEND_DIR / "scripts") not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR / "scripts"))
 
 from services.attendance_service import process_missed_checkouts, sweep_pending_attendance_audits  # noqa: E402
+from utils.backup_monitoring import (  # noqa: E402
+    publish_scheduler_status,
+    sanitize_allowlisted_error_code,
+)
+
+
+def _extract_aggregate_counts(missed_res: dict, audit_res: dict) -> tuple[int, int, int]:
+    """Extract strictly aggregate counts (no employee IDs or PII) from scheduler results."""
+    m = missed_res if isinstance(missed_res, dict) else {}
+    a = audit_res if isinstance(audit_res, dict) else {}
+    processed = int(
+        m.get("processed")
+        or m.get("flagged")
+        or m.get("evaluated")
+        or m.get("count")
+        or 0
+    )
+    failures = int(m.get("failures") or m.get("errors") or 0) + int(a.get("failures") or a.get("errors") or 0)
+    audits = int(a.get("recovered") or a.get("swept") or a.get("processed") or 0)
+    return max(0, processed), max(0, failures), max(0, audits)
 
 
 async def _main(org_id: str | None, dry_run: bool, min_audit_age_sec: int, skip_audit_sweep: bool) -> int:
+    t0 = time.perf_counter()
     missed_res = await process_missed_checkouts(org_id=org_id, dry_run=dry_run, actor_id="system_cron_scheduler")
     audit_res = (
         {"skipped": True}
         if skip_audit_sweep
         else await sweep_pending_attendance_audits(org_id=org_id, min_age_seconds=min_audit_age_sec, dry_run=dry_run)
     )
-    print(json.dumps({"missed_checkouts": missed_res, "pending_audit_sweep": audit_res}, indent=2))
+    dur_ms = int((time.perf_counter() - t0) * 1000)
+    processed, failures, audits = _extract_aggregate_counts(missed_res, audit_res)
+    mon_res = None
+    if not dry_run:
+        # Non-fatal persistent monitoring update; never interrupts attendance processing
+        try:
+            mon_res = publish_scheduler_status(
+                success=(failures == 0),
+                duration_ms=dur_ms,
+                records_processed=processed,
+                failures_count=failures,
+                audits_recovered=audits,
+                error_code="UnhandledError" if failures > 0 else None,
+            )
+        except Exception:
+            mon_res = {"monitoring_configured": False, "monitoring_status_published": False, "monitoring_error_code": "UnhandledError"}
+    print(json.dumps({
+        "missed_checkouts": missed_res,
+        "pending_audit_sweep": audit_res,
+        "duration_ms": dur_ms,
+        "monitoring": mon_res,
+    }, indent=2))
     return 0
 
 
@@ -43,17 +86,36 @@ def main() -> None:
     parser.add_argument("--min-audit-age-sec", type=int, default=30, help="Minimum age in seconds before sweeping a pending audit outbox")
     parser.add_argument("--skip-audit-sweep", action="store_true", help="Skip pending attendance audit outbox recovery")
     args = parser.parse_args()
+    t0 = time.perf_counter()
     try:
         raise SystemExit(asyncio.run(_main(args.org_id, args.dry_run, args.min_audit_age_sec, args.skip_audit_sweep)))
     except SystemExit:
         raise
     except Exception as exc:
+        dur_ms = int((time.perf_counter() - t0) * 1000)
+        # Strictly allowlisted error code — NEVER include raw exception messages in alerts, manifests, or logs
+        err_code = sanitize_allowlisted_error_code(exc)
+        if not args.dry_run:
+            try:
+                publish_scheduler_status(
+                    success=False,
+                    duration_ms=dur_ms,
+                    records_processed=0,
+                    failures_count=1,
+                    error_code=err_code,
+                )
+            except Exception:
+                pass
         try:
             from backup_db import send_failure_alert
-            send_failure_alert("[Clock-In] Missed-Checkout Scheduler FAILED", f"{type(exc).__name__}: {exc}")
+            send_failure_alert(
+                "[Clock-In] Missed-Checkout Scheduler FAILED",
+                f"Error code: {err_code}",
+                alert_type="missed_checkout_scheduler",
+            )
         except Exception:
             pass
-        print(f"SCHEDULER FAILED: {type(exc).__name__}: {exc}", file=sys.stderr)
+        print(f"SCHEDULER FAILED: {err_code}", file=sys.stderr)
         raise SystemExit(1)
 
 

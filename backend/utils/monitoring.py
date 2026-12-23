@@ -76,6 +76,7 @@ def record_system_error(path: str, status_code: int, message: str, request_id: s
 
 
 def get_runtime_telemetry() -> dict[str, Any]:
+    from utils.backup_monitoring import is_uptime_monitor_configured
     from utils.sentry_config import get_sentry_status_label
 
     lats = sorted(_LATENCY_WINDOW)
@@ -90,6 +91,6 @@ def get_runtime_telemetry() -> dict[str, Any]:
         "recent_errors": list(_RECENT_ERRORS)[:20],
         "external_monitoring": {
             "sentry": get_sentry_status_label(),
-            "uptime_monitor": "Configured" if os.environ.get("UPTIME_MONITOR_URL") else "Not configured",
+            "uptime_monitor": "Configured" if is_uptime_monitor_configured() else "Not configured",
         },
     }
