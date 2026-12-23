@@ -262,12 +262,41 @@ def encrypt_snapshot(collections_data: dict[str, list[dict[str, Any]]], key_str:
     return encrypted, digest
 
 
-def send_failure_alert(subject: str, error_detail: str) -> bool:
-    """Dispatch failure alert over HTTPS via Resend API (port 443; compatible with Render Free & Paid)."""
+def send_failure_alert(
+    subject: str,
+    error_detail: str,
+    *,
+    alert_type: str = "system",
+    record_monitoring: bool = True,
+) -> bool:
+    """
+    Dispatch privacy-scrubbed failure alert over HTTPS via Resend API (port 443).
+    Records provider submission status (never confirmed inbox delivery) into isolated
+    monitoring without ever triggering recursive alerts.
+    """
+    from utils.backup_monitoring import (
+        publish_alert_submission_status,
+        sanitize_alert_summary,
+        sanitize_allowlisted_error_code,
+    )
+
+    safe_subject = sanitize_alert_summary(subject, max_len=140)
+    safe_detail = sanitize_alert_summary(error_detail, max_len=240)
+
     api_key = (os.environ.get("RESEND_API_KEY") or "").strip()
     alert_to = (os.environ.get("BACKUP_ALERT_EMAIL") or "").strip()
     alert_from = (os.environ.get("BACKUP_ALERT_FROM") or os.environ.get("SMTP_FROM") or "alerts@mail.redether.tech").strip()
     if not api_key or not alert_to:
+        if record_monitoring:
+            try:
+                publish_alert_submission_status(
+                    submitted=False,
+                    alert_type=alert_type,
+                    configured=False,
+                    error_code="AlertNotConfigured",
+                )
+            except Exception:
+                pass
         return False
     try:
         resp = requests.post(
@@ -276,18 +305,40 @@ def send_failure_alert(subject: str, error_detail: str) -> bool:
             json={
                 "from": alert_from,
                 "to": [e.strip() for e in alert_to.split(",") if e.strip()],
-                "subject": subject,
+                "subject": safe_subject,
                 "text": (
-                    f"Clock-In Automated Backup Alert\n"
+                    f"Clock-In Automated Monitoring Alert\n"
                     f"Timestamp (UTC): {datetime.now(timezone.utc).isoformat()}\n\n"
-                    f"Error Detail:\n{error_detail}\n\n"
+                    f"Sanitized Summary:\n{safe_detail}\n\n"
                     f"Action Required: Inspect Render Cron Job logs and verify MongoDB Atlas / R2 connectivity."
                 ),
             },
             timeout=15,
         )
-        return resp.status_code in (200, 201, 202)
-    except Exception:
+        ok = resp.status_code in (200, 201, 202)
+        if record_monitoring:
+            try:
+                publish_alert_submission_status(
+                    submitted=ok,
+                    alert_type=alert_type,
+                    http_status=resp.status_code,
+                    error_code=None if ok else "AlertHttpError",
+                    configured=True,
+                )
+            except Exception:
+                pass
+        return ok
+    except Exception as exc:
+        if record_monitoring:
+            try:
+                publish_alert_submission_status(
+                    submitted=False,
+                    alert_type=alert_type,
+                    error_code=sanitize_allowlisted_error_code(exc),
+                    configured=True,
+                )
+            except Exception:
+                pass
         return False
 
 
