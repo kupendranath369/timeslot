@@ -170,6 +170,52 @@ function runTests(): void {
     assert.ok(subNote.toLowerCase().includes("not confirmed"), `Must distinguish submission from delivery: ${subNote}`);
   });
 
+  check("07. Disabled-mode sends zero events even when a valid DSN is supplied", () => {
+    const sent: { url: string; body: string }[] = [];
+    const ok = initFrontendSentry({
+      enabled: "false",
+      dsn: SYNTHETIC_DSN,
+      environment: "staging",
+      registerGlobalHandlers: false,
+      transport: {
+        sendEnvelope(url, body) {
+          sent.push({ url, body });
+          return true;
+        },
+      },
+    });
+    assert.equal(ok, false);
+    assert.equal(getFrontendSentryStatus({ enabled: "false", dsn: SYNTHETIC_DSN }), "Disabled");
+    assert.equal(captureFrontendException(new Error("Should not send")), false);
+    assert.equal(sent.length, 0);
+  });
+
+  check("08. Firebase CSP allows exact Sentry ingest origin without broad wildcards and preserves security headers", () => {
+    const cfg = require("../../../firebase.json") as {
+      hosting: { headers: { source: string; headers: { key: string; value: string }[] }[] };
+    };
+    const allHeaders = cfg.hosting.headers.find((h) => h.source === "**")?.headers || [];
+    const byKey = new Map<string, string>(
+      allHeaders.map((h) => [h.key, h.value]),
+    );
+    assert.equal(byKey.get("X-Frame-Options"), "DENY");
+    assert.equal(byKey.get("X-Content-Type-Options"), "nosniff");
+    assert.equal(byKey.get("Referrer-Policy"), "strict-origin-when-cross-origin");
+    assert.ok((byKey.get("Permissions-Policy") || "").includes("geolocation=(self)"));
+
+    const csp = byKey.get("Content-Security-Policy") || "";
+    const connectSrc = csp
+      .split(";")
+      .map((s) => s.trim())
+      .find((s) => s.startsWith("connect-src ")) || "";
+    assert.ok(connectSrc.includes("'self'"));
+    assert.ok(connectSrc.includes("https://clockin-api-sg.onrender.com"));
+    assert.ok(connectSrc.includes("https://*.r2.cloudflarestorage.com"));
+    assert.ok(connectSrc.includes("https://o4512634516078592.ingest.de.sentry.io"));
+    assert.equal(connectSrc.includes("*.sentry.io"), false, "Must not use broad *.sentry.io wildcard");
+    assert.equal(connectSrc.includes("*.ingest.de.sentry.io"), false, "Must not use broad *.ingest.de.sentry.io wildcard");
+  });
+
   console.log(`ALL_FRONTEND_TESTS_PASSED=${passed}`);
 }
 
