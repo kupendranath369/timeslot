@@ -24,10 +24,13 @@ import logging
 import os
 import re
 from typing import Any, Optional
+from urllib.parse import urlparse
 
 logger = logging.getLogger("clockin.sentry")
 
 _SENTRY_ACTIVE = False
+_SENTRY_LAST_ERROR: Optional[str] = None
+_SENTRY_ALLOWED_ERROR_CODES = frozenset({"InvalidDsn", "BadDsn", "SdkImportError", "SdkInitError"})
 
 _SAFE_REQUEST_HEADERS = frozenset({"content-type", "user-agent", "x-request-id", "accept"})
 
@@ -258,29 +261,103 @@ def sentry_before_breadcrumb(crumb: dict[str, Any], hint: dict[str, Any]) -> Opt
         return None
 
 
+def _normalize_dsn(raw: Optional[str]) -> str:
+    """Strip whitespace and matching surrounding single/double quotes safely."""
+    s = str(raw or "").strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'"):
+        s = s[1:-1].strip()
+    return s
+
+
+def validate_sentry_dsn(raw: Optional[str]) -> tuple[Optional[str], Optional[str]]:
+    """
+    Validate a Sentry DSN using structural and SDK-compatible rules without
+    ever logging or returning raw DSN values in error messages.
+    Returns (normalized_dsn, None) when valid, (None, None) when genuinely empty,
+    or (None, allowlisted_error_code) when malformed.
+    """
+    dsn = _normalize_dsn(raw)
+    if not dsn:
+        return None, None
+    # Reject accidental env-var prefix (e.g. "SENTRY_DSN=https://...") or whitespace inside value
+    if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", dsn) or any(ch.isspace() for ch in dsn):
+        return None, "InvalidDsn"
+
+    parsed = urlparse(dsn)
+    if parsed.scheme not in ("https", "http"):
+        return None, "InvalidDsn"
+    if not parsed.username or not parsed.hostname:
+        return None, "InvalidDsn"
+    path_parts = [p for p in (parsed.path or "").split("/") if p]
+    if not path_parts or not path_parts[-1].isdigit():
+        return None, "InvalidDsn"
+
+    # Cross-check with Sentry SDK's own Dsn parser when the SDK is importable
+    try:
+        from sentry_sdk.utils import BadDsn, Dsn
+
+        try:
+            Dsn(dsn)
+        except BadDsn:
+            return None, "BadDsn"
+    except ImportError:
+        # Defer SDK import error reporting to init_sentry()
+        pass
+
+    return dsn, None
+
+
 def is_sentry_active() -> bool:
     return _SENTRY_ACTIVE
 
 
+def get_sentry_last_error() -> Optional[str]:
+    return _SENTRY_LAST_ERROR
+
+
 def get_sentry_status_label() -> str:
+    """
+    Return one of 5 canonical, privacy-safe status labels:
+    - "Configured": SDK successfully initialized (does not claim confirmed event delivery).
+    - "Not configured": SENTRY_DSN is genuinely missing or empty.
+    - "Disabled": SENTRY_DSN is present but SENTRY_ENABLED is not enabled.
+    - "Invalid DSN": SENTRY_ENABLED is enabled but SENTRY_DSN failed validation.
+    - "Initialization failed": SENTRY_ENABLED is enabled with a valid DSN, but SDK init failed.
+    """
     if _SENTRY_ACTIVE:
         return "Configured"
-    if (os.environ.get("SENTRY_DSN") or "").strip() and not _is_truthy(os.environ.get("SENTRY_ENABLED")):
+    raw_dsn = _normalize_dsn(os.environ.get("SENTRY_DSN"))
+    if not raw_dsn:
+        return "Not configured"
+    if not _is_truthy(os.environ.get("SENTRY_ENABLED")):
         return "Disabled"
-    return "Not configured"
+    if _SENTRY_LAST_ERROR in ("InvalidDsn", "BadDsn"):
+        return "Invalid DSN"
+    _, dsn_err = validate_sentry_dsn(raw_dsn)
+    if dsn_err in ("InvalidDsn", "BadDsn"):
+        return "Invalid DSN"
+    return "Initialization failed"
 
 
 def init_sentry(transport: Any = None) -> bool:
     """
-    Initialize Sentry SDK for error-only monitoring when SENTRY_ENABLED=true and SENTRY_DSN is set.
-    Returns True if activated, False otherwise. Never raises on missing/invalid config or SDK failure.
+    Initialize Sentry SDK for error-only monitoring when SENTRY_ENABLED=true and SENTRY_DSN is valid.
+    Returns True if activated, False otherwise. Never raises on missing/invalid config or SDK failure,
+    and never logs DSN values, credentials, or raw exception messages.
     """
-    global _SENTRY_ACTIVE
+    global _SENTRY_ACTIVE, _SENTRY_LAST_ERROR
     _SENTRY_ACTIVE = False
+    _SENTRY_LAST_ERROR = None
 
     enabled = _is_truthy(os.environ.get("SENTRY_ENABLED"))
-    dsn = (os.environ.get("SENTRY_DSN") or "").strip()
-    if not enabled or not dsn:
+    raw_dsn = os.environ.get("SENTRY_DSN")
+    if not enabled or not _normalize_dsn(raw_dsn):
+        return False
+
+    dsn, dsn_err = validate_sentry_dsn(raw_dsn)
+    if dsn_err or not dsn:
+        _SENTRY_LAST_ERROR = dsn_err if dsn_err in _SENTRY_ALLOWED_ERROR_CODES else "InvalidDsn"
+        logger.warning("Sentry initialization skipped (error_code=%s)", _SENTRY_LAST_ERROR)
         return False
 
     environment = (os.environ.get("SENTRY_ENVIRONMENT") or os.environ.get("APP_ENV") or "development").strip()
@@ -289,7 +366,13 @@ def init_sentry(transport: Any = None) -> bool:
         import sentry_sdk
         from sentry_sdk.integrations.fastapi import FastApiIntegration
         from sentry_sdk.integrations.logging import LoggingIntegration
+        from sentry_sdk.utils import BadDsn
+    except ImportError:
+        _SENTRY_LAST_ERROR = "SdkImportError"
+        logger.warning("Sentry initialization skipped (error_code=%s)", _SENTRY_LAST_ERROR)
+        return False
 
+    try:
         init_kwargs: dict[str, Any] = {
             "dsn": dsn,
             "environment": environment,
@@ -336,11 +419,18 @@ def init_sentry(transport: Any = None) -> bool:
 
         sentry_sdk.init(**init_kwargs)
         _SENTRY_ACTIVE = True
+        _SENTRY_LAST_ERROR = None
         logger.info("Sentry error-only monitoring initialized (environment=%s)", environment)
         return True
-    except Exception as exc:
+    except BadDsn:
         _SENTRY_ACTIVE = False
-        logger.warning("Sentry initialization skipped due to error: %s", type(exc).__name__)
+        _SENTRY_LAST_ERROR = "BadDsn"
+        logger.warning("Sentry initialization skipped (error_code=%s)", _SENTRY_LAST_ERROR)
+        return False
+    except Exception:
+        _SENTRY_ACTIVE = False
+        _SENTRY_LAST_ERROR = "SdkInitError"
+        logger.warning("Sentry initialization skipped (error_code=%s)", _SENTRY_LAST_ERROR)
         return False
 
 
