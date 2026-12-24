@@ -549,6 +549,9 @@ async def create_helpdesk_ticket(body: TicketCreateIn, user: dict = Depends(curr
     tkt_no = f"TKT-{now.strftime('%Y%m')}-{cnt + 1:04d}"
     is_conf = body.category == "confidential_grievance"
 
+    if body.attachment_url:
+        from storage import claim_internal_file_reference
+        await claim_internal_file_reference(db, oid, body.attachment_url, ref_kind="helpdesk_attachment", require_db_record=False)
     doc = {
         "id": new_id(),
         "org_id": oid,
@@ -649,6 +652,9 @@ async def comment_helpdesk_ticket(ticket_id: str, body: TicketCommentIn, user: d
         raise HTTPException(404, "Ticket not found")
     if not _can_view_ticket(user, tkt):
         raise HTTPException(403, "You are not authorised to reply to this ticket")
+    if body.attachment_url:
+        from storage import claim_internal_file_reference
+        await claim_internal_file_reference(db, oid, body.attachment_url, ref_kind="helpdesk_attachment", require_db_record=False)
     ts = now_utc().isoformat()
     msg = {
         "id": new_id(), "author_id": user["id"], "author_name": user["name"], "author_role": user["role"],
@@ -790,6 +796,9 @@ async def create_task(body: TaskCreateIn, user: dict = Depends(current_user)):
     if len(emps) != len(set(assignee_ids)):
         raise HTTPException(404, "One or more assignees were not found in your organisation")
 
+    if body.attachment_url:
+        from storage import claim_internal_file_reference
+        await claim_internal_file_reference(db, oid, body.attachment_url, ref_kind="task_attachment", require_db_record=False)
     ts = now_utc().isoformat()
     subtasks = [{"id": new_id()[:8], "title": s.title.strip(), "done": bool(s.done)} for s in body.subtasks]
     doc = {

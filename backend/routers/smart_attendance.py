@@ -382,6 +382,10 @@ async def _legacy_smart_punch_unused(body: SmartPunchIn, user: dict):
     elif body.method == "selfie":
         if not body.selfie_url:
             raise HTTPException(400, "Selfie photo is required for selfie attendance")
+        from storage import claim_internal_file_reference
+        await claim_internal_file_reference(
+            db, oid, body.selfie_url, ref_kind="attendance_selfie", owner_id=user["id"], mark_purpose="attendance_selfie", require_db_record=False
+        )
     elif body.method == "face_verification":
         if not body.face_verification_id:
             raise HTTPException(400, "Complete face verification first or use an alternative method")

@@ -7,8 +7,9 @@ Enforces org-scoped paths, safe UUID filenames, path-traversal protection, and t
 import os
 import re
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from fastapi import HTTPException
 
@@ -214,3 +215,85 @@ def get_storage():
             root = Path(os.environ.get("LOCAL_STORAGE_DIR") or (Path(__file__).resolve().parent / "uploads"))
             _backend_instance = LocalStorageBackend(root=root)
     return _backend_instance
+
+
+def extract_internal_storage_key(raw_ref: Optional[str]) -> Optional[str]:
+    """
+    Extract and validate an internal object storage key from a path or `/api/files/<key>` URL.
+    Returns None for empty values or external http(s) URLs.
+    """
+    if not raw_ref or not isinstance(raw_ref, str):
+        return None
+    s = raw_ref.strip()
+    if not s:
+        return None
+    low = s.lower()
+    if low.startswith("http://") or low.startswith("https://") or low.startswith("data:"):
+        return None
+    for prefix in ("/api/files/", "/files/"):
+        if s.startswith(prefix):
+            s = s[len(prefix):]
+            break
+    s = s.split("?", 1)[0].strip()
+    if not s:
+        return None
+    return validate_safe_key(s)
+
+
+async def claim_internal_file_reference(
+    db_handle: Any,
+    oid: str,
+    raw_ref: Optional[str],
+    *,
+    ref_kind: str,
+    owner_id: Optional[str] = None,
+    mark_purpose: Optional[str] = None,
+    require_db_record: bool = True,
+) -> Optional[str]:
+    """
+    Stage 5C.2C.2 Atomic Writer-Side File Reference Claim:
+    Coordinates reference creation with privacy purge quarantine via a single-document
+    atomic `find_one_and_update` on `db.files`.
+    - Rejects deleted, quarantined, cross-org, or unowned internal files with HTTP 409/400.
+    - Passes through external URLs or empty values unchanged.
+    """
+    key = extract_internal_storage_key(raw_ref)
+    if key is None:
+        return raw_ref
+    if not key.startswith(f"{oid}/"):
+        raise HTTPException(403, "Referenced file does not belong to your organisation")
+
+    filt: dict[str, Any] = {
+        "org_id": oid,
+        "storage_path": key,
+        "is_deleted": False,
+        "$or": [
+            {"purge_quarantine_token": {"$exists": False}},
+            {"purge_quarantine_token": None},
+        ],
+    }
+    if owner_id:
+        filt["owner_id"] = owner_id
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    set_fields: dict[str, Any] = {"last_referenced_at": now_iso}
+    if mark_purpose:
+        set_fields["purpose"] = mark_purpose
+
+    updated = await db_handle.files.find_one_and_update(
+        filt,
+        {
+            "$inc": {"active_ref_count": 1},
+            "$addToSet": {"ref_kinds": ref_kind},
+            "$set": set_fields,
+        },
+    )
+    if updated is None:
+        if not require_db_record:
+            # Check if file exists and is explicitly deleted or quarantined -> still block!
+            existing = await db_handle.files.find_one({"org_id": oid, "storage_path": key}, {"_id": 0, "is_deleted": 1, "purge_quarantine_token": 1})
+            if existing and (existing.get("is_deleted") or existing.get("purge_quarantine_token")):
+                raise HTTPException(409, "Referenced file has been deleted or quarantined; please upload again")
+            return raw_ref
+        raise HTTPException(409, "Referenced file is unavailable, deleted, or quarantined; please upload again")
+    return raw_ref

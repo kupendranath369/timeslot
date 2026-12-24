@@ -321,19 +321,58 @@ def _validate_org_owned_selfie_key(path: str, oid: str, expected_user_id: Option
     return True
 
 
-async def _verify_files_metadata_ownership(oid: str, expected_user_id: Optional[str], path: str) -> bool:
-    """If a `db.files` record exists for `path`, confirm org, employee owner, and image MIME type."""
+_NON_SELFIE_REF_KINDS = {
+    "expense_receipt",
+    "helpdesk_attachment",
+    "support_attachment",
+    "task_attachment",
+    "leave_attachment",
+    "announcement_attachment",
+    "extended_request_attachment",
+    "employee_document",
+    "profile_photo",
+    "org_logo",
+}
+
+
+async def _verify_selfie_purpose_and_ownership(
+    oid: str,
+    expected_user_id: Optional[str],
+    path: str,
+) -> Literal["verified", "invalid", "ambiguous"]:
+    """
+    SF-2 / Stage 5C.2C.2 Step 3: Conclusive selfie purpose verification.
+    - Dedicated `{oid}/selfies/{uid}/...` prefix is unambiguous selfie storage unless
+      `db.files` contradicts ownership, MIME, or records a non-selfie ref_kind.
+    - Shared `{oid}/receipts/{uid}/...` prefix REQUIRES explicit `attendance_selfie`
+      purpose/ref_kind in `db.files` with ZERO non-selfie ref_kinds; otherwise returns
+      'ambiguous' so physical R2 deletion is skipped safely.
+    """
+    parts = path.split("/")
+    category = parts[1] if len(parts) == 4 else ""
     fdoc = await db.files.find_one({"storage_path": path}, NO_ID)
-    if not fdoc:
-        return True
-    if fdoc.get("org_id") != oid:
-        return False
-    if expected_user_id and fdoc.get("owner_id") and fdoc.get("owner_id") != expected_user_id:
-        return False
-    ct = str(fdoc.get("content_type") or "").lower()
-    if ct and not ct.startswith("image/"):
-        return False
-    return True
+    if fdoc:
+        if fdoc.get("org_id") != oid:
+            return "invalid"
+        if expected_user_id and fdoc.get("owner_id") and fdoc.get("owner_id") != expected_user_id:
+            return "invalid"
+        ct = str(fdoc.get("content_type") or "").lower()
+        if ct and not ct.startswith("image/"):
+            return "invalid"
+        ref_kinds = set(fdoc.get("ref_kinds") or [])
+        if ref_kinds & _NON_SELFIE_REF_KINDS:
+            return "ambiguous"
+        purpose = str(fdoc.get("purpose") or "").strip().lower()
+        if purpose and purpose != "attendance_selfie":
+            return "ambiguous"
+        if category == "selfies":
+            return "verified"
+        if purpose == "attendance_selfie" or "attendance_selfie" in ref_kinds:
+            return "verified"
+        return "ambiguous"
+
+    # No db.files metadata: dedicated selfies/ prefix is unambiguous; shared receipts/ is ambiguous!
+    return "verified" if category == "selfies" else "ambiguous"
 
 
 async def _is_object_referenced_elsewhere(
@@ -381,13 +420,17 @@ async def _is_object_referenced_elsewhere(
     if await db.claims.find_one({"receipt_path": path}, {"_id": 0, "id": 1}):
         return True
 
-    # 5. Helpdesk tickets, support tickets, announcements, and extended requests
+    # 5. Helpdesk tickets, support tickets, tasks, leaves, announcements, and extended requests
     if await db.helpdesk_tickets.find_one(
         {"$or": [{"attachment_url": path}, {"comments.attachment_url": path}]},
         {"_id": 0, "id": 1},
     ):
         return True
     if await db.support_tickets.find_one({"attachment_url": path}, {"_id": 0, "id": 1}):
+        return True
+    if await db.tasks.find_one({"attachment_url": path}, {"_id": 0, "id": 1}):
+        return True
+    if await db.leaves.find_one({"attachment_url": path}, {"_id": 0, "id": 1}):
         return True
     if await db.announcements.find_one({"attachment_url": path}, {"_id": 0, "id": 1}):
         return True
@@ -402,8 +445,9 @@ async def _is_object_referenced_elsewhere(
 
 async def _acquire_purge_lease(oid: str, actor_id: str, ttl_seconds: int = _PURGE_LOCK_TTL_SECONDS) -> str:
     """
-    SF-3: Atomically acquire a per-organisation purge lease with a unique ownership token.
-    Supports immediate expired-lease recovery without relying on MongoDB TTL background timing.
+    SF-3 / Stage 5C.2C.2 Step 1: Atomically acquire a per-organisation purge lease keyed by
+    MongoDB's native unique `_id` (`purge:{oid}`) so simultaneous multi-worker first-inserts
+    are guaranteed mutually exclusive without requiring custom indexes or TTL thread timing.
     Raises HTTP 409 if an unexpired lease is already held for the same organisation.
     """
     lock_id = f"purge:{oid}"
@@ -412,22 +456,23 @@ async def _acquire_purge_lease(oid: str, actor_id: str, ttl_seconds: int = _PURG
     now_iso = now_dt.isoformat()
     exp_iso = (now_dt + timedelta(seconds=max(10, int(ttl_seconds)))).isoformat()
 
-    # 1. Try atomic takeover of an expired lease first
+    # 1. Atomic takeover of an expired lease
     res = await db.privacy_purge_locks.update_one(
-        {"id": lock_id, "expires_at": {"$lte": now_iso}},
-        {"$set": {"token": token, "org_id": oid, "actor_id": actor_id, "acquired_at": now_iso, "expires_at": exp_iso}},
+        {"_id": lock_id, "expires_at": {"$lte": now_iso}},
+        {"$set": {"id": lock_id, "token": token, "org_id": oid, "actor_id": actor_id, "acquired_at": now_iso, "expires_at": exp_iso}},
     )
     if res.matched_count == 1:
         return token
 
-    # 2. Check if an active (unexpired) lease exists
-    existing = await db.privacy_purge_locks.find_one({"id": lock_id}, NO_ID)
+    # 2. Check for active unexpired lease
+    existing = await db.privacy_purge_locks.find_one({"_id": lock_id})
     if existing and str(existing.get("expires_at") or "") > now_iso:
         raise HTTPException(409, "A privacy retention purge is already in progress for this organisation")
 
-    # 3. Insert fresh lease (atomic under unique index in real MongoDB)
+    # 3. Atomic first-insert using MongoDB's unique `_id` constraint
     try:
         await db.privacy_purge_locks.insert_one({
+            "_id": lock_id,
             "id": lock_id,
             "org_id": oid,
             "token": token,
@@ -441,13 +486,14 @@ async def _acquire_purge_lease(oid: str, actor_id: str, ttl_seconds: int = _PURG
 
 
 async def _renew_purge_lease(oid: str, token: str, ttl_seconds: int = _PURGE_LOCK_TTL_SECONDS) -> bool:
-    """Renew lease ONLY if still owned by `token`. Returns False if ownership was lost."""
+    """Renew lease ONLY if still owned by `token` and unexpired. Returns False if lost."""
     lock_id = f"purge:{oid}"
     now_dt = now_utc()
+    now_iso = now_dt.isoformat()
     exp_iso = (now_dt + timedelta(seconds=max(10, int(ttl_seconds)))).isoformat()
     res = await db.privacy_purge_locks.update_one(
-        {"id": lock_id, "token": token},
-        {"$set": {"expires_at": exp_iso, "renewed_at": now_dt.isoformat()}},
+        {"_id": lock_id, "token": token, "expires_at": {"$gt": now_iso}},
+        {"$set": {"expires_at": exp_iso, "renewed_at": now_iso}},
     )
     return res.matched_count == 1
 
@@ -455,8 +501,48 @@ async def _renew_purge_lease(oid: str, token: str, ttl_seconds: int = _PURGE_LOC
 async def _release_purge_lease(oid: str, token: str) -> bool:
     """Release lease ONLY if owned by `token` (never deletes another worker's lease)."""
     lock_id = f"purge:{oid}"
-    res = await db.privacy_purge_locks.delete_one({"id": lock_id, "token": token})
+    res = await db.privacy_purge_locks.delete_one({"_id": lock_id, "token": token})
     return res.deleted_count == 1
+
+
+async def _recover_stale_quarantines(oid: str) -> int:
+    """
+    Stage 5C.2C.2 Step 4: Recover any `db.files` records left in quarantine by a previously
+    terminated worker whose quarantine window has expired. Prevents permanent orphaned
+    quarantine records while keeping legitimately deleted files marked deleted.
+    """
+    now_iso = now_utc().isoformat()
+    stale = await db.files.find(
+        {
+            "org_id": oid,
+            "purge_quarantine_token": {"$exists": True, "$ne": None},
+            "$or": [
+                {"purge_quarantine_expires_at": {"$lte": now_iso}},
+                {"purge_quarantine_expires_at": {"$exists": False}},
+            ],
+        },
+        NO_ID,
+    ).to_list(500)
+    recovered = 0
+    for fdoc in stale:
+        sp = fdoc.get("storage_path")
+        if not sp:
+            continue
+        if fdoc.get("r2_deleted_confirmed"):
+            await db.files.update_one(
+                {"org_id": oid, "storage_path": sp, "purge_quarantine_token": fdoc["purge_quarantine_token"]},
+                {"$unset": {"purge_quarantine_token": "", "purge_quarantine_expires_at": ""}},
+            )
+        else:
+            await db.files.update_one(
+                {"org_id": oid, "storage_path": sp, "purge_quarantine_token": fdoc["purge_quarantine_token"]},
+                {
+                    "$set": {"is_deleted": False},
+                    "$unset": {"deleted_at": "", "deleted_reason": "", "purge_quarantine_token": "", "purge_quarantined_at": "", "purge_quarantine_expires_at": ""},
+                },
+            )
+        recovered += 1
+    return recovered
 
 
 @router.post("/org-admin/privacy/purge-expired-full")
@@ -522,11 +608,14 @@ async def purge_expired_location_and_photos(
         r2_failed = 0
         r2_skipped_shared = 0
         r2_skipped_invalid = 0
+        r2_skipped_ambiguous = 0
+        stale_quarantines_recovered = 0
         conditional_update_skipped = 0
         photos_purged_records = 0
         loc_recs: list[dict] = []
 
         try:
+            stale_quarantines_recovered = await _recover_stale_quarantines(oid)
             loc_recs = await db.attendance.find(loc_q, NO_ID).to_list(2000)
             photo_recs = await db.attendance.find(photo_q, NO_ID).to_list(2000)
 
@@ -556,44 +645,83 @@ async def purge_expired_location_and_photos(
                     if not _validate_org_owned_selfie_key(path, oid, rec_user_id):
                         path_outcomes[path] = "skipped_invalid"
                         return "skipped_invalid"
-                    if not await _verify_files_metadata_ownership(oid, rec_user_id, path):
+                    purpose_state = await _verify_selfie_purpose_and_ownership(oid, rec_user_id, path)
+                    if purpose_state == "invalid":
                         path_outcomes[path] = "skipped_invalid"
                         return "skipped_invalid"
+                    if purpose_state == "ambiguous":
+                        path_outcomes[path] = "skipped_ambiguous"
+                        return "skipped_ambiguous"
                     if await _is_object_referenced_elsewhere(oid, path, expiring_ids):
                         path_outcomes[path] = "skipped_shared"
                         return "skipped_shared"
 
-                    # Two-phase writer-race coordination:
-                    # 1. Quarantine `db.files` entry first so concurrent writers checking active files cannot bind it.
-                    q_ts = now_utc().isoformat()
-                    q_res = await db.files.update_many(
-                        {"org_id": oid, "storage_path": path, "is_deleted": {"$ne": True}},
-                        {"$set": {"is_deleted": True, "deleted_at": q_ts, "deleted_reason": "privacy_retention_purge", "purge_quarantine_token": lease_token}},
-                    )
-                    quarantined = q_res.modified_count > 0
+                    # Stage 5C.2C.2 Atomic Single-Document Quarantine on `db.files`:
+                    # Mutually exclusive with `claim_internal_file_reference` on the same document.
+                    q_now = now_utc()
+                    q_ts = q_now.isoformat()
+                    q_exp = (q_now + timedelta(seconds=_PURGE_LOCK_TTL_SECONDS)).isoformat()
+                    has_file_doc = await db.files.find_one({"org_id": oid, "storage_path": path}, {"_id": 0, "is_deleted": 1})
+                    quarantined = False
+                    if has_file_doc is not None:
+                        q_doc = await db.files.find_one_and_update(
+                            {
+                                "org_id": oid,
+                                "storage_path": path,
+                                "is_deleted": False,
+                                "$or": [
+                                    {"purge_quarantine_token": {"$exists": False}},
+                                    {"purge_quarantine_token": None},
+                                ],
+                                "ref_kinds": {"$nin": list(_NON_SELFIE_REF_KINDS)},
+                            },
+                            {
+                                "$set": {
+                                    "is_deleted": True,
+                                    "deleted_at": q_ts,
+                                    "deleted_reason": "privacy_retention_purge",
+                                    "purge_quarantine_token": lease_token,
+                                    "purge_quarantined_at": q_ts,
+                                    "purge_quarantine_expires_at": q_exp,
+                                }
+                            },
+                        )
+                        if q_doc is None:
+                            if not has_file_doc.get("is_deleted"):
+                                path_outcomes[path] = "skipped_shared"
+                                return "skipped_shared"
+                        else:
+                            quarantined = True
 
-                    # 2. Re-check all shared reference collections AFTER quarantine mark.
-                    if await _is_object_referenced_elsewhere(oid, path, expiring_ids):
+                    # Post-quarantine re-check across all 12 collections + lease verification
+                    if await _is_object_referenced_elsewhere(oid, path, expiring_ids) or not await _renew_purge_lease(oid, lease_token):
                         if quarantined:
-                            await db.files.update_many(
+                            await db.files.update_one(
                                 {"org_id": oid, "storage_path": path, "purge_quarantine_token": lease_token},
-                                {"$set": {"is_deleted": False}, "$unset": {"deleted_at": "", "deleted_reason": "", "purge_quarantine_token": ""}},
+                                {"$set": {"is_deleted": False}, "$unset": {"deleted_at": "", "deleted_reason": "", "purge_quarantine_token": "", "purge_quarantined_at": "", "purge_quarantine_expires_at": ""}},
                             )
-                        path_outcomes[path] = "skipped_shared"
-                        return "skipped_shared"
+                        outcome_abort = "skipped_shared" if await _is_object_referenced_elsewhere(oid, path, expiring_ids) else "failed"
+                        path_outcomes[path] = outcome_abort
+                        return outcome_abort
 
-                    # 3. Physical storage deletion with strict SF-1 error classification.
+                    # Physical storage deletion with strict SF-1 error classification
                     try:
                         deleted = await run_in_threadpool(store.delete, path)
                         outcome = "deleted" if deleted is not False else "already_missing"
                     except Exception as exc:
                         outcome = _classify_storage_delete_error(exc)
 
-                    if outcome == "failed" and quarantined:
-                        # Rollback quarantine so future retry or legitimate reads remain consistent
-                        await db.files.update_many(
+                    if outcome == "failed":
+                        if quarantined:
+                            await db.files.update_one(
+                                {"org_id": oid, "storage_path": path, "purge_quarantine_token": lease_token},
+                                {"$set": {"is_deleted": False}, "$unset": {"deleted_at": "", "deleted_reason": "", "purge_quarantine_token": "", "purge_quarantined_at": "", "purge_quarantine_expires_at": ""}},
+                            )
+                    elif quarantined:
+                        # Finalize deletion record and clear quarantine token so no orphan remains
+                        await db.files.update_one(
                             {"org_id": oid, "storage_path": path, "purge_quarantine_token": lease_token},
-                            {"$set": {"is_deleted": False}, "$unset": {"deleted_at": "", "deleted_reason": "", "purge_quarantine_token": ""}},
+                            {"$set": {"r2_deleted_confirmed": True}, "$unset": {"purge_quarantine_token": "", "purge_quarantine_expires_at": ""}},
                         )
 
                     path_outcomes[path] = outcome
@@ -601,15 +729,15 @@ async def purge_expired_location_and_photos(
 
                 clearable = {"deleted", "already_missing", "skipped_shared"}
                 for r in photo_recs:
+                    if not await _renew_purge_lease(oid, lease_token):
+                        r2_failed += 1
+                        break
                     # Re-read live attendance record right before deletion to detect concurrent selfie_path changes
                     live_rec = await db.attendance.find_one(
                         {"id": r["id"], "org_id": oid, "date": {"$lt": photo_cutoff}},
                         NO_ID,
                     )
-                    if not live_rec:
-                        conditional_update_skipped += 1
-                        continue
-                    if live_rec.get("selfie_path") != r.get("selfie_path"):
+                    if not live_rec or live_rec.get("selfie_path") != r.get("selfie_path"):
                         conditional_update_skipped += 1
                         continue
 
@@ -635,7 +763,6 @@ async def purge_expired_location_and_photos(
                         new_sess.append(s2)
 
                     if changed:
-                        # Conditional DB update matching exact record, org, original selfie_path, and expiry
                         upd_res = await db.attendance.update_one(
                             {
                                 "id": live_rec["id"],
@@ -661,6 +788,8 @@ async def purge_expired_location_and_photos(
                         r2_skipped_shared += 1
                     elif oc == "skipped_invalid":
                         r2_skipped_invalid += 1
+                    elif oc == "skipped_ambiguous":
+                        r2_skipped_ambiguous += 1
 
             await record_audit(
                 oid,
@@ -676,6 +805,8 @@ async def purge_expired_location_and_photos(
                     "r2_failed": r2_failed,
                     "r2_skipped_shared": r2_skipped_shared,
                     "r2_skipped_invalid": r2_skipped_invalid,
+                    "r2_skipped_ambiguous": r2_skipped_ambiguous,
+                    "stale_quarantines_recovered": stale_quarantines_recovered,
                     "conditional_update_skipped": conditional_update_skipped,
                 },
             )
@@ -694,6 +825,8 @@ async def purge_expired_location_and_photos(
         "r2_failed": r2_failed,
         "r2_skipped_shared": r2_skipped_shared,
         "r2_skipped_invalid": r2_skipped_invalid,
+        "r2_skipped_ambiguous": r2_skipped_ambiguous,
+        "stale_quarantines_recovered": stale_quarantines_recovered,
         "conditional_update_skipped": conditional_update_skipped,
         "face_recognition_enabled": False,
     }

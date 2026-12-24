@@ -985,6 +985,9 @@ async def submit_claim_v2(body: ClaimSubmitV2In, user: dict = Depends(current_us
     if dup:
         raise HTTPException(409, "Duplicate expense claim detected for the same category, date, and amount")
 
+    if body.receipt_path:
+        from storage import claim_internal_file_reference
+        await claim_internal_file_reference(db, oid, body.receipt_path, ref_kind="expense_receipt", owner_id=user["id"], require_db_record=False)
     doc = {
         "id": new_id(),
         "org_id": oid,

@@ -952,6 +952,11 @@ async def record_unified_punch(
         }
 
         if resolved_action == "in":
+            if selfie_path:
+                from storage import claim_internal_file_reference
+                await claim_internal_file_reference(
+                    db, oid, selfie_path, ref_kind="attendance_selfie", owner_id=user["id"], mark_purpose="attendance_selfie", require_db_record=False
+                )
             sess = {
                 "in": effective_utc.isoformat(),
                 "out": None,

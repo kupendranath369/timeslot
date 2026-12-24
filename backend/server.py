@@ -68,7 +68,7 @@ from services.attendance_service import (
     is_weekly_off_date,
     record_unified_punch,
 )
-from storage import build_org_key, get_storage, read_bounded_upload, validate_file_signature, validate_safe_key
+from storage import build_org_key, claim_internal_file_reference, get_storage, read_bounded_upload, validate_file_signature, validate_safe_key
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / ".env")
@@ -151,6 +151,7 @@ INDEXES: dict[str, list[IndexModel]] = {
     "shifts": [IndexModel([("org_id", ASCENDING), ("name", ASCENDING)], name="org_name")],
     "settings": [IndexModel([("org_id", ASCENDING), ("id", ASCENDING)], name="org_setting_id")],
     "files": [IndexModel([("storage_path", ASCENDING)], name="storage_path", unique=True), IndexModel([("org_id", ASCENDING), ("owner_id", ASCENDING)], name="org_owner")],
+    "privacy_purge_locks": [IndexModel([("expires_at", ASCENDING)], name="expires_at")],
     "rosters": [IndexModel([("org_id", ASCENDING), ("scope", ASCENDING), ("effective_from", DESCENDING)], name="org_scope_eff")],
     "biometric_devices": [IndexModel([("org_id", ASCENDING), ("id", ASCENDING)], name="org_dev_id", unique=True)],
     "biometric_mappings": [IndexModel([("org_id", ASCENDING), ("device_id", ASCENDING), ("device_employee_code", ASCENDING)], name="org_dev_emp", unique=True)],
@@ -1125,11 +1126,17 @@ async def documents(user: dict = Depends(current_user)):
 
 
 @api.post("/upload")
-async def upload(file: UploadFile = File(...), user: dict = Depends(current_user)):
+async def upload(
+    file: UploadFile = File(...),
+    purpose: Optional[str] = Query(default=None, max_length=64),
+    user: dict = Depends(current_user),
+):
     oid = org_id_of(user)
     data = await read_bounded_upload(file, 8 * 1024 * 1024)
     verified_ct = validate_file_signature(data, file.content_type or "image/jpeg")
-    key, ctype = build_org_key(oid, "receipts", user["id"], verified_ct)
+    norm_purpose = (purpose or "").strip().lower() or None
+    category = "selfies" if norm_purpose == "attendance_selfie" else "receipts"
+    key, ctype = build_org_key(oid, category, user["id"], verified_ct)
     store = get_storage()
     result = await run_in_threadpool(store.put_bytes, key, data, ctype)
     await db.files.insert_one({
@@ -1139,6 +1146,10 @@ async def upload(file: UploadFile = File(...), user: dict = Depends(current_user
         "storage_backend": result.get("backend", "local"),
         "owner_id": user["id"],
         "content_type": ctype,
+        "purpose": norm_purpose,
+        "ref_kinds": [norm_purpose] if norm_purpose else [],
+        "active_ref_count": 0,
+        "purge_quarantine_token": None,
         "original_filename": Path(file.filename or "upload").name[:120],
         "size": len(data),
         "is_deleted": False,
@@ -1186,8 +1197,8 @@ async def create_claim(body: ClaimIn, user: dict = Depends(current_user)):
     d = parse_date(body.date)
     if d > today_ist():
         raise HTTPException(400, "Expense date can't be in the future")
-    if body.receipt_path and not await db.files.find_one(org_filter(user, {"storage_path": body.receipt_path, "owner_id": user["id"]})):
-        raise HTTPException(400, "Receipt not found, please upload again")
+    if body.receipt_path:
+        await claim_internal_file_reference(db, oid, body.receipt_path, ref_kind="expense_receipt", owner_id=user["id"])
     doc = {"id": new_id(), "org_id": oid, "user_id": user["id"], **body.model_dump(), "status": "pending", "approver_id": await approver_for(user),
            "comment": "", "created_at": now_utc().isoformat(), "timeline": [{"status": "pending", "at": now_utc().isoformat()}]}
     await db.claims.insert_one(dict(doc))

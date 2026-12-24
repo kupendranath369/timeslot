@@ -217,6 +217,9 @@ async def submit_workflow_leave(body: WorkflowLeaveIn, user: dict = Depends(curr
     wf = await _org_leave_workflow(oid)
     first_stage = wf[0]
     init_status = STAGE_STATUS_MAP.get(first_stage, "pending_hod")
+    if body.attachment_url:
+        from storage import claim_internal_file_reference
+        await claim_internal_file_reference(db, oid, body.attachment_url, ref_kind="leave_attachment", require_db_record=False)
     now_iso = now_utc().isoformat()
 
     doc = {

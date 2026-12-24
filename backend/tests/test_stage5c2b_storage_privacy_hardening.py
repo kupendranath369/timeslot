@@ -124,8 +124,8 @@ class Stage5C2BStoragePrivacyHardeningTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_04_05_10_expired_selfie_deletion_already_missing_and_repeated_runs(self):
         p_ok = "org-a/receipts/u1/selfie1.jpg"
-        p_sess = "org-a/receipts/u1/selfie2.jpg"
-        p_missing = "org-a/receipts/u2/gone.jpg"
+        p_sess = "org-a/selfies/u1/selfie2.jpg"
+        p_missing = "org-a/selfies/u2/gone.jpg"
         await self.mock_db.attendance.insert_many([
             {
                 "id": "a-exp-1", "org_id": "org-a", "user_id": "u1", "date": self.expired_date,
@@ -136,7 +136,10 @@ class Stage5C2BStoragePrivacyHardeningTests(unittest.IsolatedAsyncioTestCase):
                 "selfie_path": p_missing, "sessions": [],
             },
         ])
-        await self.mock_db.files.insert_one({"id": "f1", "org_id": "org-a", "storage_path": p_ok, "is_deleted": False})
+        await self.mock_db.files.insert_one({
+            "id": "f1", "org_id": "org-a", "owner_id": "u1", "storage_path": p_ok,
+            "content_type": "image/jpeg", "purpose": "attendance_selfie", "ref_kinds": ["attendance_selfie"], "is_deleted": False,
+        })
 
         fake_store = _FakeStorage(objects={p_ok, p_sess})
         with patch.object(pm, "get_storage", return_value=fake_store), patch.object(pm, "now_utc", return_value=self.now_t):
@@ -161,7 +164,7 @@ class Stage5C2BStoragePrivacyHardeningTests(unittest.IsolatedAsyncioTestCase):
     # ── Scenario 6: R2 Deletion Failure Preserves DB Ref & Succeeds on Retry ──
 
     async def test_06_r2_deletion_failure_preserves_db_reference_and_retries_cleanly(self):
-        p_fail = "org-a/receipts/u1/flaky.jpg"
+        p_fail = "org-a/selfies/u1/flaky.jpg"
         await self.mock_db.attendance.insert_one({
             "id": "a-flaky", "org_id": "org-a", "user_id": "u1", "date": self.expired_date,
             "selfie_path": p_fail, "sessions": [{"selfie_path": p_fail}],
@@ -221,9 +224,9 @@ class Stage5C2BStoragePrivacyHardeningTests(unittest.IsolatedAsyncioTestCase):
     # ── Scenario 11: Shared Object Reference Protection ───────────────────────
 
     async def test_11_shared_object_references_protected_from_r2_deletion(self):
-        p_shared_active = "org-a/receipts/u1/shared_att.jpg"
-        p_shared_avatar = "org-a/receipts/u2/shared_avatar.jpg"
-        p_shared_claim = "org-a/receipts/u3/receipt.jpg"
+        p_shared_active = "org-a/selfies/u1/shared_att.jpg"
+        p_shared_avatar = "org-a/selfies/u2/shared_avatar.jpg"
+        p_shared_claim = "org-a/selfies/u3/receipt.jpg"
 
         await self.mock_db.attendance.insert_many([
             {"id": "a-exp-s1", "org_id": "org-a", "user_id": "u1", "date": self.expired_date, "selfie_path": p_shared_active, "sessions": []},
@@ -265,7 +268,7 @@ class Stage5C2BStoragePrivacyHardeningTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(pm._classify_storage_delete_error(_FakeClientErr("NoSuchKey", 404, "Key missing")), "already_missing")
 
         # End-to-end: 403 AccessDenied with '404' in RequestId preserves DB selfie_path
-        p_perm = "org-a/receipts/u1/perm_denied.jpg"
+        p_perm = "org-a/selfies/u1/perm_denied.jpg"
         await self.mock_db.attendance.insert_one({
             "id": "a-perm", "org_id": "org-a", "user_id": "u1", "date": self.expired_date,
             "selfie_path": p_perm, "sessions": [],
@@ -341,12 +344,14 @@ class Stage5C2BStoragePrivacyHardeningTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_16_sf3_all_shared_collections_race_recheck_and_changed_selfie_path(self):
         paths = {
-            "offline": "org-a/receipts/u1/off.jpg",
-            "helpdesk": "org-a/receipts/u1/hd.jpg",
-            "hd_comment": "org-a/receipts/u1/hdc.jpg",
-            "support": "org-a/receipts/u1/sup.jpg",
-            "announce": "org-a/receipts/u1/ann.jpg",
-            "ext_req": "org-a/receipts/u1/ext.jpg",
+            "offline": "org-a/selfies/u1/off.jpg",
+            "helpdesk": "org-a/selfies/u1/hd.jpg",
+            "hd_comment": "org-a/selfies/u1/hdc.jpg",
+            "support": "org-a/selfies/u1/sup.jpg",
+            "announce": "org-a/selfies/u1/ann.jpg",
+            "ext_req": "org-a/selfies/u1/ext.jpg",
+            "task": "org-a/selfies/u1/tsk.jpg",
+            "leave": "org-a/selfies/u1/lv.jpg",
         }
         await self.mock_db.offline_attendance.insert_one({"id": "oa1", "org_id": "org-a", "selfie_url": paths["offline"]})
         await self.mock_db.helpdesk_tickets.insert_one({
@@ -356,6 +361,8 @@ class Stage5C2BStoragePrivacyHardeningTests(unittest.IsolatedAsyncioTestCase):
         await self.mock_db.support_tickets.insert_one({"id": "st1", "org_id": "org-a", "attachment_url": paths["support"]})
         await self.mock_db.announcements.insert_one({"id": "an1", "org_id": "org-a", "attachment_url": paths["announce"]})
         await self.mock_db.extended_requests.insert_one({"id": "er1", "org_id": "org-a", "attachment_url": paths["ext_req"]})
+        await self.mock_db.tasks.insert_one({"id": "tk1", "org_id": "org-a", "attachment_url": paths["task"]})
+        await self.mock_db.leaves.insert_one({"id": "lv1", "org_id": "org-a", "attachment_url": paths["leave"]})
 
         for idx, (k, p) in enumerate(paths.items()):
             await self.mock_db.attendance.insert_one({
@@ -371,7 +378,10 @@ class Stage5C2BStoragePrivacyHardeningTests(unittest.IsolatedAsyncioTestCase):
 
         # Race test: newly created claim appears between quarantine mark and post-quarantine re-check
         p_race = "org-a/receipts/u1/raced.jpg"
-        await self.mock_db.files.insert_one({"id": "f-race", "org_id": "org-a", "owner_id": "u1", "storage_path": p_race, "content_type": "image/jpeg", "is_deleted": False})
+        await self.mock_db.files.insert_one({
+            "id": "f-race", "org_id": "org-a", "owner_id": "u1", "storage_path": p_race,
+            "content_type": "image/jpeg", "purpose": "attendance_selfie", "ref_kinds": ["attendance_selfie"], "is_deleted": False,
+        })
         await self.mock_db.attendance.insert_one({"id": "a-race", "org_id": "org-a", "user_id": "u1", "date": self.expired_date, "selfie_path": p_race, "sessions": []})
         race_store = _FakeStorage(objects={p_race})
 
@@ -395,8 +405,8 @@ class Stage5C2BStoragePrivacyHardeningTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse((await self.mock_db.files.find_one({"id": "f-race"}))["is_deleted"])
 
         # Changed selfie_path during cleanup -> conditional DB update skips without overwriting
-        p_orig = "org-a/receipts/u1/orig.jpg"
-        p_new = "org-a/receipts/u1/new_concurrent.jpg"
+        p_orig = "org-a/selfies/u1/orig.jpg"
+        p_new = "org-a/selfies/u1/new_concurrent.jpg"
         await self.mock_db.attendance.insert_one({"id": "a-chg", "org_id": "org-a", "user_id": "u1", "date": self.expired_date, "selfie_path": p_orig, "sessions": []})
         chg_store = _FakeStorage(objects={p_orig, p_new})
         real_renew = pm._renew_purge_lease
@@ -413,6 +423,107 @@ class Stage5C2BStoragePrivacyHardeningTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(r_chg["conditional_update_skipped"], 1)
         self.assertEqual((await self.mock_db.attendance.find_one({"id": "a-chg"}))["selfie_path"], p_new)
+
+    # ── Stage 5C.2C.2 Step 3: Ambiguous receipts/ Purpose Protection ──────────
+
+    async def test_17_ambiguous_receipts_without_selfie_purpose_never_deleted(self):
+        p_ambig_no_meta = "org-a/receipts/u1/untagged.jpg"
+        p_ambig_expense = "org-a/receipts/u1/hotel_bill.jpg"
+        p_verified_selfie = "org-a/receipts/u1/tagged_selfie.jpg"
+
+        await self.mock_db.files.insert_many([
+            {"id": "f-exp", "org_id": "org-a", "owner_id": "u1", "storage_path": p_ambig_expense, "content_type": "image/jpeg", "ref_kinds": ["expense_receipt"], "is_deleted": False},
+            {"id": "f-slf", "org_id": "org-a", "owner_id": "u1", "storage_path": p_verified_selfie, "content_type": "image/jpeg", "purpose": "attendance_selfie", "ref_kinds": ["attendance_selfie"], "is_deleted": False},
+        ])
+        await self.mock_db.attendance.insert_many([
+            {"id": "a-amb-1", "org_id": "org-a", "user_id": "u1", "date": self.expired_date, "selfie_path": p_ambig_no_meta, "sessions": []},
+            {"id": "a-amb-2", "org_id": "org-a", "user_id": "u1", "date": self.expired_date, "selfie_path": p_ambig_expense, "sessions": []},
+            {"id": "a-amb-3", "org_id": "org-a", "user_id": "u1", "date": self.expired_date, "selfie_path": p_verified_selfie, "sessions": []},
+        ])
+        fake_store = _FakeStorage(objects={p_ambig_no_meta, p_ambig_expense, p_verified_selfie})
+        with patch.object(pm, "get_storage", return_value=fake_store), patch.object(pm, "now_utc", return_value=self.now_t):
+            res = await pm.purge_expired_location_and_photos(dry_run=False, user=self.hr_a)
+
+        self.assertEqual(res["r2_skipped_ambiguous"], 2)
+        self.assertEqual(res["r2_deleted"], 1)
+        self.assertEqual(fake_store.delete_calls, [p_verified_selfie])
+        self.assertIn(p_ambig_no_meta, fake_store.objects)
+        self.assertIn(p_ambig_expense, fake_store.objects)
+
+    # ── Stage 5C.2C.2 Step 2: Atomic Writer-Side File Reference Coordination ──
+
+    async def test_18_atomic_attachment_writer_blocks_deleted_and_quarantined_files(self):
+        from storage import claim_internal_file_reference
+
+        p_ok = "org-a/receipts/u1/live.jpg"
+        p_del = "org-a/receipts/u1/deleted.jpg"
+        p_quar = "org-a/receipts/u1/quarantined.jpg"
+        await self.mock_db.files.insert_many([
+            {"id": "f-ok", "org_id": "org-a", "owner_id": "u1", "storage_path": p_ok, "is_deleted": False, "active_ref_count": 0, "ref_kinds": []},
+            {"id": "f-del", "org_id": "org-a", "owner_id": "u1", "storage_path": p_del, "is_deleted": True},
+            {"id": "f-quar", "org_id": "org-a", "owner_id": "u1", "storage_path": p_quar, "is_deleted": False, "purge_quarantine_token": "tok-1"},
+        ])
+
+        # 1. Valid internal file claimed atomically -> active_ref_count increments & ref_kind recorded
+        await claim_internal_file_reference(self.mock_db, "org-a", p_ok, ref_kind="helpdesk_attachment")
+        fdoc = await self.mock_db.files.find_one({"id": "f-ok"})
+        self.assertEqual(fdoc["active_ref_count"], 1)
+        self.assertIn("helpdesk_attachment", fdoc["ref_kinds"])
+
+        # 2. Deleted & quarantined files rejected with HTTP 409
+        for blocked in (p_del, p_quar):
+            with self.assertRaises(HTTPException) as ctx:
+                await claim_internal_file_reference(self.mock_db, "org-a", blocked, ref_kind="expense_receipt")
+            self.assertEqual(ctx.exception.status_code, 409)
+
+        # 3. Cross-org file rejected with HTTP 403
+        with self.assertRaises(HTTPException) as ctx_x:
+            await claim_internal_file_reference(self.mock_db, "org-a", "org-b/receipts/u9/other.jpg", ref_kind="leave_attachment")
+        self.assertEqual(ctx_x.exception.status_code, 403)
+
+        # 4. Legitimate external URL passes through untouched
+        ext = await claim_internal_file_reference(self.mock_db, "org-a", "https://example.edu/notice.pdf", ref_kind="announcement_attachment")
+        self.assertEqual(ext, "https://example.edu/notice.pdf")
+
+    # ── Stage 5C.2C.2 Step 4: Failure Recovery (Stale Quarantine & Lease Loss) ─
+
+    async def test_19_failure_recovery_stale_quarantine_and_lease_loss_fail_closed(self):
+        p_stale = "org-a/selfies/u1/crashed_worker.jpg"
+        past_exp = (self.now_t - timedelta(minutes=10)).isoformat()
+        await self.mock_db.files.insert_one({
+            "id": "f-stale", "org_id": "org-a", "owner_id": "u1", "storage_path": p_stale,
+            "content_type": "image/jpeg", "purpose": "attendance_selfie", "ref_kinds": ["attendance_selfie"],
+            "is_deleted": True, "purge_quarantine_token": "dead-worker-tok", "purge_quarantine_expires_at": past_exp,
+        })
+        await self.mock_db.attendance.insert_one({
+            "id": "a-stale", "org_id": "org-a", "user_id": "u1", "date": self.expired_date,
+            "selfie_path": p_stale, "sessions": [],
+        })
+        fake_store = _FakeStorage(objects={p_stale})
+        with patch.object(pm, "get_storage", return_value=fake_store), patch.object(pm, "now_utc", return_value=self.now_t):
+            res = await pm.purge_expired_location_and_photos(dry_run=False, user=self.hr_a)
+
+        self.assertEqual(res["stale_quarantines_recovered"], 1)
+        self.assertEqual(res["r2_deleted"], 1)
+        self.assertEqual(res["photos_purged"], 1)
+        f_after = await self.mock_db.files.find_one({"id": "f-stale"})
+        self.assertTrue(f_after["r2_deleted_confirmed"])
+        self.assertNotIn("purge_quarantine_token", f_after)
+
+        # Lease loss mid-run -> fail closed without deleting R2 objects
+        p_lost = "org-a/selfies/u1/lease_lost.jpg"
+        await self.mock_db.attendance.insert_one({
+            "id": "a-lost", "org_id": "org-a", "user_id": "u1", "date": self.expired_date,
+            "selfie_path": p_lost, "sessions": [],
+        })
+        lost_store = _FakeStorage(objects={p_lost})
+        with patch.object(pm, "get_storage", return_value=lost_store), \
+             patch.object(pm, "_renew_purge_lease", return_value=False), \
+             patch.object(pm, "now_utc", return_value=self.now_t):
+            res_lost = await pm.purge_expired_location_and_photos(dry_run=False, user=self.hr_a)
+        self.assertEqual(lost_store.delete_calls, [])
+        self.assertGreaterEqual(res_lost["r2_failed"], 1)
+        self.assertEqual((await self.mock_db.attendance.find_one({"id": "a-lost"}))["selfie_path"], p_lost)
 
     # ── Scenario 12: Encrypted Backup & Restore Compatibility Preserved ───────
 
@@ -432,6 +543,44 @@ class Stage5C2BStoragePrivacyHardeningTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(r["restored_count"], 1)
             self.assertTrue(r["manifest_verified"])
             self.assertEqual((rest / "org-a/receipts/u1/doc.pdf").read_bytes(), b"%PDF-1.4\nSynthetic")
+
+
+@unittest.skipUnless(
+    os.environ.get("TEST_REAL_MONGO_URL", "").strip(),
+    "Real local MongoDB unavailable (set TEST_REAL_MONGO_URL=mongodb://127.0.0.1:27017 to run).",
+)
+class Stage5C2C2RealMongoConcurrencyTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        from motor.motor_asyncio import AsyncIOMotorClient
+
+        url = os.environ["TEST_REAL_MONGO_URL"].strip()
+        if "mongodb+srv://" in url.lower() or "mongodb.net" in url.lower():
+            raise RuntimeError("REFUSED: Real MongoDB test must target local 127.0.0.1/localhost only")
+        self.client = AsyncIOMotorClient(url, serverSelectionTimeoutMS=3000)
+        self.db_name = "clockin_stage5c2c2_real_mongo_test"
+        await self.client.drop_database(self.db_name)
+        self.db = self.client[self.db_name]
+        self._p = patch.object(pm, "db", self.db)
+        self._p.start()
+
+    async def asyncTearDown(self):
+        self._p.stop()
+        await self.client.drop_database(self.db_name)
+        self.client.close()
+
+    async def test_20_real_mongo_simultaneous_first_insert_purge_lease_mutually_exclusive(self):
+        import asyncio
+
+        async def try_acq(i: int) -> str:
+            try:
+                await pm._acquire_purge_lease("org-real", f"worker-{i}", ttl_seconds=60)
+                return "acquired"
+            except HTTPException as exc:
+                return f"http_{exc.status_code}"
+
+        outcomes = await asyncio.gather(*(try_acq(i) for i in range(8)))
+        self.assertEqual(outcomes.count("acquired"), 1)
+        self.assertEqual(outcomes.count("http_409"), 7)
 
 
 if __name__ == "__main__":
