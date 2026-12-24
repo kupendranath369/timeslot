@@ -217,13 +217,14 @@ async def submit_workflow_leave(body: WorkflowLeaveIn, user: dict = Depends(curr
     wf = await _org_leave_workflow(oid)
     first_stage = wf[0]
     init_status = STAGE_STATUS_MAP.get(first_stage, "pending_hod")
+    leave_id = new_id()
     if body.attachment_url:
         from storage import claim_internal_file_reference
-        await claim_internal_file_reference(db, oid, body.attachment_url, ref_kind="leave_attachment", require_db_record=False)
+        await claim_internal_file_reference(db, oid, body.attachment_url, ref_kind="leave_attachment", ref_id=leave_id, require_db_record=False)
     now_iso = now_utc().isoformat()
 
     doc = {
-        "id": new_id(),
+        "id": leave_id,
         "org_id": oid,
         "user_id": user["id"],
         "department": user.get("department", "General"),
@@ -257,7 +258,13 @@ async def submit_workflow_leave(body: WorkflowLeaveIn, user: dict = Depends(curr
         "comment": "",
         "created_at": now_iso,
     }
-    await db.leaves.insert_one(dict(doc))
+    try:
+        await db.leaves.insert_one(dict(doc))
+    except Exception:
+        if body.attachment_url:
+            from storage import release_internal_file_reference
+            await release_internal_file_reference(db, oid, body.attachment_url, ref_kind="leave_attachment", ref_id=leave_id)
+        raise
     await _notify_stage_approvers(
         oid,
         first_stage,
@@ -550,23 +557,35 @@ async def hod_dashboard(
 class DeptAnnouncementIn(BaseModel):
     title: str = Field(..., min_length=2, max_length=140)
     body: str = Field(..., min_length=3, max_length=1000)
+    attachment_url: Optional[str] = Field(default=None, max_length=500)
 
 
 @router.post("/hod/announcements")
 async def post_dept_announcement(body: DeptAnnouncementIn, user: dict = Depends(require_roles("hod", "manager", "hr_admin", "org_admin", "principal"))):
     oid = org_id_of(user)
     dept = user.get("department", "General")
+    ann_id = new_id()
+    if body.attachment_url:
+        from storage import claim_internal_file_reference, release_internal_file_reference
+        await claim_internal_file_reference(db, oid, body.attachment_url, ref_kind="announcement_attachment", ref_id=ann_id, require_db_record=False)
     doc = {
-        "id": new_id(),
+        "id": ann_id,
         "org_id": oid,
         "department": dept,
         "title": body.title.strip(),
         "body": body.body.strip(),
+        "attachment_url": body.attachment_url,
         "tag": dept,
         "posted_by": user["name"],
         "created_at": now_utc().isoformat(),
     }
-    await db.announcements.insert_one(dict(doc))
+    try:
+        await db.announcements.insert_one(dict(doc))
+    except Exception:
+        if body.attachment_url:
+            if not await db.announcements.find_one({"id": ann_id, "org_id": oid}, {"_id": 0, "id": 1}):
+                await release_internal_file_reference(db, oid, body.attachment_url, ref_kind="announcement_attachment", ref_id=ann_id)
+        raise
     emps = await db.users.find({"org_id": oid, "department": dept, "active": True, "id": {"$ne": user["id"]}}, {"_id": 0, "id": 1}).to_list(200)
     for e in emps:
         await create_notification(oid, e["id"], f"{dept} Notice: {doc['title']}", doc["body"], kind="announcement", ref_id=doc["id"])

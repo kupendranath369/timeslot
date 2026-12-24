@@ -395,8 +395,11 @@ async def _is_object_referenced_elsewhere(
     ):
         return True
 
-    # 2. Pending/synced offline attendance records
-    if await db.offline_attendance.find_one({"selfie_url": path}, {"_id": 0, "id": 1}):
+    # 2. Pending/synced offline attendance records (selfie_url or evidence_url)
+    if await db.offline_attendance.find_one(
+        {"$or": [{"selfie_url": path}, {"evidence_url": path}]},
+        {"_id": 0, "id": 1},
+    ):
         return True
 
     # 3. User profile photos & org logos
@@ -505,44 +508,115 @@ async def _release_purge_lease(oid: str, token: str) -> bool:
     return res.deleted_count == 1
 
 
-async def _recover_stale_quarantines(oid: str) -> int:
+async def _recover_stale_quarantines(oid: str, store: Any = None) -> dict[str, int]:
     """
-    Stage 5C.2C.2 Step 4: Recover any `db.files` records left in quarantine by a previously
-    terminated worker whose quarantine window has expired. Prevents permanent orphaned
-    quarantine records while keeping legitimately deleted files marked deleted.
+    CR-1 (Stage 5C.2C.4): Durable crash recovery for stale quarantined / delete_attempted /
+    uncertain_r2_state `db.files` records.
+    - `quarantined` (crash BEFORE physical delete): safe to restore `is_deleted: False`.
+    - `delete_attempted` or `uncertain_r2_state` (crash AFTER delete attempt or timeout):
+      NEVER restores availability automatically without verifying physical existence via
+      `store.exists(path)`. Finalizes `deleted_confirmed` only if absence is confirmed;
+      keeps `uncertain_r2_state` (quarantined) if storage cannot confirm existence.
     """
-    now_iso = now_utc().isoformat()
+    now_dt = now_utc()
+    now_iso = now_dt.isoformat()
+    next_exp = (now_dt + timedelta(seconds=_PURGE_LOCK_TTL_SECONDS)).isoformat()
     stale = await db.files.find(
         {
             "org_id": oid,
-            "purge_quarantine_token": {"$exists": True, "$ne": None},
             "$or": [
-                {"purge_quarantine_expires_at": {"$lte": now_iso}},
-                {"purge_quarantine_expires_at": {"$exists": False}},
+                {
+                    "purge_quarantine_token": {"$exists": True, "$ne": None},
+                    "$or": [
+                        {"purge_quarantine_expires_at": {"$lte": now_iso}},
+                        {"purge_quarantine_expires_at": {"$exists": False}},
+                    ],
+                },
+                {"purge_state": "uncertain_r2_state"},
             ],
         },
         NO_ID,
     ).to_list(500)
-    recovered = 0
+
+    counts = {"recovered_restored": 0, "recovered_confirmed_deleted": 0, "kept_uncertain": 0}
+    if not stale:
+        return counts
+
+    storage_backend = store or get_storage()
     for fdoc in stale:
         sp = fdoc.get("storage_path")
         if not sp:
             continue
-        if fdoc.get("r2_deleted_confirmed"):
+        p_state = fdoc.get("purge_state")
+        q_tok = fdoc.get("purge_quarantine_token")
+        match_q: dict[str, Any] = {"org_id": oid, "storage_path": sp}
+        if q_tok is not None:
+            match_q["purge_quarantine_token"] = q_tok
+
+        if fdoc.get("r2_deleted_confirmed") or p_state == "deleted_confirmed":
             await db.files.update_one(
-                {"org_id": oid, "storage_path": sp, "purge_quarantine_token": fdoc["purge_quarantine_token"]},
-                {"$unset": {"purge_quarantine_token": "", "purge_quarantine_expires_at": ""}},
+                match_q,
+                {"$set": {"purge_state": "deleted_confirmed", "r2_deleted_confirmed": True, "is_deleted": True}, "$unset": {"purge_quarantine_token": "", "purge_quarantine_expires_at": ""}},
             )
-        else:
+            counts["recovered_confirmed_deleted"] += 1
+            continue
+
+        if p_state == "quarantined":
+            # Crashed BEFORE any physical deletion attempt -> safe to restore availability
             await db.files.update_one(
-                {"org_id": oid, "storage_path": sp, "purge_quarantine_token": fdoc["purge_quarantine_token"]},
+                {**match_q, "purge_state": "quarantined"},
                 {
                     "$set": {"is_deleted": False},
-                    "$unset": {"deleted_at": "", "deleted_reason": "", "purge_quarantine_token": "", "purge_quarantined_at": "", "purge_quarantine_expires_at": ""},
+                    "$unset": {"deleted_at": "", "deleted_reason": "", "purge_quarantine_token": "", "purge_quarantined_at": "", "purge_quarantine_expires_at": "", "purge_state": ""},
                 },
             )
-        recovered += 1
-    return recovered
+            counts["recovered_restored"] += 1
+            continue
+
+        # `delete_attempted`, `uncertain_r2_state`, or legacy quarantined record without state:
+        # MUST verify physical existence in storage before deciding!
+        exists_fn = getattr(storage_backend, "exists", None)
+        if not callable(exists_fn):
+            await db.files.update_one(
+                match_q,
+                {"$set": {"is_deleted": True, "purge_state": "uncertain_r2_state", "purge_quarantine_expires_at": next_exp}},
+            )
+            counts["kept_uncertain"] += 1
+            continue
+
+        try:
+            still_exists = await run_in_threadpool(exists_fn, sp)
+        except Exception:
+            # Permission error, network failure, or ambiguous storage error -> keep quarantined!
+            await db.files.update_one(
+                match_q,
+                {"$set": {"is_deleted": True, "purge_state": "uncertain_r2_state", "purge_quarantine_expires_at": next_exp}},
+            )
+            counts["kept_uncertain"] += 1
+            continue
+
+        if not still_exists:
+            # Confirmed physically absent -> finalize deleted_confirmed
+            await db.files.update_one(
+                match_q,
+                {
+                    "$set": {"is_deleted": True, "purge_state": "deleted_confirmed", "r2_deleted_confirmed": True},
+                    "$unset": {"purge_quarantine_token": "", "purge_quarantine_expires_at": ""},
+                },
+            )
+            counts["recovered_confirmed_deleted"] += 1
+        else:
+            # Confirmed still physically present -> safe to restore availability for retry/read
+            await db.files.update_one(
+                match_q,
+                {
+                    "$set": {"is_deleted": False},
+                    "$unset": {"deleted_at": "", "deleted_reason": "", "purge_quarantine_token": "", "purge_quarantined_at": "", "purge_quarantine_expires_at": "", "purge_state": ""},
+                },
+            )
+            counts["recovered_restored"] += 1
+
+    return counts
 
 
 @router.post("/org-admin/privacy/purge-expired-full")
@@ -609,13 +683,14 @@ async def purge_expired_location_and_photos(
         r2_skipped_shared = 0
         r2_skipped_invalid = 0
         r2_skipped_ambiguous = 0
-        stale_quarantines_recovered = 0
+        recovery_summary: dict[str, int] = {"recovered_restored": 0, "recovered_confirmed_deleted": 0, "kept_uncertain": 0}
         conditional_update_skipped = 0
         photos_purged_records = 0
         loc_recs: list[dict] = []
 
         try:
-            stale_quarantines_recovered = await _recover_stale_quarantines(oid)
+            store = get_storage()
+            recovery_summary = await _recover_stale_quarantines(oid, store=store)
             loc_recs = await db.attendance.find(loc_q, NO_ID).to_list(2000)
             photo_recs = await db.attendance.find(photo_q, NO_ID).to_list(2000)
 
@@ -632,7 +707,6 @@ async def purge_expired_location_and_photos(
                 )
 
             if photo_recs:
-                store = get_storage()
                 expiring_ids = {r["id"] for r in photo_recs if r.get("id")}
                 path_outcomes: dict[str, str] = {}
 
@@ -656,22 +730,36 @@ async def purge_expired_location_and_photos(
                         path_outcomes[path] = "skipped_shared"
                         return "skipped_shared"
 
-                    # Stage 5C.2C.2 Atomic Single-Document Quarantine on `db.files`:
-                    # Mutually exclusive with `claim_internal_file_reference` on the same document.
+                    # CR-1 State 1: Atomic single-document `quarantined` mark on `db.files`
                     q_now = now_utc()
                     q_ts = q_now.isoformat()
                     q_exp = (q_now + timedelta(seconds=_PURGE_LOCK_TTL_SECONDS)).isoformat()
-                    has_file_doc = await db.files.find_one({"org_id": oid, "storage_path": path}, {"_id": 0, "is_deleted": 1})
+                    has_file_doc = await db.files.find_one({"org_id": oid, "storage_path": path}, {"_id": 0, "is_deleted": 1, "purge_state": 1, "active_refs": 1})
                     quarantined = False
                     if has_file_doc is not None:
+                        # Protect if any non-selfie active_ref is pinned
+                        non_selfie_active = [
+                            ref for ref in (has_file_doc.get("active_refs") or [])
+                            if not str(ref).startswith("attendance_selfie:")
+                        ]
+                        if non_selfie_active:
+                            path_outcomes[path] = "skipped_shared"
+                            return "skipped_shared"
+                        if has_file_doc.get("purge_state") == "deleted_confirmed":
+                            path_outcomes[path] = "already_missing"
+                            return "already_missing"
+                        if has_file_doc.get("purge_state") == "uncertain_r2_state":
+                            path_outcomes[path] = "failed"
+                            return "failed"
+
                         q_doc = await db.files.find_one_and_update(
                             {
                                 "org_id": oid,
                                 "storage_path": path,
                                 "is_deleted": False,
-                                "$or": [
-                                    {"purge_quarantine_token": {"$exists": False}},
-                                    {"purge_quarantine_token": None},
+                                "$and": [
+                                    {"$or": [{"purge_quarantine_token": {"$exists": False}}, {"purge_quarantine_token": None}]},
+                                    {"$or": [{"purge_state": {"$exists": False}}, {"purge_state": None}]},
                                 ],
                                 "ref_kinds": {"$nin": list(_NON_SELFIE_REF_KINDS)},
                             },
@@ -680,6 +768,7 @@ async def purge_expired_location_and_photos(
                                     "is_deleted": True,
                                     "deleted_at": q_ts,
                                     "deleted_reason": "privacy_retention_purge",
+                                    "purge_state": "quarantined",
                                     "purge_quarantine_token": lease_token,
                                     "purge_quarantined_at": q_ts,
                                     "purge_quarantine_expires_at": q_exp,
@@ -694,15 +783,28 @@ async def purge_expired_location_and_photos(
                             quarantined = True
 
                     # Post-quarantine re-check across all 12 collections + lease verification
-                    if await _is_object_referenced_elsewhere(oid, path, expiring_ids) or not await _renew_purge_lease(oid, lease_token):
+                    still_ref = await _is_object_referenced_elsewhere(oid, path, expiring_ids)
+                    lease_ok = await _renew_purge_lease(oid, lease_token)
+                    if still_ref or not lease_ok:
                         if quarantined:
+                            # Safe to restore because physical delete has NOT been attempted yet
                             await db.files.update_one(
-                                {"org_id": oid, "storage_path": path, "purge_quarantine_token": lease_token},
-                                {"$set": {"is_deleted": False}, "$unset": {"deleted_at": "", "deleted_reason": "", "purge_quarantine_token": "", "purge_quarantined_at": "", "purge_quarantine_expires_at": ""}},
+                                {"org_id": oid, "storage_path": path, "purge_quarantine_token": lease_token, "purge_state": "quarantined"},
+                                {"$set": {"is_deleted": False}, "$unset": {"deleted_at": "", "deleted_reason": "", "purge_quarantine_token": "", "purge_quarantined_at": "", "purge_quarantine_expires_at": "", "purge_state": ""}},
                             )
-                        outcome_abort = "skipped_shared" if await _is_object_referenced_elsewhere(oid, path, expiring_ids) else "failed"
+                        outcome_abort = "skipped_shared" if still_ref else "failed"
                         path_outcomes[path] = outcome_abort
                         return outcome_abort
+
+                    # CR-1 State 2: Persist `delete_attempted` BEFORE calling physical storage delete
+                    if quarantined:
+                        da_res = await db.files.update_one(
+                            {"org_id": oid, "storage_path": path, "purge_quarantine_token": lease_token, "purge_state": "quarantined"},
+                            {"$set": {"purge_state": "delete_attempted", "delete_attempted_at": now_utc().isoformat()}},
+                        )
+                        if da_res.matched_count != 1:
+                            path_outcomes[path] = "failed"
+                            return "failed"
 
                     # Physical storage deletion with strict SF-1 error classification
                     try:
@@ -713,15 +815,16 @@ async def purge_expired_location_and_photos(
 
                     if outcome == "failed":
                         if quarantined:
+                            # CR-1 State 4: NEVER restore availability after an uncertain/failed delete attempt!
                             await db.files.update_one(
                                 {"org_id": oid, "storage_path": path, "purge_quarantine_token": lease_token},
-                                {"$set": {"is_deleted": False}, "$unset": {"deleted_at": "", "deleted_reason": "", "purge_quarantine_token": "", "purge_quarantined_at": "", "purge_quarantine_expires_at": ""}},
+                                {"$set": {"is_deleted": True, "purge_state": "uncertain_r2_state", "purge_quarantine_expires_at": q_exp}},
                             )
                     elif quarantined:
-                        # Finalize deletion record and clear quarantine token so no orphan remains
+                        # CR-1 State 3: Finalize `deleted_confirmed` and clear quarantine token
                         await db.files.update_one(
                             {"org_id": oid, "storage_path": path, "purge_quarantine_token": lease_token},
-                            {"$set": {"r2_deleted_confirmed": True}, "$unset": {"purge_quarantine_token": "", "purge_quarantine_expires_at": ""}},
+                            {"$set": {"purge_state": "deleted_confirmed", "r2_deleted_confirmed": True}, "$unset": {"purge_quarantine_token": "", "purge_quarantine_expires_at": ""}},
                         )
 
                     path_outcomes[path] = outcome
@@ -791,6 +894,9 @@ async def purge_expired_location_and_photos(
                     elif oc == "skipped_ambiguous":
                         r2_skipped_ambiguous += 1
 
+            stale_quarantines_recovered = (
+                recovery_summary["recovered_restored"] + recovery_summary["recovered_confirmed_deleted"]
+            )
             await record_audit(
                 oid,
                 user["id"],
@@ -807,6 +913,7 @@ async def purge_expired_location_and_photos(
                     "r2_skipped_invalid": r2_skipped_invalid,
                     "r2_skipped_ambiguous": r2_skipped_ambiguous,
                     "stale_quarantines_recovered": stale_quarantines_recovered,
+                    "recovery_summary": recovery_summary,
                     "conditional_update_skipped": conditional_update_skipped,
                 },
             )
@@ -827,6 +934,7 @@ async def purge_expired_location_and_photos(
         "r2_skipped_invalid": r2_skipped_invalid,
         "r2_skipped_ambiguous": r2_skipped_ambiguous,
         "stale_quarantines_recovered": stale_quarantines_recovered,
+        "recovery_summary": recovery_summary,
         "conditional_update_skipped": conditional_update_skipped,
         "face_recognition_enabled": False,
     }

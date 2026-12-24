@@ -809,6 +809,7 @@ class SupportTicketIn(BaseModel):
     subject: str = Field(..., min_length=3, max_length=160)
     message: str = Field(..., min_length=5, max_length=1500)
     priority: Literal["low", "medium", "high"] = "medium"
+    attachment_url: Optional[str] = Field(default=None, max_length=500)
 
 
 class TicketUpdateIn(BaseModel):
@@ -818,20 +819,32 @@ class TicketUpdateIn(BaseModel):
 
 @router.post("/support/tickets")
 async def create_support_ticket(body: SupportTicketIn, user: dict = Depends(current_user)):
+    oid = org_id_of(user)
+    tid = new_id()
+    if body.attachment_url:
+        from storage import claim_internal_file_reference, release_internal_file_reference
+        await claim_internal_file_reference(db, oid, body.attachment_url, ref_kind="support_attachment", ref_id=tid, require_db_record=False)
     doc = {
-        "id": new_id(),
-        "org_id": org_id_of(user),
+        "id": tid,
+        "org_id": oid,
         "user_id": user["id"],
         "user_name": user["name"],
         "user_email": user["email"],
         "subject": body.subject.strip(),
         "message": body.message.strip(),
         "priority": body.priority,
+        "attachment_url": body.attachment_url,
         "status": "open",
         "response": "",
         "created_at": now_utc().isoformat(),
     }
-    await db.support_tickets.insert_one(dict(doc))
+    try:
+        await db.support_tickets.insert_one(dict(doc))
+    except Exception:
+        if body.attachment_url:
+            if not await db.support_tickets.find_one({"id": tid, "org_id": oid}, {"_id": 0, "id": 1}):
+                await release_internal_file_reference(db, oid, body.attachment_url, ref_kind="support_attachment", ref_id=tid)
+        raise
     doc.pop("_id", None)
     return doc
 

@@ -951,12 +951,15 @@ async def record_unified_punch(
             "timezone": policy.get("timezone", "Asia/Kolkata"),
         }
 
+        claimed_selfie_ref_id: Optional[str] = None
         if resolved_action == "in":
+            att_record_id = rec["id"] if rec else new_id()
             if selfie_path:
                 from storage import claim_internal_file_reference
                 await claim_internal_file_reference(
-                    db, oid, selfie_path, ref_kind="attendance_selfie", owner_id=user["id"], mark_purpose="attendance_selfie", require_db_record=False
+                    db, oid, selfie_path, ref_kind="attendance_selfie", ref_id=att_record_id, owner_id=user["id"], mark_purpose="attendance_selfie", require_db_record=False
                 )
+                claimed_selfie_ref_id = att_record_id
             sess = {
                 "in": effective_utc.isoformat(),
                 "out": None,
@@ -988,7 +991,7 @@ async def record_unified_punch(
 
             if not rec:
                 rec = {
-                    "id": new_id(),
+                    "id": att_record_id,
                     "org_id": oid,
                     "user_id": user["id"],
                     "date": biz_date,
@@ -1183,6 +1186,9 @@ async def record_unified_punch(
                 if prev and prev.get("user_id") == user["id"] and prev.get("record_id"):
                     existing_rec = await db.attendance.find_one({"id": prev["record_id"], "org_id": oid}, NO_ID)
                     if existing_rec:
+                        if claimed_selfie_ref_id and selfie_path and claimed_selfie_ref_id != prev["record_id"]:
+                            from storage import release_internal_file_reference
+                            await release_internal_file_reference(db, oid, selfie_path, ref_kind="attendance_selfie", ref_id=claimed_selfie_ref_id)
                         return {
                             "action": prev.get("action") or resolved_action,
                             "record": existing_rec,
@@ -1193,6 +1199,9 @@ async def record_unified_punch(
                             "risk_flags": existing_rec.get("risk_flags") or [],
                             "idempotent_replay": True,
                         }
+            if claimed_selfie_ref_id and selfie_path:
+                from storage import release_internal_file_reference
+                await release_internal_file_reference(db, oid, selfie_path, ref_kind="attendance_selfie", ref_id=claimed_selfie_ref_id)
                 recovered_rec = await _recover_incomplete_punch(oid, user["id"], dedup_key)
                 if recovered_rec:
                     return {

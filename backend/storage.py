@@ -10,6 +10,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import unquote, urlparse
 
 from fastapi import HTTPException
 
@@ -131,6 +132,10 @@ class LocalStorageBackend:
             return True
         return False
 
+    def exists(self, key: str) -> bool:
+        dest = self._resolve(key)
+        return dest.exists() and dest.is_file()
+
 
 class S3CompatibleStorageBackend:
     """Private S3 / Cloudflare R2 storage backend (never uses public ACLs)."""
@@ -183,6 +188,25 @@ class S3CompatibleStorageBackend:
         self.client.delete_object(Bucket=self.bucket, Key=key)
         return True
 
+    def exists(self, key: str) -> bool:
+        """Return True if object exists, False ONLY on structured 404/NoSuchKey/NotFound, raise otherwise."""
+        validate_safe_key(key)
+        try:
+            self.client.head_object(Bucket=self.bucket, Key=key)
+            return True
+        except Exception as exc:
+            resp = getattr(exc, "response", None)
+            if isinstance(resp, dict):
+                code = str((resp.get("Error") or {}).get("Code") or "").strip()
+                status = (resp.get("ResponseMetadata") or {}).get("HTTPStatusCode")
+                if status in (401, 403) or code in ("AccessDenied", "Forbidden", "NoSuchBucket"):
+                    raise
+                if code in ("404", "NoSuchKey", "NotFound") and status in (None, 404):
+                    return False
+                if status == 404 and not code:
+                    return False
+            raise
+
     def presigned_get_url(self, key: str, expires_in: int = 120) -> str:
         validate_safe_key(key)
         return self.client.generate_presigned_url(
@@ -217,10 +241,24 @@ def get_storage():
     return _backend_instance
 
 
+def _configured_internal_hosts() -> set[str]:
+    hosts = {"clockin-api-sg.onrender.com", "clock-in-a4d85.web.app", "clock-in-a4d85.firebaseapp.com"}
+    for env_k in ("PUBLIC_APP_URL", "API_BASE_URL", "S3_ENDPOINT_URL", "R2_PUBLIC_URL"):
+        val = (os.environ.get(env_k) or "").strip()
+        if val:
+            h = (urlparse(val).hostname or "").strip().lower()
+            if h:
+                hosts.add(h)
+    return hosts
+
+
 def extract_internal_storage_key(raw_ref: Optional[str]) -> Optional[str]:
     """
-    Extract and validate an internal object storage key from a path or `/api/files/<key>` URL.
-    Returns None for empty values or external http(s) URLs.
+    LC-5: Safely parse both relative and absolute URLs to extract internal storage keys.
+    - Recognizes `/api/files/<key>` and `/files/<key>` on ANY host (preventing absolute-URL bypass)
+      as well as configured internal app/R2 hosts.
+    - Rejects encoded traversal (`%2e%2e`, `%2f`, `%5c`, null bytes) and malformed keys.
+    - Preserves legitimate external http(s) URLs without ever fetching them.
     """
     if not raw_ref or not isinstance(raw_ref, str):
         return None
@@ -228,16 +266,44 @@ def extract_internal_storage_key(raw_ref: Optional[str]) -> Optional[str]:
     if not s:
         return None
     low = s.lower()
-    if low.startswith("http://") or low.startswith("https://") or low.startswith("data:"):
+    if low.startswith("data:"):
         return None
+
+    def _decode_and_check_safe(raw_path: str) -> str:
+        # Reject double-encoding or encoded slashes/backslashes/nulls
+        dec1 = unquote(raw_path)
+        dec2 = unquote(dec1)
+        if "\x00" in dec1 or "\x00" in dec2 or "\\" in dec1 or "\\" in dec2:
+            raise HTTPException(400, "Invalid storage path")
+        if ".." in dec1.split("/") or ".." in dec2.split("/"):
+            raise HTTPException(400, "Invalid storage path")
+        return validate_safe_key(dec1.lstrip("/"))
+
+    if low.startswith("http://") or low.startswith("https://"):
+        parsed = urlparse(s)
+        p_path = parsed.path or ""
+        host = (parsed.hostname or "").strip().lower()
+        for prefix in ("/api/files/", "/files/"):
+            if p_path.startswith(prefix):
+                return _decode_and_check_safe(p_path[len(prefix):])
+        if host in _configured_internal_hosts() or host.endswith(".r2.cloudflarestorage.com"):
+            # Strip optional bucket prefix if path-style R2 URL
+            trimmed = p_path.lstrip("/")
+            bucket = (os.environ.get("S3_BUCKET") or "").strip()
+            if bucket and trimmed.startswith(f"{bucket}/"):
+                trimmed = trimmed[len(bucket) + 1:]
+            if trimmed:
+                return _decode_and_check_safe(trimmed)
+        return None
+
     for prefix in ("/api/files/", "/files/"):
         if s.startswith(prefix):
-            s = s[len(prefix):]
-            break
-    s = s.split("?", 1)[0].strip()
-    if not s:
+            return _decode_and_check_safe(s[len(prefix):].split("?", 1)[0])
+
+    cleaned = s.split("?", 1)[0].strip()
+    if not cleaned:
         return None
-    return validate_safe_key(s)
+    return _decode_and_check_safe(cleaned)
 
 
 async def claim_internal_file_reference(
@@ -246,16 +312,17 @@ async def claim_internal_file_reference(
     raw_ref: Optional[str],
     *,
     ref_kind: str,
+    ref_id: Optional[str] = None,
     owner_id: Optional[str] = None,
     mark_purpose: Optional[str] = None,
     require_db_record: bool = True,
 ) -> Optional[str]:
     """
-    Stage 5C.2C.2 Atomic Writer-Side File Reference Claim:
-    Coordinates reference creation with privacy purge quarantine via a single-document
-    atomic `find_one_and_update` on `db.files`.
-    - Rejects deleted, quarantined, cross-org, or unowned internal files with HTTP 409/400.
-    - Passes through external URLs or empty values unchanged.
+    Stage 5C.2C.4 Atomic Idempotent Writer-Side File Reference Claim (LC-1/LC-2/LC-5):
+    - Uses `$addToSet` on `active_refs` with stable `"{ref_kind}:{ref_id}"` token so retries
+      never inflate reference counts.
+    - Blocks deleted, quarantined, delete_attempted, deleted_confirmed, or uncertain_r2_state
+      files atomically via a single-document `find_one_and_update` on `db.files`.
     """
     key = extract_internal_storage_key(raw_ref)
     if key is None:
@@ -267,14 +334,15 @@ async def claim_internal_file_reference(
         "org_id": oid,
         "storage_path": key,
         "is_deleted": False,
-        "$or": [
-            {"purge_quarantine_token": {"$exists": False}},
-            {"purge_quarantine_token": None},
+        "$and": [
+            {"$or": [{"purge_quarantine_token": {"$exists": False}}, {"purge_quarantine_token": None}]},
+            {"$or": [{"purge_state": {"$exists": False}}, {"purge_state": None}]},
         ],
     }
     if owner_id:
         filt["owner_id"] = owner_id
 
+    ref_token = f"{ref_kind}:{ref_id}" if ref_id else f"{ref_kind}:unkeyed"
     now_iso = datetime.now(timezone.utc).isoformat()
     set_fields: dict[str, Any] = {"last_referenced_at": now_iso}
     if mark_purpose:
@@ -283,17 +351,69 @@ async def claim_internal_file_reference(
     updated = await db_handle.files.find_one_and_update(
         filt,
         {
-            "$inc": {"active_ref_count": 1},
-            "$addToSet": {"ref_kinds": ref_kind},
+            "$addToSet": {"active_refs": ref_token, "ref_kinds": ref_kind},
             "$set": set_fields,
         },
     )
     if updated is None:
         if not require_db_record:
-            # Check if file exists and is explicitly deleted or quarantined -> still block!
-            existing = await db_handle.files.find_one({"org_id": oid, "storage_path": key}, {"_id": 0, "is_deleted": 1, "purge_quarantine_token": 1})
-            if existing and (existing.get("is_deleted") or existing.get("purge_quarantine_token")):
+            existing = await db_handle.files.find_one(
+                {"org_id": oid, "storage_path": key},
+                {"_id": 0, "is_deleted": 1, "purge_quarantine_token": 1, "purge_state": 1},
+            )
+            if existing and (
+                existing.get("is_deleted")
+                or existing.get("purge_quarantine_token")
+                or existing.get("purge_state")
+            ):
                 raise HTTPException(409, "Referenced file has been deleted or quarantined; please upload again")
             return raw_ref
         raise HTTPException(409, "Referenced file is unavailable, deleted, or quarantined; please upload again")
     return raw_ref
+
+
+async def release_internal_file_reference(
+    db_handle: Any,
+    oid: str,
+    raw_ref: Optional[str],
+    *,
+    ref_kind: str,
+    ref_id: str,
+) -> bool:
+    """
+    LC-1 / LC-3: Atomically release a single entity's reference (`"{ref_kind}:{ref_id}"`)
+    from `db.files.active_refs`, preserving references belonging to all other records.
+    """
+    try:
+        key = extract_internal_storage_key(raw_ref)
+    except HTTPException:
+        return False
+    if not key or not key.startswith(f"{oid}/"):
+        return False
+    ref_token = f"{ref_kind}:{ref_id}"
+    res = await db_handle.files.update_one(
+        {"org_id": oid, "storage_path": key},
+        {"$pull": {"active_refs": ref_token}},
+    )
+    return res.modified_count > 0
+
+
+async def replace_internal_file_reference(
+    db_handle: Any,
+    oid: str,
+    old_ref: Optional[str],
+    new_ref: Optional[str],
+    *,
+    ref_kind: str,
+    ref_id: str,
+    owner_id: Optional[str] = None,
+    require_db_record: bool = False,
+) -> Optional[str]:
+    """LC-3: Claim new reference first, then release obsolete claim only after replacement succeeds."""
+    if new_ref and new_ref != old_ref:
+        await claim_internal_file_reference(
+            db_handle, oid, new_ref, ref_kind=ref_kind, ref_id=ref_id, owner_id=owner_id, require_db_record=require_db_record
+        )
+    if old_ref and old_ref != new_ref:
+        await release_internal_file_reference(db_handle, oid, old_ref, ref_kind=ref_kind, ref_id=ref_id)
+    return new_ref

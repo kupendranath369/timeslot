@@ -68,7 +68,7 @@ from services.attendance_service import (
     is_weekly_off_date,
     record_unified_punch,
 )
-from storage import build_org_key, claim_internal_file_reference, get_storage, read_bounded_upload, validate_file_signature, validate_safe_key
+from storage import build_org_key, claim_internal_file_reference, get_storage, read_bounded_upload, release_internal_file_reference, validate_file_signature, validate_safe_key
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / ".env")
@@ -455,6 +455,7 @@ class AnnouncementIn(BaseModel):
     title: str = Field(..., min_length=3, max_length=120)
     body: str = Field(..., min_length=3, max_length=1000)
     tag: str = Field("General", max_length=30)
+    attachment_url: Optional[str] = Field(None, max_length=500)
 
 
 class EmployeeIn(BaseModel):
@@ -1197,11 +1198,18 @@ async def create_claim(body: ClaimIn, user: dict = Depends(current_user)):
     d = parse_date(body.date)
     if d > today_ist():
         raise HTTPException(400, "Expense date can't be in the future")
+    claim_id = new_id()
     if body.receipt_path:
-        await claim_internal_file_reference(db, oid, body.receipt_path, ref_kind="expense_receipt", owner_id=user["id"])
-    doc = {"id": new_id(), "org_id": oid, "user_id": user["id"], **body.model_dump(), "status": "pending", "approver_id": await approver_for(user),
+        await claim_internal_file_reference(db, oid, body.receipt_path, ref_kind="expense_receipt", ref_id=claim_id, owner_id=user["id"])
+    doc = {"id": claim_id, "org_id": oid, "user_id": user["id"], **body.model_dump(), "status": "pending", "approver_id": await approver_for(user),
            "comment": "", "created_at": now_utc().isoformat(), "timeline": [{"status": "pending", "at": now_utc().isoformat()}]}
-    await db.claims.insert_one(dict(doc))
+    try:
+        await db.claims.insert_one(dict(doc))
+    except Exception:
+        if body.receipt_path:
+            if not await db.claims.find_one({"id": claim_id, "org_id": oid}, {"_id": 0, "id": 1}):
+                await release_internal_file_reference(db, oid, body.receipt_path, ref_kind="expense_receipt", ref_id=claim_id)
+        raise
     return {k: v for k, v in doc.items() if k != "_id"}
 
 
@@ -1469,8 +1477,20 @@ async def list_announcements(user: dict = Depends(current_user)):
 
 @api.post("/announcements")
 async def post_announcement(body: AnnouncementIn, user: dict = Depends(require_roles("hr_admin", "org_admin", "principal"))):
-    doc = {"id": new_id(), "org_id": org_id_of(user), **body.model_dump(), "posted_by": user["name"], "created_at": now_utc().isoformat()}
-    await db.announcements.insert_one(dict(doc))
+    oid = org_id_of(user)
+    ann_id = new_id()
+    dumped = body.model_dump()
+    att_url = dumped.get("attachment_url")
+    if att_url:
+        await claim_internal_file_reference(db, oid, att_url, ref_kind="announcement_attachment", ref_id=ann_id, require_db_record=False)
+    doc = {"id": ann_id, "org_id": oid, **dumped, "posted_by": user["name"], "created_at": now_utc().isoformat()}
+    try:
+        await db.announcements.insert_one(dict(doc))
+    except Exception:
+        if att_url:
+            if not await db.announcements.find_one({"id": ann_id, "org_id": oid}, {"_id": 0, "id": 1}):
+                await release_internal_file_reference(db, oid, att_url, ref_kind="announcement_attachment", ref_id=ann_id)
+        raise
     return {k: v for k, v in doc.items() if k != "_id"}
 
 

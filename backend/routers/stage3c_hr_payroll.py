@@ -985,11 +985,12 @@ async def submit_claim_v2(body: ClaimSubmitV2In, user: dict = Depends(current_us
     if dup:
         raise HTTPException(409, "Duplicate expense claim detected for the same category, date, and amount")
 
+    claim_id = new_id()
     if body.receipt_path:
         from storage import claim_internal_file_reference
-        await claim_internal_file_reference(db, oid, body.receipt_path, ref_kind="expense_receipt", owner_id=user["id"], require_db_record=False)
+        await claim_internal_file_reference(db, oid, body.receipt_path, ref_kind="expense_receipt", ref_id=claim_id, owner_id=user["id"], require_db_record=False)
     doc = {
-        "id": new_id(),
+        "id": claim_id,
         "org_id": oid,
         "user_id": user["id"],
         "user_name": user.get("name"),
@@ -1005,7 +1006,13 @@ async def submit_claim_v2(body: ClaimSubmitV2In, user: dict = Depends(current_us
         "rejection_reason": None,
         "created_at": now_utc().isoformat(),
     }
-    await db.claims.insert_one(dict(doc))
+    try:
+        await db.claims.insert_one(dict(doc))
+    except Exception:
+        if body.receipt_path:
+            from storage import release_internal_file_reference
+            await release_internal_file_reference(db, oid, body.receipt_path, ref_kind="expense_receipt", ref_id=claim_id)
+        raise
     await record_audit(oid, user["id"], "submit_expense_claim", "claim", doc["id"], after={"category": doc["category"], "amount": str(amt)})
     return doc
 
