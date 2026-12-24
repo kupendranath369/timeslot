@@ -29,6 +29,7 @@ import io
 import json
 import logging
 import os
+import re
 import secrets
 import shutil
 import sys
@@ -55,6 +56,7 @@ log = logging.getLogger("clockin.storage_backup")
 DEFAULT_MAX_SOURCE_MB = 100
 DEFAULT_MAX_SOURCE_BYTES = DEFAULT_MAX_SOURCE_MB * 1024 * 1024
 APPROVED_STORAGE_PREFIX = "file_backups/"
+_VALID_BUCKET_RE = re.compile(r"^[a-z0-9][a-z0-9\-]{1,61}[a-z0-9]$")
 
 
 class StorageBackupSizeLimitExceeded(RuntimeError):
@@ -63,6 +65,46 @@ class StorageBackupSizeLimitExceeded(RuntimeError):
 
 class IncompleteSourceListingError(RuntimeError):
     """Raised when source storage enumeration is truncated, incomplete, or fails mid-read."""
+
+
+def validate_bucket_name(raw_bucket: str, env_var_name: str) -> str:
+    """Validate an S3/R2 bucket name without echoing raw values in error messages."""
+    cleaned = (raw_bucket or "").strip()
+    if not cleaned:
+        raise ValueError(f"{env_var_name} is missing or empty")
+    if "/" in cleaned or "\\" in cleaned or ".." in cleaned or not _VALID_BUCKET_RE.match(cleaned):
+        raise ValueError(f"{env_var_name} has an invalid bucket name format")
+    return cleaned
+
+
+def validate_storage_bucket_separation(
+    *,
+    source: str,
+    upload_r2: bool,
+    source_bucket: Optional[str] = None,
+    backup_bucket: Optional[str] = None,
+    require_env: bool = True,
+) -> dict[str, Optional[str]]:
+    """
+    Validate required bucket names and prevent S3_BUCKET and BACKUP_S3_BUCKET from
+    referencing the same bucket BEFORE any storage listing, download, upload, or pruning.
+    """
+    raw_src = source_bucket if source_bucket is not None else (os.environ.get("S3_BUCKET") or "")
+    raw_bkp = backup_bucket if backup_bucket is not None else (os.environ.get("BACKUP_S3_BUCKET") or "")
+
+    src_bucket: Optional[str] = None
+    bkp_bucket: Optional[str] = None
+    if source == "r2":
+        if require_env or raw_src.strip():
+            src_bucket = validate_bucket_name(raw_src, "S3_BUCKET")
+    if upload_r2:
+        if require_env or raw_bkp.strip():
+            bkp_bucket = validate_bucket_name(raw_bkp, "BACKUP_S3_BUCKET")
+    if src_bucket and bkp_bucket and src_bucket.lower() == bkp_bucket.lower():
+        raise ValueError(
+            "Unsafe storage backup configuration: S3_BUCKET and BACKUP_S3_BUCKET must reference separate buckets"
+        )
+    return {"source_bucket": src_bucket, "backup_bucket": bkp_bucket}
 
 
 def _resolve_max_source_bytes(cli_max_mb: Optional[float] = None) -> int:
@@ -111,13 +153,14 @@ def _get_fernet() -> Fernet:
 def _build_r2_source_client():
     from backup_db import validate_r2_endpoint
 
-    bucket = (os.environ.get("S3_BUCKET") or "").strip()
+    raw_bucket = (os.environ.get("S3_BUCKET") or "").strip()
     raw_ep = (os.environ.get("S3_ENDPOINT_URL") or "").strip()
     ak = (os.environ.get("S3_ACCESS_KEY_ID") or "").strip()
     sk = (os.environ.get("S3_SECRET_ACCESS_KEY") or "").strip()
     region = (os.environ.get("S3_REGION") or "auto").strip()
-    if not all((bucket, raw_ep, ak, sk)):
+    if not all((raw_bucket, raw_ep, ak, sk)):
         raise RuntimeError("S3_BUCKET, S3_ENDPOINT_URL, S3_ACCESS_KEY_ID, and S3_SECRET_ACCESS_KEY are required for --source r2")
+    bucket = validate_bucket_name(raw_bucket, "S3_BUCKET")
     endpoint, _ = validate_r2_endpoint(raw_ep, bucket)
     import boto3
     from botocore.config import Config
@@ -454,6 +497,8 @@ def main() -> None:
 
         from utils.backup_monitoring import publish_backup_status_detailed
 
+        # Stage 5C.2B: Validate configured env bucket names & separation BEFORE any storage operations
+        validate_storage_bucket_separation(source=args.source, upload_r2=bool(args.upload_r2), require_env=False)
         max_source_bytes = _resolve_max_source_bytes(args.max_source_mb)
         prefix = _validate_r2_storage_prefix(args.r2_prefix) if args.upload_r2 else APPROVED_STORAGE_PREFIX
 
@@ -515,6 +560,14 @@ def main() -> None:
         if args.upload_r2:
             from backup_db import BackupR2Client
             r2 = BackupR2Client()
+            resolved_src_bucket = str(res.get("source") or "")[3:] if str(res.get("source") or "").startswith("r2:") else None
+            validate_storage_bucket_separation(
+                source=args.source,
+                upload_r2=True,
+                source_bucket=resolved_src_bucket,
+                backup_bucket=getattr(r2, "bucket", ""),
+                require_env=True,
+            )
             arc_p = Path(res["archive_path"])
             man_p = Path(res["manifest_path"])
 

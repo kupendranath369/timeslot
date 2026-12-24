@@ -23,6 +23,7 @@ from core import (
     require_roles,
 )
 from services.attendance_service import DEFAULT_PRIVACY_POLICY, get_org_attendance_bundle
+from storage import get_storage, validate_safe_key
 from utils.backup_monitoring import evaluate_backup_health, get_cached_backup_monitoring_snapshot
 from utils.monitoring import get_runtime_telemetry
 from utils.pii_crypto import decrypt_pii_dict, decrypt_pii_str, mask_bank_details, mask_pan, mask_uan
@@ -233,6 +234,67 @@ async def decide_org_privacy_request(
     return {"ok": True, "status": body.status}
 
 
+def _is_missing_storage_error(exc: Exception) -> bool:
+    """Return True when storage reports the object is already absent (idempotent delete)."""
+    if isinstance(exc, FileNotFoundError):
+        return True
+    if isinstance(exc, HTTPException) and exc.status_code == 404:
+        return True
+    code = str(getattr(exc, "response", {}).get("Error", {}).get("Code", ""))
+    if code in ("404", "NoSuchKey", "NotFound"):
+        return True
+    msg = str(exc)
+    return "NoSuchKey" in msg or "NotFound" in msg or "404" in msg
+
+
+def _validate_org_owned_selfie_key(path: str, oid: str) -> bool:
+    """Validate safe key format AND strict organisation prefix ownership (`{oid}/...`)."""
+    if not isinstance(path, str) or not path.strip():
+        return False
+    try:
+        safe = validate_safe_key(path)
+    except HTTPException:
+        return False
+    return safe.startswith(f"{oid}/")
+
+
+async def _is_object_referenced_elsewhere(
+    oid: str,
+    path: str,
+    expiring_att_ids: set[str],
+) -> bool:
+    """
+    Protect active attendance selfies, cross-org records, profile photos, logos,
+    employee documents, and expense receipts from accidental deletion if an object
+    path is shared.
+    """
+    # 1. Any non-expiring attendance record (active in this org OR any record in another org)
+    other_att = await db.attendance.find_one(
+        {
+            "id": {"$nin": list(expiring_att_ids)},
+            "$or": [{"selfie_path": path}, {"sessions.selfie_path": path}],
+        },
+        {"_id": 0, "id": 1},
+    )
+    if other_att:
+        return True
+
+    # 2. User profile photos, org logos, employee documents, or expense claims
+    if await db.users.find_one({"profile_photo_key": path}, {"_id": 0, "id": 1}):
+        return True
+    if await db.organisations.find_one({"logo_key": path}, {"_id": 0, "id": 1}):
+        return True
+    if await db.employee_documents.find_one(
+        {"$or": [{"file_path": path}, {"storage_path": path}, {"url": path}]},
+        {"_id": 0, "id": 1},
+    ):
+        return True
+    if await db.claims.find_one({"receipt_path": path}, {"_id": 0, "id": 1}):
+        return True
+
+    return False
+
+
 @router.post("/org-admin/privacy/purge-expired-full")
 async def purge_expired_location_and_photos(
     dry_run: bool = False,
@@ -240,7 +302,9 @@ async def purge_expired_location_and_photos(
 ):
     """
     Purges expired GPS coordinates (including out_lat/out_lng & sessions[]) AND expired
-    selfie references per organisation's location_retention_days and photo_retention_days.
+    attendance selfies (both R2/storage objects and MongoDB references) per the
+    organisation's location_retention_days and photo_retention_days.
+    Preserves DB references on storage deletion failures so cleanup can safely retry.
     """
     oid = org_id_of(user)
     org = await db.organisations.find_one({"id": oid}, NO_ID) or {}
@@ -265,6 +329,13 @@ async def purge_expired_location_and_photos(
     loc_recs = await db.attendance.find(loc_q, NO_ID).to_list(2000)
     photo_recs = await db.attendance.find(photo_q, NO_ID).to_list(2000)
 
+    r2_deleted = 0
+    r2_already_missing = 0
+    r2_failed = 0
+    r2_skipped_shared = 0
+    r2_skipped_invalid = 0
+    photos_purged_records = 0
+
     if not dry_run:
         for r in loc_recs:
             new_sess = []
@@ -277,17 +348,94 @@ async def purge_expired_location_and_photos(
                 {"id": r["id"], "org_id": oid},
                 {"$set": {"in_lat": None, "in_lng": None, "out_lat": None, "out_lng": None, "last_lat": None, "last_lng": None, "sessions": new_sess}},
             )
-        for r in photo_recs:
-            new_sess = []
-            for s in (r.get("sessions") or []):
-                s2 = dict(s)
-                s2["selfie_path"] = None
-                new_sess.append(s2)
-            await db.attendance.update_one(
-                {"id": r["id"], "org_id": oid},
-                {"$set": {"selfie_path": None, "sessions": new_sess}},
-            )
-        await record_audit(oid, user["id"], "privacy_retention_purge", "organisation", oid, after={"locations_purged": len(loc_recs), "photos_purged": len(photo_recs)})
+
+        if photo_recs:
+            store = get_storage()
+            expiring_ids = {r["id"] for r in photo_recs if r.get("id")}
+            path_outcomes: dict[str, str] = {}
+
+            async def _process_selfie_path(path: str) -> str:
+                if path in path_outcomes:
+                    return path_outcomes[path]
+                if not _validate_org_owned_selfie_key(path, oid):
+                    path_outcomes[path] = "skipped_invalid"
+                    return "skipped_invalid"
+                if await _is_object_referenced_elsewhere(oid, path, expiring_ids):
+                    path_outcomes[path] = "skipped_shared"
+                    return "skipped_shared"
+                try:
+                    deleted = await run_in_threadpool(store.delete, path)
+                    outcome = "deleted" if deleted is not False else "already_missing"
+                except Exception as exc:
+                    if _is_missing_storage_error(exc):
+                        outcome = "already_missing"
+                    else:
+                        outcome = "failed"
+                if outcome in ("deleted", "already_missing"):
+                    await db.files.update_many(
+                        {"org_id": oid, "storage_path": path, "is_deleted": {"$ne": True}},
+                        {"$set": {"is_deleted": True, "deleted_at": now_utc().isoformat(), "deleted_reason": "privacy_retention_purge"}},
+                    )
+                path_outcomes[path] = outcome
+                return outcome
+
+            clearable = {"deleted", "already_missing", "skipped_shared"}
+            for r in photo_recs:
+                changed = False
+                top_path = r.get("selfie_path")
+                new_top = top_path
+                if top_path:
+                    oc = await _process_selfie_path(top_path)
+                    if oc in clearable:
+                        new_top = None
+                        changed = True
+
+                new_sess = []
+                for s in (r.get("sessions") or []):
+                    s2 = dict(s)
+                    sp = s2.get("selfie_path")
+                    if sp:
+                        oc = await _process_selfie_path(sp)
+                        if oc in clearable:
+                            s2["selfie_path"] = None
+                            changed = True
+                    new_sess.append(s2)
+
+                if changed:
+                    await db.attendance.update_one(
+                        {"id": r["id"], "org_id": oid},
+                        {"$set": {"selfie_path": new_top, "sessions": new_sess}},
+                    )
+                    photos_purged_records += 1
+
+            for oc in path_outcomes.values():
+                if oc == "deleted":
+                    r2_deleted += 1
+                elif oc == "already_missing":
+                    r2_already_missing += 1
+                elif oc == "failed":
+                    r2_failed += 1
+                elif oc == "skipped_shared":
+                    r2_skipped_shared += 1
+                elif oc == "skipped_invalid":
+                    r2_skipped_invalid += 1
+
+        await record_audit(
+            oid,
+            user["id"],
+            "privacy_retention_purge",
+            "organisation",
+            oid,
+            after={
+                "locations_purged": len(loc_recs),
+                "photos_purged": photos_purged_records,
+                "r2_deleted": r2_deleted,
+                "r2_already_missing": r2_already_missing,
+                "r2_failed": r2_failed,
+                "r2_skipped_shared": r2_skipped_shared,
+                "r2_skipped_invalid": r2_skipped_invalid,
+            },
+        )
 
     return {
         "ok": True,
@@ -295,7 +443,12 @@ async def purge_expired_location_and_photos(
         "location_retention_days": loc_days,
         "photo_retention_days": photo_days,
         "locations_purged": len(loc_recs),
-        "photos_purged": len(photo_recs),
+        "photos_purged": len(photo_recs) if dry_run else photos_purged_records,
+        "r2_deleted": r2_deleted,
+        "r2_already_missing": r2_already_missing,
+        "r2_failed": r2_failed,
+        "r2_skipped_shared": r2_skipped_shared,
+        "r2_skipped_invalid": r2_skipped_invalid,
         "face_recognition_enabled": False,
     }
 
