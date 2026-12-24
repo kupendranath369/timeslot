@@ -26,6 +26,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from cryptography.fernet import Fernet
+from fastapi import HTTPException
 from mongomock_motor import AsyncMongoMockClient
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
@@ -221,8 +222,8 @@ class Stage5C2BStoragePrivacyHardeningTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_11_shared_object_references_protected_from_r2_deletion(self):
         p_shared_active = "org-a/receipts/u1/shared_att.jpg"
-        p_shared_avatar = "org-a/avatars/u1/avatar.jpg"
-        p_shared_claim = "org-a/receipts/u1/receipt.jpg"
+        p_shared_avatar = "org-a/receipts/u2/shared_avatar.jpg"
+        p_shared_claim = "org-a/receipts/u3/receipt.jpg"
 
         await self.mock_db.attendance.insert_many([
             {"id": "a-exp-s1", "org_id": "org-a", "user_id": "u1", "date": self.expired_date, "selfie_path": p_shared_active, "sessions": []},
@@ -243,6 +244,175 @@ class Stage5C2BStoragePrivacyHardeningTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res["r2_skipped_shared"], 3)
         self.assertEqual(res["photos_purged"], 3)
         self.assertEqual(len(fake_store.objects), 3)
+
+    # ── SF-1: Structured Storage Error Classification ─────────────────────────
+
+    async def test_13_sf1_permission_auth_and_missing_bucket_never_classified_as_missing_object(self):
+        class _FakeClientErr(Exception):
+            def __init__(self, code: str, status: int, msg: str):
+                super().__init__(msg)
+                self.response = {"Error": {"Code": code}, "ResponseMetadata": {"HTTPStatusCode": status}}
+
+        # 403 AccessDenied with '404' inside RequestId MUST be 'failed'
+        e_403_404 = _FakeClientErr("AccessDenied", 403, "Access Denied (RequestId: 9404123)")
+        self.assertEqual(pm._classify_storage_delete_error(e_403_404), "failed")
+        # InvalidAccessKeyId / SignatureDoesNotMatch -> 'failed'
+        self.assertEqual(pm._classify_storage_delete_error(_FakeClientErr("InvalidAccessKeyId", 403, "Invalid key")), "failed")
+        self.assertEqual(pm._classify_storage_delete_error(_FakeClientErr("SignatureDoesNotMatch", 403, "Bad sig")), "failed")
+        # Missing bucket (NoSuchBucket with HTTP 404) -> 'failed' (NOT missing object!)
+        self.assertEqual(pm._classify_storage_delete_error(_FakeClientErr("NoSuchBucket", 404, "Bucket missing")), "failed")
+        # Unambiguous NoSuchKey (HTTP 404) -> 'already_missing'
+        self.assertEqual(pm._classify_storage_delete_error(_FakeClientErr("NoSuchKey", 404, "Key missing")), "already_missing")
+
+        # End-to-end: 403 AccessDenied with '404' in RequestId preserves DB selfie_path
+        p_perm = "org-a/receipts/u1/perm_denied.jpg"
+        await self.mock_db.attendance.insert_one({
+            "id": "a-perm", "org_id": "org-a", "user_id": "u1", "date": self.expired_date,
+            "selfie_path": p_perm, "sessions": [],
+        })
+        bad_store = MagicMock()
+        bad_store.delete.side_effect = e_403_404
+        with patch.object(pm, "get_storage", return_value=bad_store), patch.object(pm, "now_utc", return_value=self.now_t):
+            res = await pm.purge_expired_location_and_photos(dry_run=False, user=self.hr_a)
+        self.assertEqual(res["r2_failed"], 1)
+        self.assertEqual(res["r2_already_missing"], 0)
+        self.assertEqual((await self.mock_db.attendance.find_one({"id": "a-perm"}))["selfie_path"], p_perm)
+
+    # ── SF-2: Strict Selfie Ownership & Prefix/Purpose Validation ─────────────
+
+    async def test_14_sf2_avatar_logo_wrong_employee_and_pdf_rejected(self):
+        # Avatars, logos, wrong user_id, PDF extension, and wrong metadata owner MUST be rejected
+        self.assertFalse(pm._validate_org_owned_selfie_key("org-a/avatars/u1/pic.jpg", "org-a", "u1"))
+        self.assertFalse(pm._validate_org_owned_selfie_key("org-a/logos/u1/logo.png", "org-a", "u1"))
+        self.assertFalse(pm._validate_org_owned_selfie_key("org-a/receipts/u2/selfie.jpg", "org-a", "u1"))
+        self.assertFalse(pm._validate_org_owned_selfie_key("org-a/receipts/u1/expense.pdf", "org-a", "u1"))
+        self.assertTrue(pm._validate_org_owned_selfie_key("org-a/receipts/u1/selfie.jpg", "org-a", "u1"))
+        self.assertTrue(pm._validate_org_owned_selfie_key("org-a/selfies/u1/selfie.webp", "org-a", "u1"))
+
+        p_av = "org-a/avatars/u1/old_av.jpg"
+        p_lg = "org-a/logos/u1/old_logo.png"
+        p_other_emp = "org-a/receipts/u2/other.jpg"
+        p_pdf_meta = "org-a/receipts/u1/masked.jpg"
+        await self.mock_db.files.insert_one({
+            "id": "f-pdf", "org_id": "org-a", "owner_id": "u1", "storage_path": p_pdf_meta, "content_type": "application/pdf",
+        })
+        await self.mock_db.attendance.insert_many([
+            {"id": "a-sf2-1", "org_id": "org-a", "user_id": "u1", "date": self.expired_date, "selfie_path": p_av, "sessions": []},
+            {"id": "a-sf2-2", "org_id": "org-a", "user_id": "u1", "date": self.expired_date, "selfie_path": p_lg, "sessions": []},
+            {"id": "a-sf2-3", "org_id": "org-a", "user_id": "u1", "date": self.expired_date, "selfie_path": p_other_emp, "sessions": []},
+            {"id": "a-sf2-4", "org_id": "org-a", "user_id": "u1", "date": self.expired_date, "selfie_path": p_pdf_meta, "sessions": []},
+        ])
+        fake_store = _FakeStorage(objects={p_av, p_lg, p_other_emp, p_pdf_meta})
+        with patch.object(pm, "get_storage", return_value=fake_store), patch.object(pm, "now_utc", return_value=self.now_t):
+            res = await pm.purge_expired_location_and_photos(dry_run=False, user=self.hr_a)
+
+        self.assertEqual(fake_store.delete_calls, [])
+        self.assertEqual(res["r2_deleted"], 0)
+        self.assertEqual(res["r2_skipped_invalid"], 4)
+
+    # ── SF-3: Lease Concurrency, Renewal, Expiry Recovery & Org Independence ──
+
+    async def test_15_sf3_purge_lease_409_overlap_expiry_recovery_ownership_and_org_independence(self):
+        with patch.object(pm, "now_utc", return_value=self.now_t):
+            tok_a = await pm._acquire_purge_lease("org-a", "u-hr-a", ttl_seconds=60)
+            # Same-org concurrent acquire MUST raise 409
+            with self.assertRaises(HTTPException) as ctx_409:
+                await pm._acquire_purge_lease("org-a", "u-hr-a-2", ttl_seconds=60)
+            self.assertEqual(ctx_409.exception.status_code, 409)
+
+            # Different org acquires independently without blocking
+            tok_b = await pm._acquire_purge_lease("org-b", "u-hr-b", ttl_seconds=60)
+            self.assertNotEqual(tok_a, tok_b)
+
+            # Wrong token CANNOT renew or release org-a's lease
+            self.assertFalse(await pm._renew_purge_lease("org-a", "wrong-token"))
+            self.assertFalse(await pm._release_purge_lease("org-a", "wrong-token"))
+            self.assertTrue(await pm._renew_purge_lease("org-a", tok_a))
+
+        # Simulate worker crash & lease expiry -> next worker recovers expired lease atomically
+        after_expiry = self.now_t + timedelta(seconds=120)
+        with patch.object(pm, "now_utc", return_value=after_expiry):
+            tok_recovered = await pm._acquire_purge_lease("org-a", "u-hr-a-new", ttl_seconds=60)
+            self.assertNotEqual(tok_recovered, tok_a)
+            self.assertTrue(await pm._release_purge_lease("org-a", tok_recovered))
+            self.assertTrue(await pm._release_purge_lease("org-b", tok_b))
+
+    # ── SF-3: Newly Protected Collections, Race Re-Check & Changed Path ───────
+
+    async def test_16_sf3_all_shared_collections_race_recheck_and_changed_selfie_path(self):
+        paths = {
+            "offline": "org-a/receipts/u1/off.jpg",
+            "helpdesk": "org-a/receipts/u1/hd.jpg",
+            "hd_comment": "org-a/receipts/u1/hdc.jpg",
+            "support": "org-a/receipts/u1/sup.jpg",
+            "announce": "org-a/receipts/u1/ann.jpg",
+            "ext_req": "org-a/receipts/u1/ext.jpg",
+        }
+        await self.mock_db.offline_attendance.insert_one({"id": "oa1", "org_id": "org-a", "selfie_url": paths["offline"]})
+        await self.mock_db.helpdesk_tickets.insert_one({
+            "id": "hd1", "org_id": "org-a", "attachment_url": paths["helpdesk"],
+            "comments": [{"attachment_url": paths["hd_comment"]}],
+        })
+        await self.mock_db.support_tickets.insert_one({"id": "st1", "org_id": "org-a", "attachment_url": paths["support"]})
+        await self.mock_db.announcements.insert_one({"id": "an1", "org_id": "org-a", "attachment_url": paths["announce"]})
+        await self.mock_db.extended_requests.insert_one({"id": "er1", "org_id": "org-a", "attachment_url": paths["ext_req"]})
+
+        for idx, (k, p) in enumerate(paths.items()):
+            await self.mock_db.attendance.insert_one({
+                "id": f"a-col-{idx}", "org_id": "org-a", "user_id": "u1", "date": self.expired_date,
+                "selfie_path": p, "sessions": [],
+            })
+
+        fake_store = _FakeStorage(objects=set(paths.values()))
+        with patch.object(pm, "get_storage", return_value=fake_store), patch.object(pm, "now_utc", return_value=self.now_t):
+            res = await pm.purge_expired_location_and_photos(dry_run=False, user=self.hr_a)
+        self.assertEqual(fake_store.delete_calls, [])
+        self.assertEqual(res["r2_skipped_shared"], len(paths))
+
+        # Race test: newly created claim appears between quarantine mark and post-quarantine re-check
+        p_race = "org-a/receipts/u1/raced.jpg"
+        await self.mock_db.files.insert_one({"id": "f-race", "org_id": "org-a", "owner_id": "u1", "storage_path": p_race, "content_type": "image/jpeg", "is_deleted": False})
+        await self.mock_db.attendance.insert_one({"id": "a-race", "org_id": "org-a", "user_id": "u1", "date": self.expired_date, "selfie_path": p_race, "sessions": []})
+        race_store = _FakeStorage(objects={p_race})
+
+        real_ref_check = pm._is_object_referenced_elsewhere
+        call_n = {"n": 0}
+
+        async def racing_ref_check(oid, path, expiring_ids):
+            call_n["n"] += 1
+            if path == p_race and call_n["n"] == 2:
+                await self.mock_db.claims.insert_one({"id": "c-race", "org_id": "org-a", "receipt_path": p_race})
+            return await real_ref_check(oid, path, expiring_ids)
+
+        with patch.object(pm, "get_storage", return_value=race_store), \
+             patch.object(pm, "_is_object_referenced_elsewhere", side_effect=racing_ref_check), \
+             patch.object(pm, "now_utc", return_value=self.now_t):
+            r_race = await pm.purge_expired_location_and_photos(dry_run=False, user=self.hr_a)
+
+        self.assertEqual(race_store.delete_calls, [])
+        self.assertEqual(r_race["r2_skipped_shared"], 1)
+        # Quarantine rolled back cleanly to is_deleted=False!
+        self.assertFalse((await self.mock_db.files.find_one({"id": "f-race"}))["is_deleted"])
+
+        # Changed selfie_path during cleanup -> conditional DB update skips without overwriting
+        p_orig = "org-a/receipts/u1/orig.jpg"
+        p_new = "org-a/receipts/u1/new_concurrent.jpg"
+        await self.mock_db.attendance.insert_one({"id": "a-chg", "org_id": "org-a", "user_id": "u1", "date": self.expired_date, "selfie_path": p_orig, "sessions": []})
+        chg_store = _FakeStorage(objects={p_orig, p_new})
+        real_renew = pm._renew_purge_lease
+
+        async def mutate_att_on_renew(oid, token):
+            # Simulate concurrent update changing selfie_path right before conditional DB clear
+            await self.mock_db.attendance.update_one({"id": "a-chg"}, {"$set": {"selfie_path": p_new}})
+            return await real_renew(oid, token)
+
+        with patch.object(pm, "get_storage", return_value=chg_store), \
+             patch.object(pm, "_renew_purge_lease", side_effect=mutate_att_on_renew), \
+             patch.object(pm, "now_utc", return_value=self.now_t):
+            r_chg = await pm.purge_expired_location_and_photos(dry_run=False, user=self.hr_a)
+
+        self.assertEqual(r_chg["conditional_update_skipped"], 1)
+        self.assertEqual((await self.mock_db.attendance.find_one({"id": "a-chg"}))["selfie_path"], p_new)
 
     # ── Scenario 12: Encrypted Backup & Restore Compatibility Preserved ───────
 

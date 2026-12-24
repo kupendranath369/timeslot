@@ -3,6 +3,7 @@ Clock-In Stage 4B.3 — Privacy / DPDP Management & Super Admin System Health Ro
 """
 from __future__ import annotations
 
+import asyncio
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -10,6 +11,7 @@ from typing import Any, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
+from pymongo.errors import DuplicateKeyError
 from starlette.concurrency import run_in_threadpool
 
 from core import (
@@ -234,28 +236,104 @@ async def decide_org_privacy_request(
     return {"ok": True, "status": body.status}
 
 
-def _is_missing_storage_error(exc: Exception) -> bool:
-    """Return True when storage reports the object is already absent (idempotent delete)."""
+_PURGE_LOCK_TTL_SECONDS = 120
+_INPROC_PURGE_LOCKS: dict[str, asyncio.Lock] = {}
+_ALLOWED_SELFIE_CATEGORIES = {"selfies", "receipts"}
+_ALLOWED_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".heic"}
+_AUTH_PERM_OR_BUCKET_ERROR_CODES = {
+    "AccessDenied",
+    "Forbidden",
+    "Unauthorized",
+    "InvalidAccessKeyId",
+    "SignatureDoesNotMatch",
+    "ExpiredToken",
+    "InvalidToken",
+    "NoSuchBucket",
+    "AllAccessDisabled",
+    "AccountProblem",
+    "MethodNotAllowed",
+}
+_MISSING_OBJECT_ERROR_CODES = {"NoSuchKey", "NotFound", "404"}
+
+
+def _classify_storage_delete_error(exc: Exception) -> Literal["already_missing", "failed"]:
+    """
+    SF-1: Classify a storage deletion exception strictly from structured codes and HTTP metadata.
+    - Never uses raw substring '404' matching against exception strings.
+    - Explicitly prioritizes permission/auth/missing-bucket errors as 'failed'.
+    - Fails closed ('failed') on any unknown, ambiguous, or network error.
+    """
+    if isinstance(exc, PermissionError):
+        return "failed"
+    if isinstance(exc, HTTPException):
+        if exc.status_code in (401, 403):
+            return "failed"
+        return "already_missing" if exc.status_code == 404 else "failed"
+
+    resp = getattr(exc, "response", None)
+    if isinstance(resp, dict):
+        err_code = str((resp.get("Error") or {}).get("Code") or "").strip()
+        http_status = (resp.get("ResponseMetadata") or {}).get("HTTPStatusCode")
+        # Prioritize auth/permission/missing-bucket errors over any conflicting signal
+        if http_status in (401, 403) or err_code in _AUTH_PERM_OR_BUCKET_ERROR_CODES:
+            return "failed"
+        if err_code in _MISSING_OBJECT_ERROR_CODES and http_status in (None, 404):
+            return "already_missing"
+        if http_status == 404 and not err_code:
+            return "already_missing"
+        return "failed"
+
     if isinstance(exc, FileNotFoundError):
-        return True
-    if isinstance(exc, HTTPException) and exc.status_code == 404:
-        return True
-    code = str(getattr(exc, "response", {}).get("Error", {}).get("Code", ""))
-    if code in ("404", "NoSuchKey", "NotFound"):
-        return True
-    msg = str(exc)
-    return "NoSuchKey" in msg or "NotFound" in msg or "404" in msg
+        return "already_missing"
+    return "failed"
 
 
-def _validate_org_owned_selfie_key(path: str, oid: str) -> bool:
-    """Validate safe key format AND strict organisation prefix ownership (`{oid}/...`)."""
+def _is_missing_storage_error(exc: Exception) -> bool:
+    """Backward-compatible wrapper returning True only for unambiguous missing-object errors."""
+    return _classify_storage_delete_error(exc) == "already_missing"
+
+
+def _validate_org_owned_selfie_key(path: str, oid: str, expected_user_id: Optional[str] = None) -> bool:
+    """
+    SF-2: Strictly validate that `path` is a safe, org-owned, employee-owned attendance
+    selfie image key (`{org_id}/{selfies|receipts}/{user_id}/{filename}.{image_ext}`).
+    Rejects avatars, logos, documents, non-images, traversal paths, and cross-org keys.
+    """
     if not isinstance(path, str) or not path.strip():
         return False
     try:
         safe = validate_safe_key(path)
     except HTTPException:
         return False
-    return safe.startswith(f"{oid}/")
+    parts = safe.split("/")
+    if len(parts) != 4:
+        return False
+    key_org, category, key_user, filename = parts
+    if key_org != oid:
+        return False
+    if category not in _ALLOWED_SELFIE_CATEGORIES:
+        return False
+    if expected_user_id and key_user != expected_user_id:
+        return False
+    ext = Path(filename).suffix.lower()
+    if ext not in _ALLOWED_IMAGE_EXTS:
+        return False
+    return True
+
+
+async def _verify_files_metadata_ownership(oid: str, expected_user_id: Optional[str], path: str) -> bool:
+    """If a `db.files` record exists for `path`, confirm org, employee owner, and image MIME type."""
+    fdoc = await db.files.find_one({"storage_path": path}, NO_ID)
+    if not fdoc:
+        return True
+    if fdoc.get("org_id") != oid:
+        return False
+    if expected_user_id and fdoc.get("owner_id") and fdoc.get("owner_id") != expected_user_id:
+        return False
+    ct = str(fdoc.get("content_type") or "").lower()
+    if ct and not ct.startswith("image/"):
+        return False
+    return True
 
 
 async def _is_object_referenced_elsewhere(
@@ -264,26 +342,37 @@ async def _is_object_referenced_elsewhere(
     expiring_att_ids: set[str],
 ) -> bool:
     """
-    Protect active attendance selfies, cross-org records, profile photos, logos,
-    employee documents, and expense receipts from accidental deletion if an object
-    path is shared.
+    SF-3: Protect active attendance selfies, offline attendance, cross-org records,
+    profile photos, logos, employee documents, expense claims, helpdesk tickets,
+    support tickets, announcements, and extended requests from accidental deletion.
     """
     # 1. Any non-expiring attendance record (active in this org OR any record in another org)
-    other_att = await db.attendance.find_one(
+    if await db.attendance.find_one(
         {
             "id": {"$nin": list(expiring_att_ids)},
             "$or": [{"selfie_path": path}, {"sessions.selfie_path": path}],
         },
         {"_id": 0, "id": 1},
-    )
-    if other_att:
+    ):
         return True
 
-    # 2. User profile photos, org logos, employee documents, or expense claims
-    if await db.users.find_one({"profile_photo_key": path}, {"_id": 0, "id": 1}):
+    # 2. Pending/synced offline attendance records
+    if await db.offline_attendance.find_one({"selfie_url": path}, {"_id": 0, "id": 1}):
         return True
-    if await db.organisations.find_one({"logo_key": path}, {"_id": 0, "id": 1}):
+
+    # 3. User profile photos & org logos
+    if await db.users.find_one(
+        {"$or": [{"profile_photo_key": path}, {"profile_photo_url": path}]},
+        {"_id": 0, "id": 1},
+    ):
         return True
+    if await db.organisations.find_one(
+        {"$or": [{"logo_key": path}, {"logo_url": path}]},
+        {"_id": 0, "id": 1},
+    ):
+        return True
+
+    # 4. Employee documents & expense claims
     if await db.employee_documents.find_one(
         {"$or": [{"file_path": path}, {"storage_path": path}, {"url": path}]},
         {"_id": 0, "id": 1},
@@ -292,7 +381,82 @@ async def _is_object_referenced_elsewhere(
     if await db.claims.find_one({"receipt_path": path}, {"_id": 0, "id": 1}):
         return True
 
+    # 5. Helpdesk tickets, support tickets, announcements, and extended requests
+    if await db.helpdesk_tickets.find_one(
+        {"$or": [{"attachment_url": path}, {"comments.attachment_url": path}]},
+        {"_id": 0, "id": 1},
+    ):
+        return True
+    if await db.support_tickets.find_one({"attachment_url": path}, {"_id": 0, "id": 1}):
+        return True
+    if await db.announcements.find_one({"attachment_url": path}, {"_id": 0, "id": 1}):
+        return True
+    if await db.extended_requests.find_one(
+        {"$or": [{"attachment_url": path}, {"document_url": path}]},
+        {"_id": 0, "id": 1},
+    ):
+        return True
+
     return False
+
+
+async def _acquire_purge_lease(oid: str, actor_id: str, ttl_seconds: int = _PURGE_LOCK_TTL_SECONDS) -> str:
+    """
+    SF-3: Atomically acquire a per-organisation purge lease with a unique ownership token.
+    Supports immediate expired-lease recovery without relying on MongoDB TTL background timing.
+    Raises HTTP 409 if an unexpired lease is already held for the same organisation.
+    """
+    lock_id = f"purge:{oid}"
+    token = new_id()
+    now_dt = now_utc()
+    now_iso = now_dt.isoformat()
+    exp_iso = (now_dt + timedelta(seconds=max(10, int(ttl_seconds)))).isoformat()
+
+    # 1. Try atomic takeover of an expired lease first
+    res = await db.privacy_purge_locks.update_one(
+        {"id": lock_id, "expires_at": {"$lte": now_iso}},
+        {"$set": {"token": token, "org_id": oid, "actor_id": actor_id, "acquired_at": now_iso, "expires_at": exp_iso}},
+    )
+    if res.matched_count == 1:
+        return token
+
+    # 2. Check if an active (unexpired) lease exists
+    existing = await db.privacy_purge_locks.find_one({"id": lock_id}, NO_ID)
+    if existing and str(existing.get("expires_at") or "") > now_iso:
+        raise HTTPException(409, "A privacy retention purge is already in progress for this organisation")
+
+    # 3. Insert fresh lease (atomic under unique index in real MongoDB)
+    try:
+        await db.privacy_purge_locks.insert_one({
+            "id": lock_id,
+            "org_id": oid,
+            "token": token,
+            "actor_id": actor_id,
+            "acquired_at": now_iso,
+            "expires_at": exp_iso,
+        })
+        return token
+    except DuplicateKeyError:
+        raise HTTPException(409, "A privacy retention purge is already in progress for this organisation")
+
+
+async def _renew_purge_lease(oid: str, token: str, ttl_seconds: int = _PURGE_LOCK_TTL_SECONDS) -> bool:
+    """Renew lease ONLY if still owned by `token`. Returns False if ownership was lost."""
+    lock_id = f"purge:{oid}"
+    now_dt = now_utc()
+    exp_iso = (now_dt + timedelta(seconds=max(10, int(ttl_seconds)))).isoformat()
+    res = await db.privacy_purge_locks.update_one(
+        {"id": lock_id, "token": token},
+        {"$set": {"expires_at": exp_iso, "renewed_at": now_dt.isoformat()}},
+    )
+    return res.matched_count == 1
+
+
+async def _release_purge_lease(oid: str, token: str) -> bool:
+    """Release lease ONLY if owned by `token` (never deletes another worker's lease)."""
+    lock_id = f"purge:{oid}"
+    res = await db.privacy_purge_locks.delete_one({"id": lock_id, "token": token})
+    return res.deleted_count == 1
 
 
 @router.post("/org-admin/privacy/purge-expired-full")
@@ -304,7 +468,8 @@ async def purge_expired_location_and_photos(
     Purges expired GPS coordinates (including out_lat/out_lng & sessions[]) AND expired
     attendance selfies (both R2/storage objects and MongoDB references) per the
     organisation's location_retention_days and photo_retention_days.
-    Preserves DB references on storage deletion failures so cleanup can safely retry.
+    Enforces atomic per-org purge lease, strict selfie ownership, two-phase quarantine
+    reference re-checks, and conditional DB updates.
     """
     oid = org_id_of(user)
     org = await db.organisations.find_one({"id": oid}, NO_ID) or {}
@@ -326,129 +491,210 @@ async def purge_expired_location_and_photos(
         "$or": [{"selfie_path": {"$ne": None}}, {"sessions.selfie_path": {"$ne": None}}],
     }
 
-    loc_recs = await db.attendance.find(loc_q, NO_ID).to_list(2000)
-    photo_recs = await db.attendance.find(photo_q, NO_ID).to_list(2000)
+    if dry_run:
+        loc_recs = await db.attendance.find(loc_q, NO_ID).to_list(2000)
+        photo_recs = await db.attendance.find(photo_q, NO_ID).to_list(2000)
+        return {
+            "ok": True,
+            "dry_run": True,
+            "location_retention_days": loc_days,
+            "photo_retention_days": photo_days,
+            "locations_purged": len(loc_recs),
+            "photos_purged": len(photo_recs),
+            "r2_deleted": 0,
+            "r2_already_missing": 0,
+            "r2_failed": 0,
+            "r2_skipped_shared": 0,
+            "r2_skipped_invalid": 0,
+            "conditional_update_skipped": 0,
+            "face_recognition_enabled": False,
+        }
 
-    r2_deleted = 0
-    r2_already_missing = 0
-    r2_failed = 0
-    r2_skipped_shared = 0
-    r2_skipped_invalid = 0
-    photos_purged_records = 0
+    # Acquire in-process guard (for same-worker async concurrency) + MongoDB atomic lease (multi-worker)
+    inproc = _INPROC_PURGE_LOCKS.setdefault(oid, asyncio.Lock())
+    if inproc.locked():
+        raise HTTPException(409, "A privacy retention purge is already in progress for this organisation")
 
-    if not dry_run:
-        for r in loc_recs:
-            new_sess = []
-            for s in (r.get("sessions") or []):
-                s2 = dict(s)
-                for k in ("in_lat", "in_lng", "out_lat", "out_lng"):
-                    s2[k] = None
-                new_sess.append(s2)
-            await db.attendance.update_one(
-                {"id": r["id"], "org_id": oid},
-                {"$set": {"in_lat": None, "in_lng": None, "out_lat": None, "out_lng": None, "last_lat": None, "last_lng": None, "sessions": new_sess}},
-            )
+    async with inproc:
+        lease_token = await _acquire_purge_lease(oid, user["id"])
+        r2_deleted = 0
+        r2_already_missing = 0
+        r2_failed = 0
+        r2_skipped_shared = 0
+        r2_skipped_invalid = 0
+        conditional_update_skipped = 0
+        photos_purged_records = 0
+        loc_recs: list[dict] = []
 
-        if photo_recs:
-            store = get_storage()
-            expiring_ids = {r["id"] for r in photo_recs if r.get("id")}
-            path_outcomes: dict[str, str] = {}
+        try:
+            loc_recs = await db.attendance.find(loc_q, NO_ID).to_list(2000)
+            photo_recs = await db.attendance.find(photo_q, NO_ID).to_list(2000)
 
-            async def _process_selfie_path(path: str) -> str:
-                if path in path_outcomes:
-                    return path_outcomes[path]
-                if not _validate_org_owned_selfie_key(path, oid):
-                    path_outcomes[path] = "skipped_invalid"
-                    return "skipped_invalid"
-                if await _is_object_referenced_elsewhere(oid, path, expiring_ids):
-                    path_outcomes[path] = "skipped_shared"
-                    return "skipped_shared"
-                try:
-                    deleted = await run_in_threadpool(store.delete, path)
-                    outcome = "deleted" if deleted is not False else "already_missing"
-                except Exception as exc:
-                    if _is_missing_storage_error(exc):
-                        outcome = "already_missing"
-                    else:
-                        outcome = "failed"
-                if outcome in ("deleted", "already_missing"):
-                    await db.files.update_many(
-                        {"org_id": oid, "storage_path": path, "is_deleted": {"$ne": True}},
-                        {"$set": {"is_deleted": True, "deleted_at": now_utc().isoformat(), "deleted_reason": "privacy_retention_purge"}},
-                    )
-                path_outcomes[path] = outcome
-                return outcome
-
-            clearable = {"deleted", "already_missing", "skipped_shared"}
-            for r in photo_recs:
-                changed = False
-                top_path = r.get("selfie_path")
-                new_top = top_path
-                if top_path:
-                    oc = await _process_selfie_path(top_path)
-                    if oc in clearable:
-                        new_top = None
-                        changed = True
-
+            for r in loc_recs:
                 new_sess = []
                 for s in (r.get("sessions") or []):
                     s2 = dict(s)
-                    sp = s2.get("selfie_path")
-                    if sp:
-                        oc = await _process_selfie_path(sp)
-                        if oc in clearable:
-                            s2["selfie_path"] = None
-                            changed = True
+                    for k in ("in_lat", "in_lng", "out_lat", "out_lng"):
+                        s2[k] = None
                     new_sess.append(s2)
+                await db.attendance.update_one(
+                    {"id": r["id"], "org_id": oid, "date": {"$lt": loc_cutoff}},
+                    {"$set": {"in_lat": None, "in_lng": None, "out_lat": None, "out_lng": None, "last_lat": None, "last_lng": None, "sessions": new_sess}},
+                )
 
-                if changed:
-                    await db.attendance.update_one(
-                        {"id": r["id"], "org_id": oid},
-                        {"$set": {"selfie_path": new_top, "sessions": new_sess}},
+            if photo_recs:
+                store = get_storage()
+                expiring_ids = {r["id"] for r in photo_recs if r.get("id")}
+                path_outcomes: dict[str, str] = {}
+
+                async def _process_selfie_path(path: str, rec_user_id: Optional[str]) -> str:
+                    if path in path_outcomes:
+                        return path_outcomes[path]
+                    if not await _renew_purge_lease(oid, lease_token):
+                        path_outcomes[path] = "failed"
+                        return "failed"
+                    if not _validate_org_owned_selfie_key(path, oid, rec_user_id):
+                        path_outcomes[path] = "skipped_invalid"
+                        return "skipped_invalid"
+                    if not await _verify_files_metadata_ownership(oid, rec_user_id, path):
+                        path_outcomes[path] = "skipped_invalid"
+                        return "skipped_invalid"
+                    if await _is_object_referenced_elsewhere(oid, path, expiring_ids):
+                        path_outcomes[path] = "skipped_shared"
+                        return "skipped_shared"
+
+                    # Two-phase writer-race coordination:
+                    # 1. Quarantine `db.files` entry first so concurrent writers checking active files cannot bind it.
+                    q_ts = now_utc().isoformat()
+                    q_res = await db.files.update_many(
+                        {"org_id": oid, "storage_path": path, "is_deleted": {"$ne": True}},
+                        {"$set": {"is_deleted": True, "deleted_at": q_ts, "deleted_reason": "privacy_retention_purge", "purge_quarantine_token": lease_token}},
                     )
-                    photos_purged_records += 1
+                    quarantined = q_res.modified_count > 0
 
-            for oc in path_outcomes.values():
-                if oc == "deleted":
-                    r2_deleted += 1
-                elif oc == "already_missing":
-                    r2_already_missing += 1
-                elif oc == "failed":
-                    r2_failed += 1
-                elif oc == "skipped_shared":
-                    r2_skipped_shared += 1
-                elif oc == "skipped_invalid":
-                    r2_skipped_invalid += 1
+                    # 2. Re-check all shared reference collections AFTER quarantine mark.
+                    if await _is_object_referenced_elsewhere(oid, path, expiring_ids):
+                        if quarantined:
+                            await db.files.update_many(
+                                {"org_id": oid, "storage_path": path, "purge_quarantine_token": lease_token},
+                                {"$set": {"is_deleted": False}, "$unset": {"deleted_at": "", "deleted_reason": "", "purge_quarantine_token": ""}},
+                            )
+                        path_outcomes[path] = "skipped_shared"
+                        return "skipped_shared"
 
-        await record_audit(
-            oid,
-            user["id"],
-            "privacy_retention_purge",
-            "organisation",
-            oid,
-            after={
-                "locations_purged": len(loc_recs),
-                "photos_purged": photos_purged_records,
-                "r2_deleted": r2_deleted,
-                "r2_already_missing": r2_already_missing,
-                "r2_failed": r2_failed,
-                "r2_skipped_shared": r2_skipped_shared,
-                "r2_skipped_invalid": r2_skipped_invalid,
-            },
-        )
+                    # 3. Physical storage deletion with strict SF-1 error classification.
+                    try:
+                        deleted = await run_in_threadpool(store.delete, path)
+                        outcome = "deleted" if deleted is not False else "already_missing"
+                    except Exception as exc:
+                        outcome = _classify_storage_delete_error(exc)
+
+                    if outcome == "failed" and quarantined:
+                        # Rollback quarantine so future retry or legitimate reads remain consistent
+                        await db.files.update_many(
+                            {"org_id": oid, "storage_path": path, "purge_quarantine_token": lease_token},
+                            {"$set": {"is_deleted": False}, "$unset": {"deleted_at": "", "deleted_reason": "", "purge_quarantine_token": ""}},
+                        )
+
+                    path_outcomes[path] = outcome
+                    return outcome
+
+                clearable = {"deleted", "already_missing", "skipped_shared"}
+                for r in photo_recs:
+                    # Re-read live attendance record right before deletion to detect concurrent selfie_path changes
+                    live_rec = await db.attendance.find_one(
+                        {"id": r["id"], "org_id": oid, "date": {"$lt": photo_cutoff}},
+                        NO_ID,
+                    )
+                    if not live_rec:
+                        conditional_update_skipped += 1
+                        continue
+                    if live_rec.get("selfie_path") != r.get("selfie_path"):
+                        conditional_update_skipped += 1
+                        continue
+
+                    rec_uid = live_rec.get("user_id")
+                    changed = False
+                    top_path = live_rec.get("selfie_path")
+                    new_top = top_path
+                    if top_path:
+                        oc = await _process_selfie_path(top_path, rec_uid)
+                        if oc in clearable:
+                            new_top = None
+                            changed = True
+
+                    new_sess = []
+                    for s in (live_rec.get("sessions") or []):
+                        s2 = dict(s)
+                        sp = s2.get("selfie_path")
+                        if sp:
+                            oc = await _process_selfie_path(sp, rec_uid)
+                            if oc in clearable:
+                                s2["selfie_path"] = None
+                                changed = True
+                        new_sess.append(s2)
+
+                    if changed:
+                        # Conditional DB update matching exact record, org, original selfie_path, and expiry
+                        upd_res = await db.attendance.update_one(
+                            {
+                                "id": live_rec["id"],
+                                "org_id": oid,
+                                "date": {"$lt": photo_cutoff},
+                                "selfie_path": top_path,
+                            },
+                            {"$set": {"selfie_path": new_top, "sessions": new_sess}},
+                        )
+                        if upd_res.matched_count == 1:
+                            photos_purged_records += 1
+                        else:
+                            conditional_update_skipped += 1
+
+                for oc in path_outcomes.values():
+                    if oc == "deleted":
+                        r2_deleted += 1
+                    elif oc == "already_missing":
+                        r2_already_missing += 1
+                    elif oc == "failed":
+                        r2_failed += 1
+                    elif oc == "skipped_shared":
+                        r2_skipped_shared += 1
+                    elif oc == "skipped_invalid":
+                        r2_skipped_invalid += 1
+
+            await record_audit(
+                oid,
+                user["id"],
+                "privacy_retention_purge",
+                "organisation",
+                oid,
+                after={
+                    "locations_purged": len(loc_recs),
+                    "photos_purged": photos_purged_records,
+                    "r2_deleted": r2_deleted,
+                    "r2_already_missing": r2_already_missing,
+                    "r2_failed": r2_failed,
+                    "r2_skipped_shared": r2_skipped_shared,
+                    "r2_skipped_invalid": r2_skipped_invalid,
+                    "conditional_update_skipped": conditional_update_skipped,
+                },
+            )
+        finally:
+            await _release_purge_lease(oid, lease_token)
 
     return {
         "ok": True,
-        "dry_run": dry_run,
+        "dry_run": False,
         "location_retention_days": loc_days,
         "photo_retention_days": photo_days,
         "locations_purged": len(loc_recs),
-        "photos_purged": len(photo_recs) if dry_run else photos_purged_records,
+        "photos_purged": photos_purged_records,
         "r2_deleted": r2_deleted,
         "r2_already_missing": r2_already_missing,
         "r2_failed": r2_failed,
         "r2_skipped_shared": r2_skipped_shared,
         "r2_skipped_invalid": r2_skipped_invalid,
+        "conditional_update_skipped": conditional_update_skipped,
         "face_recognition_enabled": False,
     }
 
