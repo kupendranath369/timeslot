@@ -825,6 +825,7 @@ const styles = StyleSheet.create({
     fontFamily: font.regular,
     fontSize: 15,
     paddingVertical: 11,
+    ...(Platform.OS === "web" ? ({ outlineStyle: "none", outlineWidth: 0 } as any) : {}),
   },
   otpRow: {
     flexDirection: "row",
