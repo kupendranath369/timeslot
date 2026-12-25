@@ -417,3 +417,223 @@ async def replace_internal_file_reference(
     if old_ref and old_ref != new_ref:
         await release_internal_file_reference(db_handle, oid, old_ref, ref_kind=ref_kind, ref_id=ref_id)
     return new_ref
+
+
+_SF1_MISSING_OBJECT_CODES = frozenset({"NoSuchKey", "NotFound", "404"})
+_SF1_AUTH_PERM_CODES = frozenset({
+    "AccessDenied", "Forbidden", "Unauthorized", "InvalidAccessKeyId",
+    "SignatureDoesNotMatch", "ExpiredToken", "InvalidToken", "401", "403",
+})
+_SF1_BUCKET_OR_CONFIG_CODES = frozenset({"NoSuchBucket", "InvalidBucketName", "PermanentRedirect"})
+
+
+def classify_storage_delete_error(exc: Exception) -> str:
+    """
+    Shared SF-1 structured storage deletion error classifier.
+    Returns `"already_missing"` ONLY for unambiguous structured missing-object responses;
+    returns `"failed"` for auth/permission, missing-bucket, network, timeout, or unknown errors.
+    """
+    if isinstance(exc, (PermissionError, TimeoutError, ConnectionError, OSError)) and not isinstance(exc, FileNotFoundError):
+        return "failed"
+
+    resp = getattr(exc, "response", None)
+    if isinstance(resp, dict):
+        err_dict = resp.get("Error") if isinstance(resp.get("Error"), dict) else {}
+        meta_dict = resp.get("ResponseMetadata") if isinstance(resp.get("ResponseMetadata"), dict) else {}
+        code = str(err_dict.get("Code") or "").strip()
+        http_status = meta_dict.get("HTTPStatusCode")
+        try:
+            http_status = int(http_status) if http_status is not None else None
+        except (TypeError, ValueError):
+            http_status = None
+
+        if http_status in (401, 403) or code in _SF1_AUTH_PERM_CODES:
+            return "failed"
+        if code in _SF1_BUCKET_OR_CONFIG_CODES:
+            return "failed"
+        if code in _SF1_MISSING_OBJECT_CODES and http_status in (None, 404):
+            return "already_missing"
+        if http_status == 404 and not code:
+            return "already_missing"
+        return "failed"
+
+    if isinstance(exc, FileNotFoundError):
+        return "already_missing"
+
+    return "failed"
+
+
+async def is_file_referenced_in_collections(
+    db_handle: Any,
+    oid: str,
+    storage_path: str,
+    *,
+    exclude_attendance_ids: Optional[set[str]] = None,
+) -> bool:
+    """
+    Stage 5C.2C.5B shared cross-collection reference check (covers both modern and legacy records
+    missing `active_refs`, as well as raw keys, `/api/files/<key>`, `/files/<key>`, and absolute URLs).
+    """
+    variants = [storage_path, f"/api/files/{storage_path}", f"/files/{storage_path}"]
+    abs_regex = {"$regex": rf"(?:^|/api/files/|/files/){re.escape(storage_path)}(?:\?.*)?$"}
+
+    def _field_match(field: str) -> list[dict[str, Any]]:
+        return [{field: {"$in": variants}}, {field: abs_regex}]
+
+    # 1. Attendance (excluding optional expiring IDs for retention purge)
+    att_or = _field_match("selfie_path") + _field_match("sessions.selfie_path")
+    att_q: dict[str, Any] = {"$or": att_or}
+    if exclude_attendance_ids:
+        att_q["id"] = {"$nin": list(exclude_attendance_ids)}
+    if await db_handle.attendance.find_one(att_q, {"_id": 0, "id": 1}):
+        return True
+
+    # 2. Offline attendance
+    if await db_handle.offline_attendance.find_one(
+        {"$or": _field_match("selfie_url") + _field_match("evidence_url")},
+        {"_id": 0, "id": 1},
+    ):
+        return True
+
+    # 3. User profile photos & org logos
+    if await db_handle.users.find_one(
+        {"$or": _field_match("profile_photo_key") + _field_match("profile_photo_url")},
+        {"_id": 0, "id": 1},
+    ):
+        return True
+    if await db_handle.organisations.find_one(
+        {"$or": _field_match("logo_key") + _field_match("logo_url")},
+        {"_id": 0, "id": 1},
+    ):
+        return True
+
+    # 4. Employee documents & expense claims
+    if await db_handle.employee_documents.find_one(
+        {"$or": _field_match("file_path") + _field_match("storage_path") + _field_match("url")},
+        {"_id": 0, "id": 1},
+    ):
+        return True
+    if await db_handle.claims.find_one(
+        {"$or": _field_match("receipt_path") + _field_match("receipt_url")},
+        {"_id": 0, "id": 1},
+    ):
+        return True
+
+    # 5. Helpdesk, support, tasks, leaves, announcements, extended requests
+    if await db_handle.helpdesk_tickets.find_one(
+        {"$or": _field_match("attachment_url") + _field_match("comments.attachment_url")},
+        {"_id": 0, "id": 1},
+    ):
+        return True
+    if await db_handle.support_tickets.find_one({"$or": _field_match("attachment_url")}, {"_id": 0, "id": 1}):
+        return True
+    if await db_handle.tasks.find_one({"$or": _field_match("attachment_url")}, {"_id": 0, "id": 1}):
+        return True
+    if await db_handle.leaves.find_one({"$or": _field_match("attachment_url")}, {"_id": 0, "id": 1}):
+        return True
+    if await db_handle.announcements.find_one({"$or": _field_match("attachment_url")}, {"_id": 0, "id": 1}):
+        return True
+    if await db_handle.extended_requests.find_one(
+        {"$or": _field_match("attachment_url") + _field_match("document_url") + _field_match("details.attachment_url") + _field_match("details.document_url")},
+        {"_id": 0, "id": 1},
+    ):
+        return True
+
+    return False
+
+
+async def reconcile_file_deletion_state(
+    db_handle: Any,
+    oid: str,
+    fdoc: dict[str, Any],
+    store: Any,
+    *,
+    now_dt: datetime,
+    ttl_seconds: int = 600,
+) -> str:
+    """
+    CR-1 shared single-file deletion recovery helper (safe for both attendance selfies and HRMS files;
+    never mutates attendance or HRMS collections).
+    Returns one of: `"deleted_confirmed"`, `"restored"`, `"kept_uncertain"`.
+    """
+    from datetime import timedelta
+    from fastapi.concurrency import run_in_threadpool
+
+    sp = fdoc.get("storage_path")
+    p_state = fdoc.get("purge_state")
+    q_tok = fdoc.get("purge_quarantine_token")
+    next_exp = (now_dt + timedelta(seconds=max(60, int(ttl_seconds)))).isoformat()
+
+    match_q: dict[str, Any] = {"org_id": oid, "storage_path": sp}
+    if q_tok is not None:
+        match_q["purge_quarantine_token"] = q_tok
+
+    if fdoc.get("r2_deleted_confirmed") or p_state == "deleted_confirmed":
+        await db_handle.files.update_one(
+            match_q,
+            {
+                "$set": {"purge_state": "deleted_confirmed", "r2_deleted_confirmed": True, "is_deleted": True},
+                "$unset": {"purge_quarantine_token": "", "purge_quarantine_expires_at": ""},
+            },
+        )
+        return "deleted_confirmed"
+
+    if p_state == "quarantined":
+        await db_handle.files.update_one(
+            {**match_q, "purge_state": "quarantined"},
+            {
+                "$set": {"is_deleted": False},
+                "$unset": {
+                    "deleted_at": "",
+                    "deleted_reason": "",
+                    "purge_quarantine_token": "",
+                    "purge_quarantined_at": "",
+                    "purge_quarantine_expires_at": "",
+                    "purge_state": "",
+                },
+            },
+        )
+        return "restored"
+
+    exists_fn = getattr(store, "exists", None)
+    if not callable(exists_fn):
+        await db_handle.files.update_one(
+            match_q,
+            {"$set": {"is_deleted": True, "purge_state": "uncertain_r2_state", "purge_quarantine_expires_at": next_exp}},
+        )
+        return "kept_uncertain"
+
+    try:
+        still_exists = await run_in_threadpool(exists_fn, sp)
+    except Exception:
+        await db_handle.files.update_one(
+            match_q,
+            {"$set": {"is_deleted": True, "purge_state": "uncertain_r2_state", "purge_quarantine_expires_at": next_exp}},
+        )
+        return "kept_uncertain"
+
+    if not still_exists:
+        await db_handle.files.update_one(
+            match_q,
+            {
+                "$set": {"is_deleted": True, "purge_state": "deleted_confirmed", "r2_deleted_confirmed": True},
+                "$unset": {"purge_quarantine_token": "", "purge_quarantine_expires_at": ""},
+            },
+        )
+        return "deleted_confirmed"
+
+    await db_handle.files.update_one(
+        match_q,
+        {
+            "$set": {"is_deleted": False},
+            "$unset": {
+                "deleted_at": "",
+                "deleted_reason": "",
+                "purge_quarantine_token": "",
+                "purge_quarantined_at": "",
+                "purge_quarantine_expires_at": "",
+                "purge_state": "",
+            },
+        },
+    )
+    return "restored"

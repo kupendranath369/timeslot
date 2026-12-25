@@ -543,78 +543,21 @@ async def _recover_stale_quarantines(oid: str, store: Any = None) -> dict[str, i
         return counts
 
     storage_backend = store or get_storage()
+    from storage import reconcile_file_deletion_state
+
     for fdoc in stale:
         sp = fdoc.get("storage_path")
         if not sp:
             continue
-        p_state = fdoc.get("purge_state")
-        q_tok = fdoc.get("purge_quarantine_token")
-        match_q: dict[str, Any] = {"org_id": oid, "storage_path": sp}
-        if q_tok is not None:
-            match_q["purge_quarantine_token"] = q_tok
-
-        if fdoc.get("r2_deleted_confirmed") or p_state == "deleted_confirmed":
-            await db.files.update_one(
-                match_q,
-                {"$set": {"purge_state": "deleted_confirmed", "r2_deleted_confirmed": True, "is_deleted": True}, "$unset": {"purge_quarantine_token": "", "purge_quarantine_expires_at": ""}},
-            )
+        rec_outcome = await reconcile_file_deletion_state(
+            db, oid, fdoc, storage_backend, now_dt=now_dt, ttl_seconds=_PURGE_LOCK_TTL_SECONDS
+        )
+        if rec_outcome == "deleted_confirmed":
             counts["recovered_confirmed_deleted"] += 1
-            continue
-
-        if p_state == "quarantined":
-            # Crashed BEFORE any physical deletion attempt -> safe to restore availability
-            await db.files.update_one(
-                {**match_q, "purge_state": "quarantined"},
-                {
-                    "$set": {"is_deleted": False},
-                    "$unset": {"deleted_at": "", "deleted_reason": "", "purge_quarantine_token": "", "purge_quarantined_at": "", "purge_quarantine_expires_at": "", "purge_state": ""},
-                },
-            )
+        elif rec_outcome == "restored":
             counts["recovered_restored"] += 1
-            continue
-
-        # `delete_attempted`, `uncertain_r2_state`, or legacy quarantined record without state:
-        # MUST verify physical existence in storage before deciding!
-        exists_fn = getattr(storage_backend, "exists", None)
-        if not callable(exists_fn):
-            await db.files.update_one(
-                match_q,
-                {"$set": {"is_deleted": True, "purge_state": "uncertain_r2_state", "purge_quarantine_expires_at": next_exp}},
-            )
-            counts["kept_uncertain"] += 1
-            continue
-
-        try:
-            still_exists = await run_in_threadpool(exists_fn, sp)
-        except Exception:
-            # Permission error, network failure, or ambiguous storage error -> keep quarantined!
-            await db.files.update_one(
-                match_q,
-                {"$set": {"is_deleted": True, "purge_state": "uncertain_r2_state", "purge_quarantine_expires_at": next_exp}},
-            )
-            counts["kept_uncertain"] += 1
-            continue
-
-        if not still_exists:
-            # Confirmed physically absent -> finalize deleted_confirmed
-            await db.files.update_one(
-                match_q,
-                {
-                    "$set": {"is_deleted": True, "purge_state": "deleted_confirmed", "r2_deleted_confirmed": True},
-                    "$unset": {"purge_quarantine_token": "", "purge_quarantine_expires_at": ""},
-                },
-            )
-            counts["recovered_confirmed_deleted"] += 1
         else:
-            # Confirmed still physically present -> safe to restore availability for retry/read
-            await db.files.update_one(
-                match_q,
-                {
-                    "$set": {"is_deleted": False},
-                    "$unset": {"deleted_at": "", "deleted_reason": "", "purge_quarantine_token": "", "purge_quarantined_at": "", "purge_quarantine_expires_at": "", "purge_state": ""},
-                },
-            )
-            counts["recovered_restored"] += 1
+            counts["kept_uncertain"] += 1
 
     return counts
 
