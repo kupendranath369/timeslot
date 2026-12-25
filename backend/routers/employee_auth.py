@@ -8,6 +8,7 @@ import hashlib
 import hmac
 import logging
 import os
+import re
 import secrets
 import smtplib
 import time
@@ -77,10 +78,103 @@ OTP_MAX_ATTEMPTS = 5
 MIN_PASSWORD_LEN = 12
 _UNSAFE_PLACEHOLDER_SENDERS = frozenset({"noreply@clockin.app", "no-reply@clockin.app", "example@example.com"})
 _EPHEMERAL_DEV_OTP_SECRET: bytes = secrets.token_bytes(32)
+_SIMPLE_EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$")
 
 
 def _is_production_env() -> bool:
     return (os.environ.get("APP_ENV") or "development").strip().lower() == "production" or IS_PROD
+
+
+def _is_staging_email_restriction_enabled() -> bool:
+    """
+    Stage 5D.5C.2: Staging email isolation is active whenever STAGING_EMAIL_RESTRICTION_ENABLED
+    is truthy OR APP_ENV is explicitly 'staging'. Production (APP_ENV=production with
+    STAGING_EMAIL_RESTRICTION_ENABLED unset/false) remains completely unaffected.
+    """
+    raw = (os.environ.get("STAGING_EMAIL_RESTRICTION_ENABLED") or "").strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if (os.environ.get("APP_ENV") or "").strip().lower() == "staging":
+        return True
+    return False
+
+
+def _parse_staging_email_allowlist() -> frozenset[str]:
+    """
+    Parse and strictly validate AUTH_EMAIL_ALLOWLIST (comma-separated approved emails).
+    Fails closed (raises ValueError) if missing, empty, wildcarded, or malformed.
+    """
+    raw = (os.environ.get("AUTH_EMAIL_ALLOWLIST") or "").strip()
+    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ('"', "'"):
+        raw = raw[1:-1].strip()
+    if not raw:
+        raise ValueError("AUTH_EMAIL_ALLOWLIST is missing or empty while staging email restriction is enabled")
+
+    approved: set[str] = set()
+    for part in raw.split(","):
+        entry = part.strip()
+        if len(entry) >= 2 and entry[0] == entry[-1] and entry[0] in ('"', "'"):
+            entry = entry[1:-1].strip()
+        if not entry or "*" in entry or "<" in entry or ">" in entry or len(entry) > 254 or not _SIMPLE_EMAIL_RE.match(entry):
+            raise ValueError("AUTH_EMAIL_ALLOWLIST contains a malformed or unsafe entry")
+        approved.add(entry.lower())
+
+    if not approved:
+        raise ValueError("AUTH_EMAIL_ALLOWLIST contains no valid recipient addresses")
+    return frozenset(approved)
+
+
+def validate_staging_email_restriction_config() -> None:
+    """
+    Called during FastAPI startup so a staging service can NEVER silently start
+    with staging email restriction enabled and a missing/empty/malformed allowlist.
+    """
+    if not _is_staging_email_restriction_enabled():
+        return
+    try:
+        allowlist = _parse_staging_email_allowlist()
+    except ValueError as exc:
+        logger.error("Staging email restriction startup validation failed (error_code=InvalidStagingEmailAllowlist)")
+        raise RuntimeError(str(exc)) from exc
+    logger.info("Staging email restriction active (approved_recipient_count=%d)", len(allowlist))
+
+
+def _enforce_staging_email_recipient_allowlist(recipients: str | list[str]) -> None:
+    """
+    Enforce staging email recipient allowlist before ANY outbound provider dispatch
+    (Resend HTTPS, SMTP fallback, or dev outbox). Rejects unapproved or multi-recipient
+    payloads without logging full addresses.
+    """
+    if not _is_staging_email_restriction_enabled():
+        return
+    try:
+        allowlist = _parse_staging_email_allowlist()
+    except ValueError:
+        logger.error("Staging email dispatch blocked (error_code=InvalidStagingEmailAllowlist)")
+        raise HTTPException(503, "Staging email allowlist is not properly configured.")
+
+    raw_list = [recipients] if isinstance(recipients, str) else list(recipients or [])
+    normalized: list[str] = []
+    for item in raw_list:
+        for seg in re.split(r"[,;]", str(item or "")):
+            addr = seg.strip()
+            if addr:
+                normalized.append(addr)
+
+    if len(normalized) != 1:
+        logger.warning(
+            "Staging email dispatch blocked (error_code=StagingMultipleOrEmptyRecipients count=%d)",
+            len(normalized),
+        )
+        raise HTTPException(403, "Outbound email delivery is restricted in this staging environment.")
+
+    target = normalized[0]
+    if "<" in target or ">" in target or not _SIMPLE_EMAIL_RE.match(target) or target.lower() not in allowlist:
+        logger.warning(
+            "Staging email dispatch blocked for %s (error_code=StagingRecipientNotAllowlisted)",
+            _mask_email(target),
+        )
+        raise HTTPException(403, "Outbound email delivery is restricted in this staging environment.")
 
 
 def _get_otp_hmac_secret() -> bytes:
@@ -381,6 +475,7 @@ def _send_resend_with_retries(
     max_retries: int = 2,
 ) -> None:
     """Synchronous bounded-retry Resend HTTPS POST (executed in threadpool by caller)."""
+    _enforce_staging_email_recipient_allowlist([to_email])
     payload: dict[str, Any] = {
         "from": from_addr,
         "to": [to_email],
@@ -445,7 +540,10 @@ async def _dispatch_institutional_email(
     Deliver transactional email via non-blocking HTTPS API (Resend, port 443) with bounded
     retries and Idempotency-Key, or SMTP (TLS/SSL).
     In production, fails closed (HTTP 503) if unconfigured/failed and never persists plaintext secrets.
+    In staging (STAGING_EMAIL_RESTRICTION_ENABLED=true), fails closed before ANY provider dispatch
+    if the recipient is not explicitly allowlisted in AUTH_EMAIL_ALLOWLIST.
     """
+    _enforce_staging_email_recipient_allowlist([to_email])
     provider = (os.environ.get("EMAIL_PROVIDER") or "").strip().lower()
     resend_key = (os.environ.get("RESEND_API_KEY") or "").strip()
     smtp_host = (os.environ.get("SMTP_HOST") or "").strip()

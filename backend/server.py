@@ -2260,6 +2260,7 @@ async def startup():
     except Exception as exc:
         logger.exception("seed/migration failed: %s", exc)
     get_storage()
+    employee_auth.validate_staging_email_restriction_config()
 
 
 @app.on_event("shutdown")
