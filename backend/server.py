@@ -124,7 +124,11 @@ INDEXES: dict[str, list[IndexModel]] = {
     "auth_tokens": [
         IndexModel([("kind", ASCENDING), ("token_hash", ASCENDING)], name="kind_token_hash"),
         IndexModel([("user_id", ASCENDING), ("kind", ASCENDING)], name="user_kind"),
+        IndexModel([("user_id", ASCENDING), ("kind", ASCENDING), ("created_at", DESCENDING)], name="user_kind_created_desc"),
         IndexModel([("expires_at_dt", ASCENDING)], name="auth_tokens_ttl", expireAfterSeconds=0),
+    ],
+    "auth_otp_cooldowns": [
+        IndexModel([("expires_at_dt", ASCENDING)], name="auth_otp_cooldowns_ttl", expireAfterSeconds=0),
     ],
     "auth_rate_limits": [
         IndexModel([("key", ASCENDING), ("at", DESCENDING)], name="key_at"),
@@ -620,8 +624,27 @@ async def login(body: LoginIn):
     return _auth_response(user)
 
 
+def _legacy_activation_enabled() -> bool:
+    """
+    Stage 5D.2: Disable legacy plaintext activation_code flow by default in production.
+    Can be explicitly toggled via ALLOW_LEGACY_ACTIVATION during controlled transition.
+    """
+    raw = (os.environ.get("ALLOW_LEGACY_ACTIVATION") or "").strip().lower()
+    if raw in ("true", "1", "yes"):
+        return True
+    if raw in ("false", "0", "no"):
+        return False
+    is_prod = (os.environ.get("APP_ENV") or "development").strip().lower() == "production" or IS_PROD
+    return not is_prod
+
+
 @api.post("/auth/activate")
 async def activate(body: ActivateIn):
+    if not _legacy_activation_enabled():
+        raise HTTPException(
+            410,
+            "Legacy activation codes are disabled. Please use 'Register Employee' to verify your institutional email with a 6-digit code.",
+        )
     code = body.employee_code.strip().upper()
     key = f"activate:{code}"
     await check_lock(key)
@@ -1682,9 +1705,16 @@ async def create_employee(body: EmployeeIn, user: dict = Depends(require_roles("
     codes = await db.users.find({"org_id": oid, "employee_code": {"$regex": r"^TM\d+$"}}, {"_id": 0, "employee_code": 1}).to_list(10000)
     code = f"TM{max([int(c['employee_code'][2:]) for c in codes] + [1000]) + 1}"
     data = body.model_dump()
-    doc = {"id": new_id(), "org_id": oid, **data, "branch_id": data.get("office_id"), "google_email": gmail, "email": body.email.lower(), "employee_code": code, "password_hash": None, "activation_code": new_activation_code(),
-           "phone": "", "joining_date": today_ist().isoformat(), "leave_balance": {"casual": 12, "sick": 10, "earned": 18}, "employment_status": "Active", "active": True,
-           "created_at": now_utc().isoformat()}
+    doc = {
+        "id": new_id(), "org_id": oid, **data, "branch_id": data.get("office_id"), "google_email": gmail,
+        "email": body.email.lower(), "employee_code": code, "password_hash": None,
+        "account_status": "pending_registration", "auth_activated": False, "email_verified": False,
+        "token_version": 0, "activation_code": None,
+        "phone": "", "joining_date": today_ist().isoformat(),
+        "leave_balance": {"casual": 12, "sick": 10, "earned": 18},
+        "employment_status": "active", "active": True,
+        "created_at": now_utc().isoformat(),
+    }
     try:
         await db.users.insert_one(dict(doc))
     except Exception:
@@ -1714,6 +1744,11 @@ async def update_employee(eid: str, body: EmployeeUpdate, user: dict = Depends(r
 
 @api.post("/admin/employees/{eid}/activation-code")
 async def reset_activation_code(eid: str, user: dict = Depends(require_roles("hr_admin", "org_admin"))):
+    if not _legacy_activation_enabled():
+        raise HTTPException(
+            410,
+            "Plaintext activation codes are deprecated. Use POST /api/hr/accounts/{emp_id}/resend-activation to send a verified email OTP.",
+        )
     emp = await db.users.find_one(org_filter(user, {"id": eid}), NO_ID)
     if not emp:
         raise HTTPException(404, "Employee not found")

@@ -5,20 +5,26 @@ Profile Synchronization, Forgot/Reset Password & HR Admin Account Controls.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import logging
 import os
 import secrets
 import smtplib
+import time
 from datetime import datetime, timedelta
 from email.message import EmailMessage
 from typing import Any, Literal, Optional
 
 import requests
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, EmailStr, Field
+from pymongo import ReturnDocument
+from pymongo.errors import DuplicateKeyError
 
 from core import (
     IS_PROD,
+    IST,
     NO_ID,
     current_user,
     db,
@@ -34,18 +40,159 @@ from core import (
     require_roles,
     reserve_org_employee_slot,
 )
+from utils.auth_email_templates import (
+    render_password_changed_email,
+    render_password_reset_email,
+    render_resend_verification_email,
+    render_verification_email,
+)
 
 logger = logging.getLogger("clockin.auth")
 router = APIRouter()
 
 VERIFY_ERROR_MSG = "Unable to verify your employee details. Please contact your HR administrator."
-FORGOT_GENERIC_MSG = "If your account is eligible, a password reset link will be sent to your registered institutional email address."
-TOKEN_EXPIRY_MINUTES = 15
+REGISTER_GENERIC_MSG = (
+    "If your organisation code and employee ID match an eligible pending account, "
+    "a verification code has been sent to your HR-registered institutional email address."
+)
+FORGOT_GENERIC_MSG = (
+    "If your account is eligible, a password reset link will be sent to your registered institutional email address."
+)
+OTP_EXPIRY_MINUTES = 10
+TOKEN_EXPIRY_MINUTES = 15  # Password reset link validity (15 min)
+OTP_RESEND_COOLDOWN_SECONDS = 60
+OTP_MAX_ATTEMPTS = 5
 MIN_PASSWORD_LEN = 12
+_UNSAFE_PLACEHOLDER_SENDERS = frozenset({"noreply@clockin.app", "no-reply@clockin.app", "example@example.com"})
+_EPHEMERAL_DEV_OTP_SECRET: bytes = secrets.token_bytes(32)
+
+
+def _is_production_env() -> bool:
+    return (os.environ.get("APP_ENV") or "development").strip().lower() == "production" or IS_PROD
+
+
+def _get_otp_hmac_secret() -> bytes:
+    """
+    Stage 5D.2: Return dedicated server-side OTP HMAC secret from `OTP_HMAC_SECRET`.
+    Never hardcodes a secret and never reuses `JWT_SECRET`.
+    Fails closed in production if missing or shorter than 32 characters.
+    """
+    raw = (os.environ.get("OTP_HMAC_SECRET") or "").strip()
+    if raw:
+        if _is_production_env() and len(raw) < 32:
+            raise HTTPException(503, "Verification service is not properly configured. Please contact your administrator.")
+        return raw.encode("utf-8")
+    if _is_production_env():
+        logger.error("OTP_HMAC_SECRET is missing in production; refusing OTP operation")
+        raise HTTPException(503, "Verification service is not configured for production. Please contact your administrator.")
+    return _EPHEMERAL_DEV_OTP_SECRET
 
 
 def _hash_token(raw: str) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _hmac_otp(raw_otp: str, *, token_id: str, org_id: str, user_id: str, kind: str = "registration_verify") -> str:
+    """Compute keyed HMAC-SHA256 bound to token_id, org_id, user_id, and purpose."""
+    secret = _get_otp_hmac_secret()
+    payload = f"{token_id}:{org_id}:{user_id}:{kind}:{raw_otp.strip()}".encode("utf-8")
+    return hmac.new(secret, payload, hashlib.sha256).hexdigest()
+
+
+def _verify_otp_hash(raw_otp: str, tok_doc: dict) -> bool:
+    """Constant-time verification supporting HMAC-SHA256 (v2) and legacy SHA-256 transition."""
+    stored = str(tok_doc.get("token_hash") or "")
+    if not stored:
+        return False
+    if int(tok_doc.get("hmac_version") or 0) >= 2:
+        expected = _hmac_otp(
+            raw_otp,
+            token_id=str(tok_doc.get("id") or ""),
+            org_id=str(tok_doc.get("org_id") or ""),
+            user_id=str(tok_doc.get("user_id") or ""),
+            kind=str(tok_doc.get("kind") or "registration_verify"),
+        )
+        return hmac.compare_digest(expected, stored)
+    # Transition compatibility for pre-5D.2 unexpired OTPs
+    return hmac.compare_digest(_hash_token(raw_otp.strip()), stored)
+
+
+async def _acquire_otp_cooldown(oid: str, user_id: str, kind: str, now: datetime) -> bool:
+    """
+    Atomically enforce the 60-second resend cooldown per (org_id, user_id, kind) using
+    MongoDB's native unique `_id` on `auth_otp_cooldowns`.
+    Returns True if cooldown slot was acquired, False if still within cooldown window.
+    """
+    cd_id = f"otp_cd:{oid}:{user_id}:{kind}"
+    now_iso = now.isoformat()
+    next_dt = now + timedelta(seconds=OTP_RESEND_COOLDOWN_SECONDS)
+    next_iso = next_dt.isoformat()
+    ttl_dt = now + timedelta(hours=1)
+
+    # 1. Atomic takeover if previous cooldown has elapsed
+    upd = await db.auth_otp_cooldowns.update_one(
+        {"_id": cd_id, "next_allowed_at": {"$lte": now_iso}},
+        {"$set": {"org_id": oid, "user_id": user_id, "kind": kind, "last_sent_at": now_iso, "next_allowed_at": next_iso, "expires_at_dt": ttl_dt}},
+    )
+    if upd.matched_count == 1:
+        return True
+
+    # 2. Check if active unexpired cooldown exists
+    existing = await db.auth_otp_cooldowns.find_one({"_id": cd_id})
+    if existing and str(existing.get("next_allowed_at") or "") > now_iso:
+        return False
+
+    # 3. Atomic first-insert (concurrent workers race on unique `_id`)
+    try:
+        await db.auth_otp_cooldowns.insert_one({
+            "_id": cd_id,
+            "org_id": oid,
+            "user_id": user_id,
+            "kind": kind,
+            "last_sent_at": now_iso,
+            "next_allowed_at": next_iso,
+            "expires_at_dt": ttl_dt,
+        })
+        return True
+    except DuplicateKeyError:
+        return False
+
+
+async def _issue_registration_otp(oid: str, user_doc: dict, now: datetime) -> tuple[str, str]:
+    """
+    Invalidate all prior unused registration OTPs for `user_doc` and atomically insert a new
+    10-minute HMAC-SHA256-protected 6-digit OTP with `expires_at_dt` and `max_attempts=5`.
+    """
+    await db.auth_tokens.update_many(
+        {"user_id": user_doc["id"], "org_id": oid, "kind": "registration_verify", "used": False},
+        {"$set": {"used": True, "invalidated_reason": "superseded", "invalidated_at": now.isoformat()}},
+    )
+    raw_otp = f"{secrets.randbelow(1000000):06d}"
+    token_id = new_id()
+    expires_dt = now + timedelta(minutes=OTP_EXPIRY_MINUTES)
+    tok_hash = _hmac_otp(
+        raw_otp,
+        token_id=token_id,
+        org_id=oid,
+        user_id=user_doc["id"],
+        kind="registration_verify",
+    )
+    await db.auth_tokens.insert_one({
+        "id": token_id,
+        "org_id": oid,
+        "user_id": user_doc["id"],
+        "employee_code": user_doc["employee_code"],
+        "kind": "registration_verify",
+        "token_hash": tok_hash,
+        "hmac_version": 2,
+        "attempts": 0,
+        "max_attempts": OTP_MAX_ATTEMPTS,
+        "used": False,
+        "expires_at": expires_dt.isoformat(),
+        "expires_at_dt": expires_dt,
+        "created_at": now.isoformat(),
+    })
+    return token_id, raw_otp
 
 
 def _mask_email(email: str) -> str:
@@ -108,6 +255,80 @@ async def _resolve_employee_by_id(employee_code: str, org_code: Optional[str]) -
     return user, org, False
 
 
+def _validate_sender_address(is_prod: bool) -> str:
+    explicit = (os.environ.get("EMAIL_FROM") or os.environ.get("SMTP_FROM") or "").strip()
+    if is_prod:
+        if not explicit or "@" not in explicit:
+            logger.error("EMAIL_FROM/SMTP_FROM is missing or invalid in production")
+            raise HTTPException(503, "Email delivery sender is not configured for production.")
+        bare = explicit.split("<")[-1].rstrip(">").strip().lower()
+        if bare in _UNSAFE_PLACEHOLDER_SENDERS:
+            logger.error("Unsafe placeholder sender address configured in production")
+            raise HTTPException(503, "Email delivery sender is not properly configured for production.")
+        return explicit
+    return explicit or "noreply@clockin.app"
+
+
+def _send_resend_with_retries(
+    *,
+    resend_key: str,
+    from_addr: str,
+    to_email: str,
+    subject: str,
+    body_text: str,
+    body_html: Optional[str],
+    idempotency_key: str,
+    max_retries: int = 2,
+) -> None:
+    """Synchronous bounded-retry Resend HTTPS POST (executed in threadpool by caller)."""
+    payload: dict[str, Any] = {
+        "from": from_addr,
+        "to": [to_email],
+        "subject": subject,
+        "text": body_text,
+    }
+    if body_html:
+        payload["html"] = body_html
+    headers = {
+        "Authorization": f"Bearer {resend_key}",
+        "Content-Type": "application/json",
+        "Idempotency-Key": idempotency_key,
+    }
+    last_exc: Optional[Exception] = None
+    for attempt in range(max_retries + 1):
+        try:
+            resp = requests.post(
+                "https://api.resend.com/emails",
+                headers=headers,
+                json=payload,
+                timeout=12,
+            )
+            if resp.status_code in (200, 201, 202):
+                return
+            if resp.status_code == 429 and attempt < max_retries:
+                retry_after = resp.headers.get("Retry-After")
+                try:
+                    delay = min(5.0, max(0.2, float(retry_after))) if retry_after else (0.5 * (2 ** attempt))
+                except (TypeError, ValueError):
+                    delay = 0.5 * (2 ** attempt)
+                time.sleep(delay)
+                last_exc = RuntimeError(f"Resend HTTP 429")
+                continue
+            if 500 <= resp.status_code < 600 and attempt < max_retries:
+                time.sleep(0.4 * (2 ** attempt))
+                last_exc = RuntimeError(f"Resend HTTP {resp.status_code}")
+                continue
+            raise RuntimeError(f"Resend HTTP {resp.status_code}")
+        except (requests.Timeout, requests.ConnectionError) as exc:
+            last_exc = exc
+            if attempt < max_retries:
+                time.sleep(0.4 * (2 ** attempt))
+                continue
+            raise
+    if last_exc:
+        raise last_exc
+
+
 async def _dispatch_institutional_email(
     oid: str,
     user_id: str,
@@ -117,30 +338,35 @@ async def _dispatch_institutional_email(
     kind: str,
     token_id: str,
     raw_secret_for_dev_outbox: str = "",
+    body_html: Optional[str] = None,
+    idempotency_key: Optional[str] = None,
 ) -> None:
     """
-    Deliver transactional email via HTTPS API (Resend, port 443 — compatible with Render Free & Paid)
-    or SMTP (TLS/SSL — requires paid Render tier where outbound SMTP ports are open).
+    Deliver transactional email via non-blocking HTTPS API (Resend, port 443) with bounded
+    retries and Idempotency-Key, or SMTP (TLS/SSL).
     In production, fails closed (HTTP 503) if unconfigured/failed and never persists plaintext secrets.
     """
     provider = (os.environ.get("EMAIL_PROVIDER") or "").strip().lower()
     resend_key = (os.environ.get("RESEND_API_KEY") or "").strip()
     smtp_host = (os.environ.get("SMTP_HOST") or "").strip()
-    from_addr = (os.environ.get("SMTP_FROM") or os.environ.get("EMAIL_FROM") or "noreply@clockin.app").strip()
-    is_prod = (os.environ.get("APP_ENV") or "development").strip().lower() == "production" or IS_PROD
+    is_prod = _is_production_env()
+    from_addr = _validate_sender_address(is_prod)
     delivered_via = "outbox_log"
+    idem_key = idempotency_key or f"clockin-auth-{kind}-{token_id}"
 
     use_resend = provider == "resend" or (bool(resend_key) and provider != "smtp")
     if use_resend and resend_key:
         try:
-            resp = requests.post(
-                "https://api.resend.com/emails",
-                headers={"Authorization": f"Bearer {resend_key}", "Content-Type": "application/json"},
-                json={"from": from_addr, "to": [to_email], "subject": subject, "text": body_text},
-                timeout=15,
+            await run_in_threadpool(
+                _send_resend_with_retries,
+                resend_key=resend_key,
+                from_addr=from_addr,
+                to_email=to_email,
+                subject=subject,
+                body_text=body_text,
+                body_html=body_html,
+                idempotency_key=idem_key,
             )
-            if resp.status_code not in (200, 201, 202):
-                raise RuntimeError(f"Resend HTTP {resp.status_code}: {resp.text[:200]}")
             delivered_via = "https_resend"
         except Exception as exc:
             logger.error("HTTPS Resend dispatch failed for %s: %s", _mask_email(to_email), type(exc).__name__)
@@ -154,28 +380,33 @@ async def _dispatch_institutional_email(
             delivered_via = "https_fallback_outbox"
     elif smtp_host:
         try:
-            msg = EmailMessage()
-            msg["Subject"] = subject
-            msg["From"] = from_addr
-            msg["To"] = to_email
-            msg.set_content(body_text)
-            port = int(os.environ.get("SMTP_PORT", "587"))
-            use_ssl = os.environ.get("SMTP_SSL", "false").strip().lower() == "true" or port == 465
-            use_tls = os.environ.get("SMTP_TLS", "true").strip().lower() == "true"
-            smtp_user = os.environ.get("SMTP_USER", "")
-            smtp_pass = os.environ.get("SMTP_PASS", "")
-            if use_ssl:
-                with smtplib.SMTP_SSL(smtp_host, port, timeout=15) as s:
-                    if smtp_user and smtp_pass:
-                        s.login(smtp_user, smtp_pass)
-                    s.send_message(msg)
-            else:
-                with smtplib.SMTP(smtp_host, port, timeout=15) as s:
-                    if use_tls:
-                        s.starttls()
-                    if smtp_user and smtp_pass:
-                        s.login(smtp_user, smtp_pass)
-                    s.send_message(msg)
+            def _send_smtp() -> None:
+                msg = EmailMessage()
+                msg["Subject"] = subject
+                msg["From"] = from_addr
+                msg["To"] = to_email
+                msg.set_content(body_text)
+                if body_html:
+                    msg.add_alternative(body_html, subtype="html")
+                port = int(os.environ.get("SMTP_PORT", "587"))
+                use_ssl = os.environ.get("SMTP_SSL", "false").strip().lower() == "true" or port == 465
+                use_tls = os.environ.get("SMTP_TLS", "true").strip().lower() == "true"
+                smtp_user = os.environ.get("SMTP_USER", "")
+                smtp_pass = os.environ.get("SMTP_PASS", "")
+                if use_ssl:
+                    with smtplib.SMTP_SSL(smtp_host, port, timeout=15) as s:
+                        if smtp_user and smtp_pass:
+                            s.login(smtp_user, smtp_pass)
+                        s.send_message(msg)
+                else:
+                    with smtplib.SMTP(smtp_host, port, timeout=15) as s:
+                        if use_tls:
+                            s.starttls()
+                        if smtp_user and smtp_pass:
+                            s.login(smtp_user, smtp_pass)
+                        s.send_message(msg)
+
+            await run_in_threadpool(_send_smtp)
             delivered_via = "smtp"
         except Exception as exc:
             logger.error("SMTP dispatch failed for %s: %s", _mask_email(to_email), type(exc).__name__)
@@ -245,13 +476,14 @@ async def build_synced_profile(user: dict) -> dict[str, Any]:
 
 
 class RegisterInitiateIn(BaseModel):
+    org_code: str = Field(..., min_length=2, max_length=40)
     employee_code: str = Field(..., min_length=2, max_length=40)
-    org_code: Optional[str] = Field(default=None, max_length=40)
+    is_resend: bool = False
 
 
 class RegisterCompleteIn(BaseModel):
+    org_code: str = Field(..., min_length=2, max_length=40)
     employee_code: str = Field(..., min_length=2, max_length=40)
-    org_code: Optional[str] = Field(default=None, max_length=40)
     verification_code: str = Field(..., min_length=6, max_length=128)
     password: str = Field(..., min_length=MIN_PASSWORD_LEN, max_length=128)
     confirm_password: str = Field(..., min_length=MIN_PASSWORD_LEN, max_length=128)
@@ -259,119 +491,180 @@ class RegisterCompleteIn(BaseModel):
 
 @router.post("/auth/register-employee/initiate")
 async def register_employee_initiate(body: RegisterInitiateIn, request: Request):
-    """Step 1: Verify Employee ID against HR master, check active org/status, and send verification OTP to HR-registered email."""
-    await _enforce_auth_rate_limit("register_init", body.employee_code, request)
-    user, org, ambiguous = await _resolve_employee_by_id(body.employee_code, body.org_code)
-    if ambiguous:
-        raise HTTPException(
-            409,
-            {"message": "Multiple organisations match this Employee ID. Please enter your Organisation Code.", "require_org_code": True},
-        )
-    if not user or not org:
-        raise HTTPException(404, VERIFY_ERROR_MSG)
-    if org.get("status") != "active" or org.get("active") is False:
-        raise HTTPException(403, VERIFY_ERROR_MSG)
+    """
+    Step 1 (Stage 5D.2): Organisation-aware employee verification initiation.
+    - Requires Organisation Code + Employee ID.
+    - Enforces 60-second atomic resend cooldown and 10-minute HMAC-SHA256 OTP validity.
+    - Always returns a uniform HTTP 200 generic response to prevent account, org, email, or status enumeration.
+    """
+    ident_key = f"{body.org_code.strip().upper()}:{body.employee_code.strip().upper()}"
+    await _enforce_auth_rate_limit("register_init", ident_key, request)
 
-    acc_status = _compute_account_status(user)
-    if acc_status in ("Suspended", "Deactivated"):
-        raise HTTPException(403, VERIFY_ERROR_MSG)
-    if acc_status == "Active":
-        raise HTTPException(
-            409,
-            {"message": "This employee account is already activated. Please use Login or Forgot Password.", "already_activated": True},
-        )
-    if not user.get("email"):
-        raise HTTPException(400, "No institutional email is registered for your Employee ID. Please contact your HR administrator.")
-
-    # Invalidate prior unused registration tokens for this user
-    await db.auth_tokens.update_many(
-        {"user_id": user["id"], "kind": "registration_verify", "used": False},
-        {"$set": {"used": True}},
+    user, org, _ = await _resolve_employee_by_id(body.employee_code, body.org_code)
+    eligible = (
+        user is not None
+        and org is not None
+        and org.get("status") == "active"
+        and org.get("active") is not False
+        and _compute_account_status(user) == "Pending Registration"
+        and bool(user.get("email"))
     )
-    raw_otp = f"{secrets.randbelow(1000000):06d}"
-    token_id = new_id()
-    now = now_utc()
-    expires_dt = now + timedelta(minutes=TOKEN_EXPIRY_MINUTES)
-    expires_at = expires_dt.isoformat()
-    await db.auth_tokens.insert_one({
-        "id": token_id,
-        "org_id": org["id"],
-        "user_id": user["id"],
-        "employee_code": user["employee_code"],
-        "kind": "registration_verify",
-        "token_hash": _hash_token(raw_otp),
-        "used": False,
-        "expires_at": expires_at,
-        "expires_at_dt": expires_dt,
-        "created_at": now.isoformat(),
-    })
 
-    await _dispatch_institutional_email(
-        oid=org["id"],
-        user_id=user["id"],
-        to_email=user["email"],
-        subject="Clock-In Account Verification Code",
-        body_text=f"Hello {user.get('name', 'Employee')},\n\nYour single-use Clock-In verification code is: {raw_otp}\nIt expires in {TOKEN_EXPIRY_MINUTES} minutes.\n\nIf you did not request this, please contact your HR administrator.",
-        kind="registration_verify",
-        token_id=token_id,
-        raw_secret_for_dev_outbox=raw_otp,
-    )
-    await record_audit(org["id"], user["id"], "employee_registration_initiated", "user", user["id"], after={"employee_code": user["employee_code"]})
+    if eligible:
+        now = now_utc()
+        acquired = await _acquire_otp_cooldown(org["id"], user["id"], "registration_verify", now)
+        if acquired:
+            token_id, raw_otp = await _issue_registration_otp(org["id"], user, now)
+            render_fn = render_resend_verification_email if body.is_resend else render_verification_email
+            subj, txt, htm = render_fn(
+                employee_name=user.get("name", "Employee"),
+                org_name=org.get("name", "your organisation"),
+                employee_code=user["employee_code"],
+                otp_code=raw_otp,
+                expiry_minutes=OTP_EXPIRY_MINUTES,
+            )
+            try:
+                await _dispatch_institutional_email(
+                    oid=org["id"],
+                    user_id=user["id"],
+                    to_email=user["email"],
+                    subject=subj,
+                    body_text=txt,
+                    body_html=htm,
+                    kind="registration_verify",
+                    token_id=token_id,
+                    raw_secret_for_dev_outbox=raw_otp,
+                )
+            except HTTPException:
+                # Sanitized internal diagnostic already logged; return uniform response to prevent enumeration
+                logger.warning("Registration OTP email delivery failed (error_code=EmailDeliveryUnavailable)")
+            await record_audit(
+                org["id"],
+                user["id"],
+                "employee_registration_initiated",
+                "user",
+                user["id"],
+                after={"employee_code": user["employee_code"], "resend": bool(body.is_resend)},
+            )
+        else:
+            logger.info("Registration OTP suppressed by 60s resend cooldown")
+
     return {
         "ok": True,
-        "message": f"A verification code has been sent to your registered institutional email ({_mask_email(user['email'])}). It expires in {TOKEN_EXPIRY_MINUTES} minutes.",
-        "masked_email": _mask_email(user["email"]),
-        "expires_in_minutes": TOKEN_EXPIRY_MINUTES,
+        "message": REGISTER_GENERIC_MSG,
+        "expires_in_minutes": OTP_EXPIRY_MINUTES,
+        "cooldown_seconds": OTP_RESEND_COOLDOWN_SECONDS,
     }
 
 
 @router.post("/auth/register-employee/complete")
 async def register_employee_complete(body: RegisterCompleteIn, request: Request):
-    """Step 2: Verify institutional email OTP, enforce 12+ char password, link auth to existing HR record & sync profile."""
-    await _enforce_auth_rate_limit("register_complete", body.employee_code, request)
+    """
+    Step 2 (Stage 5D.2): Verify 6-digit HMAC-SHA256 OTP (10-min expiry, max 5 attempts,
+    atomic single-use consumption), enforce 12+ char password, and activate HR employee record.
+    """
+    ident_key = f"{body.org_code.strip().upper()}:{body.employee_code.strip().upper()}"
+    await _enforce_auth_rate_limit("register_complete", ident_key, request)
     if body.password != body.confirm_password:
         raise HTTPException(400, "Password and Confirm Password do not match")
     if len(body.password) < MIN_PASSWORD_LEN:
         raise HTTPException(400, f"Password must be at least {MIN_PASSWORD_LEN} characters long")
 
-    user, org, ambiguous = await _resolve_employee_by_id(body.employee_code, body.org_code)
-    if ambiguous:
-        raise HTTPException(409, {"message": "Please enter your Organisation Code.", "require_org_code": True})
-    if not user or not org or org.get("status") != "active":
-        raise HTTPException(404, VERIFY_ERROR_MSG)
-    acc_status = _compute_account_status(user)
-    if acc_status in ("Suspended", "Deactivated"):
-        raise HTTPException(403, VERIFY_ERROR_MSG)
-    if acc_status == "Active":
-        raise HTTPException(409, "This employee account is already activated. Please use Login or Forgot Password.")
+    user, org, _ = await _resolve_employee_by_id(body.employee_code, body.org_code)
+    if (
+        not user
+        or not org
+        or org.get("status") != "active"
+        or org.get("active") is False
+        or _compute_account_status(user) != "Pending Registration"
+    ):
+        raise HTTPException(400, "Invalid or expired verification details. Please check your code or contact HR.")
 
-    tok_hash = _hash_token(body.verification_code.strip())
     now = now_utc()
     now_iso = now.isoformat()
+    active_tok = await db.auth_tokens.find_one(
+        {"user_id": user["id"], "org_id": org["id"], "kind": "registration_verify", "used": False},
+        NO_ID,
+    )
+    if not active_tok:
+        raise HTTPException(400, "Invalid or expired verification code. Please request a new code.")
+
+    # Enforce expiry independently of MongoDB TTL background thread
+    if datetime.fromisoformat(active_tok["expires_at"]) < now:
+        await db.auth_tokens.update_one(
+            {"id": active_tok["id"], "org_id": org["id"], "used": False},
+            {"$set": {"used": True, "invalidated_reason": "expired", "invalidated_at": now_iso}},
+        )
+        raise HTTPException(400, "Verification code has expired. Please request a new code.")
+
+    max_att = int(active_tok.get("max_attempts") or OTP_MAX_ATTEMPTS)
+    if int(active_tok.get("attempts") or 0) >= max_att:
+        await db.auth_tokens.update_one(
+            {"id": active_tok["id"], "org_id": org["id"], "used": False},
+            {"$set": {"used": True, "invalidated_reason": "max_attempts_exceeded", "invalidated_at": now_iso}},
+        )
+        raise HTTPException(400, "Verification code has been invalidated after too many incorrect attempts. Please request a new code.")
+
+    # Constant-time HMAC verification
+    if not _verify_otp_hash(body.verification_code.strip(), active_tok):
+        inc_doc = await db.auth_tokens.find_one_and_update(
+            {"id": active_tok["id"], "org_id": org["id"], "used": False},
+            {"$inc": {"attempts": 1}},
+            return_document=ReturnDocument.AFTER,
+            projection=NO_ID,
+        )
+        if inc_doc and int(inc_doc.get("attempts") or 0) >= max_att:
+            await db.auth_tokens.update_one(
+                {"id": active_tok["id"], "org_id": org["id"], "used": False},
+                {"$set": {"used": True, "invalidated_reason": "max_attempts_exceeded", "invalidated_at": now_iso}},
+            )
+            raise HTTPException(400, "Verification code has been invalidated after 5 incorrect attempts. Please request a new code.")
+        raise HTTPException(400, "Invalid or already used verification code")
+
     # Atomic single-use consumption prevents concurrent replay of the same OTP
-    tok_doc = await db.auth_tokens.find_one_and_update(
-        {"user_id": user["id"], "org_id": org["id"], "kind": "registration_verify", "token_hash": tok_hash, "used": False},
+    consumed = await db.auth_tokens.find_one_and_update(
+        {
+            "id": active_tok["id"],
+            "user_id": user["id"],
+            "org_id": org["id"],
+            "kind": "registration_verify",
+            "used": False,
+            "attempts": {"$lt": max_att},
+        },
         {"$set": {"used": True, "used_at": now_iso}},
         projection=NO_ID,
     )
-    if not tok_doc:
+    if not consumed:
         raise HTTPException(400, "Invalid or already used verification code")
-    if datetime.fromisoformat(tok_doc["expires_at"]) < now:
-        raise HTTPException(400, "Verification code has expired. Please request a new code.")
-    await db.users.update_one(
-        {"id": user["id"], "org_id": org["id"]},
-        {
-            "$set": {
-                "password_hash": hash_pw(body.password),
-                "account_status": "active",
-                "auth_activated": True,
-                "email_verified": True,
-                "activated_at": now_iso,
+
+    # Recoverable activation: if DB user update fails midway, roll back token consumption so employee can retry
+    try:
+        await db.users.update_one(
+            {"id": user["id"], "org_id": org["id"]},
+            {
+                "$set": {
+                    "password_hash": hash_pw(body.password),
+                    "account_status": "active",
+                    "auth_activated": True,
+                    "email_verified": True,
+                    "activated_at": now_iso,
+                },
+                "$inc": {"token_version": 1},
+                "$unset": {"activation_code": ""},
             },
-            "$inc": {"token_version": 1},
-            "$unset": {"activation_code": ""},
-        },
-    )
+        )
+    except Exception:
+        try:
+            check_u = await db.users.find_one({"id": user["id"], "org_id": org["id"]}, {"_id": 0, "auth_activated": 1})
+            if not check_u or not check_u.get("auth_activated"):
+                await db.auth_tokens.update_one(
+                    {"id": active_tok["id"], "org_id": org["id"]},
+                    {"$set": {"used": False}, "$unset": {"used_at": ""}},
+                )
+        except Exception:
+            pass
+        raise
+
     updated_user = await db.users.find_one({"id": user["id"], "org_id": org["id"]}, NO_ID)
     await record_audit(org["id"], user["id"], "employee_registration_completed", "user", user["id"], after={"employee_code": user["employee_code"], "account_status": "active"})
     token = make_token(updated_user)
@@ -397,7 +690,8 @@ async def get_synced_profile(user: dict = Depends(current_user)):
 
 
 class ForgotPasswordIn(BaseModel):
-    employee_code: str = Field(..., min_length=2, max_length=40)
+    email: Optional[EmailStr] = None
+    employee_code: Optional[str] = Field(default=None, min_length=2, max_length=40)
     org_code: Optional[str] = Field(default=None, max_length=40)
 
 
@@ -410,48 +704,66 @@ class ResetPasswordIn(BaseModel):
 @router.post("/auth/forgot-password")
 async def forgot_password(body: ForgotPasswordIn, request: Request):
     """
-    Resolve Employee ID -> HR-registered institutional email only (never accepts manual email).
-    Always returns a generic confirmation message to prevent employee-information disclosure.
+    Stage 5D.2: Supports institutional email OR (Organisation Code + Employee ID).
+    Sends reset link strictly to HR-registered institutional email and ALWAYS returns
+    a uniform generic response (never leaks account existence or cross-org collisions).
     """
-    await _enforce_auth_rate_limit("forgot_password", body.employee_code, request)
-    user, org, ambiguous = await _resolve_employee_by_id(body.employee_code, body.org_code)
-    if ambiguous:
-        return {"ok": True, "require_org_code": True, "message": "Please provide your Organisation Code to continue."}
+    ident = (str(body.email).strip().lower() if body.email else f"{(body.org_code or '').strip().upper()}:{(body.employee_code or '').strip().upper()}")
+    await _enforce_auth_rate_limit("forgot_password", ident or "empty", request)
 
-    if user and org and org.get("status") == "active" and _compute_account_status(user) == "Active" and user.get("email"):
+    user: Optional[dict] = None
+    org: Optional[dict] = None
+    if body.email:
+        user = await db.users.find_one({"email": str(body.email).strip().lower()}, NO_ID)
+        if user and user.get("org_id"):
+            org = await db.organisations.find_one({"id": user["org_id"]}, NO_ID)
+    elif body.employee_code and body.org_code and body.org_code.strip():
+        user, org, _ = await _resolve_employee_by_id(body.employee_code, body.org_code)
+
+    if user and org and org.get("status") == "active" and org.get("active") is not False and _compute_account_status(user) == "Active" and user.get("email"):
         await db.auth_tokens.update_many(
-            {"user_id": user["id"], "kind": "password_reset", "used": False},
-            {"$set": {"used": True}},
+            {"user_id": user["id"], "org_id": org["id"], "kind": "password_reset", "used": False},
+            {"$set": {"used": True, "invalidated_reason": "superseded"}},
         )
         raw_token = secrets.token_urlsafe(32)
         token_id = new_id()
         now = now_utc()
         expires_dt = now + timedelta(minutes=TOKEN_EXPIRY_MINUTES)
-        expires_at = expires_dt.isoformat()
         await db.auth_tokens.insert_one({
             "id": token_id,
             "org_id": org["id"],
             "user_id": user["id"],
-            "employee_code": user["employee_code"],
+            "employee_code": user.get("employee_code", ""),
             "kind": "password_reset",
             "token_hash": _hash_token(raw_token),
             "used": False,
-            "expires_at": expires_at,
+            "expires_at": expires_dt.isoformat(),
             "expires_at_dt": expires_dt,
             "created_at": now.isoformat(),
         })
         app_url = (os.environ.get("PUBLIC_APP_URL") or "https://clock-in-a4d85.web.app").rstrip("/")
         reset_link = f"{app_url}/reset-password?token={raw_token}"
-        await _dispatch_institutional_email(
-            oid=org["id"],
-            user_id=user["id"],
-            to_email=user["email"],
-            subject="Clock-In Password Reset Link (Expires in 15 Minutes)",
-            body_text=f"Hello {user.get('name', 'Employee')},\n\nUse this single-use link to reset your Clock-In password (valid for {TOKEN_EXPIRY_MINUTES} minutes):\n{reset_link}\n\nIf you did not request this, contact your HR administrator.",
-            kind="password_reset",
-            token_id=token_id,
-            raw_secret_for_dev_outbox=raw_token,
+        subj, txt, htm = render_password_reset_email(
+            employee_name=user.get("name", "Employee"),
+            org_name=org.get("name", "your organisation"),
+            reset_link=reset_link,
+            expiry_minutes=TOKEN_EXPIRY_MINUTES,
+            initiated_by_hr=False,
         )
+        try:
+            await _dispatch_institutional_email(
+                oid=org["id"],
+                user_id=user["id"],
+                to_email=user["email"],
+                subject=subj,
+                body_text=txt,
+                body_html=htm,
+                kind="password_reset",
+                token_id=token_id,
+                raw_secret_for_dev_outbox=raw_token,
+            )
+        except HTTPException:
+            logger.warning("Password reset email delivery failed (error_code=EmailDeliveryUnavailable)")
         await record_audit(org["id"], user["id"], "password_reset_requested", "user", user["id"])
 
     return {"ok": True, "message": FORGOT_GENERIC_MSG}
@@ -459,8 +771,9 @@ async def forgot_password(body: ForgotPasswordIn, request: Request):
 
 @router.post("/auth/reset-password")
 async def reset_password(body: ResetPasswordIn, request: Request):
-    """Consume single-use 15-min reset token, enforce 12+ char password, and revoke all prior sessions."""
-    await _enforce_auth_rate_limit("reset_password", body.token[:12], request)
+    """Consume single-use 15-min reset token, enforce 12+ char password, revoke sessions, and notify user."""
+    ip = get_client_ip(request)
+    await _enforce_auth_rate_limit("reset_password", f"ip_only:{ip}", request)
     if body.new_password != body.confirm_password:
         raise HTTPException(400, "New password and confirm password do not match")
     if len(body.new_password) < MIN_PASSWORD_LEN:
@@ -481,7 +794,14 @@ async def reset_password(body: ResetPasswordIn, request: Request):
         raise HTTPException(400, "This password reset link has expired. Please request a new reset link.")
 
     user = await db.users.find_one({"id": tok_doc["user_id"], "org_id": tok_doc["org_id"]}, NO_ID)
-    if not user or _compute_account_status(user) in ("Suspended", "Deactivated"):
+    org = await db.organisations.find_one({"id": tok_doc["org_id"]}, NO_ID)
+    if (
+        not user
+        or not org
+        or org.get("status") != "active"
+        or org.get("active") is False
+        or _compute_account_status(user) in ("Suspended", "Deactivated")
+    ):
         raise HTTPException(403, "Account is not eligible for password reset. Please contact HR.")
 
     await db.users.update_one(
@@ -492,6 +812,29 @@ async def reset_password(body: ResetPasswordIn, request: Request):
         },
     )
     await record_audit(tok_doc["org_id"], user["id"], "password_reset_completed", "user", user["id"])
+
+    # Send non-fatal security confirmation email (Template D)
+    if user.get("email"):
+        changed_ist = now.astimezone(IST).strftime("%d %b %Y, %I:%M %p IST")
+        subj, txt, htm = render_password_changed_email(
+            employee_name=user.get("name", "Employee"),
+            org_name=org.get("name", "your organisation"),
+            changed_at_ist=changed_ist,
+        )
+        try:
+            await _dispatch_institutional_email(
+                oid=tok_doc["org_id"],
+                user_id=user["id"],
+                to_email=user["email"],
+                subject=subj,
+                body_text=txt,
+                body_html=htm,
+                kind="password_changed_notice",
+                token_id=f"pwchg-{tok_doc['id']}",
+            )
+        except Exception:
+            logger.warning("Password-changed confirmation email failed (non-fatal)")
+
     return {"ok": True, "message": "Your password has been reset successfully. You may now log in with your Employee ID."}
 
 
@@ -573,19 +916,26 @@ async def hr_create_employee_master(
     await record_audit(oid, user["id"], "hr_create_employee_master", "user", doc["id"], after={"employee_code": code_u, "email": email_l, "account_status": "pending_registration"})
 
     if body.send_invite:
-        raw_otp = f"{secrets.randbelow(1000000):06d}"
-        token_id = new_id()
-        await db.auth_tokens.insert_one({
-            "id": token_id, "org_id": oid, "user_id": doc["id"], "employee_code": code_u,
-            "kind": "registration_verify", "token_hash": _hash_token(raw_otp), "used": False,
-            "expires_at": (now_utc() + timedelta(minutes=TOKEN_EXPIRY_MINUTES)).isoformat(),
-            "created_at": now_iso,
-        })
+        now_inv = now_utc()
+        org_doc = await db.organisations.find_one({"id": oid}, {"_id": 0, "name": 1}) or {}
+        token_id, raw_otp = await _issue_registration_otp(oid, doc, now_inv)
+        subj, txt, htm = render_verification_email(
+            employee_name=doc["name"],
+            org_name=org_doc.get("name", "your organisation"),
+            employee_code=code_u,
+            otp_code=raw_otp,
+            expiry_minutes=OTP_EXPIRY_MINUTES,
+        )
         await _dispatch_institutional_email(
-            oid=oid, user_id=doc["id"], to_email=email_l,
-            subject="Welcome to Clock-In — Activate Your Account",
-            body_text=f"Hello {doc['name']},\n\nYour HR administrator has registered your Employee ID ({code_u}).\nUse Register Employee in Clock-In with verification code: {raw_otp} (valid for {TOKEN_EXPIRY_MINUTES} minutes).",
-            kind="registration_verify", token_id=token_id, raw_secret_for_dev_outbox=raw_otp,
+            oid=oid,
+            user_id=doc["id"],
+            to_email=email_l,
+            subject=subj,
+            body_text=txt,
+            body_html=htm,
+            kind="registration_verify",
+            token_id=token_id,
+            raw_secret_for_dev_outbox=raw_otp,
         )
 
     out = public_user(doc, admin=True)
@@ -657,20 +1007,29 @@ async def hr_resend_activation(
     if not emp.get("email"):
         raise HTTPException(400, "Employee has no institutional email address")
 
-    await db.auth_tokens.update_many({"user_id": emp_id, "kind": "registration_verify", "used": False}, {"$set": {"used": True}})
-    raw_otp = f"{secrets.randbelow(1000000):06d}"
-    token_id = new_id()
-    await db.auth_tokens.insert_one({
-        "id": token_id, "org_id": oid, "user_id": emp_id, "employee_code": emp["employee_code"],
-        "kind": "registration_verify", "token_hash": _hash_token(raw_otp), "used": False,
-        "expires_at": (now_utc() + timedelta(minutes=TOKEN_EXPIRY_MINUTES)).isoformat(),
-        "created_at": now_utc().isoformat(),
-    })
+    now_rs = now_utc()
+    if not await _acquire_otp_cooldown(oid, emp_id, "registration_verify", now_rs):
+        raise HTTPException(429, f"Please wait {OTP_RESEND_COOLDOWN_SECONDS} seconds before resending another verification code.")
+
+    org_doc = await db.organisations.find_one({"id": oid}, {"_id": 0, "name": 1}) or {}
+    token_id, raw_otp = await _issue_registration_otp(oid, emp, now_rs)
+    subj, txt, htm = render_resend_verification_email(
+        employee_name=emp["name"],
+        org_name=org_doc.get("name", "your organisation"),
+        employee_code=emp["employee_code"],
+        otp_code=raw_otp,
+        expiry_minutes=OTP_EXPIRY_MINUTES,
+    )
     await _dispatch_institutional_email(
-        oid=oid, user_id=emp_id, to_email=emp["email"],
-        subject="Clock-In Account Activation Invitation (Resent)",
-        body_text=f"Hello {emp['name']},\n\nYour HR administrator resent your Clock-In verification code: {raw_otp} (valid for {TOKEN_EXPIRY_MINUTES} minutes).",
-        kind="registration_verify", token_id=token_id, raw_secret_for_dev_outbox=raw_otp,
+        oid=oid,
+        user_id=emp_id,
+        to_email=emp["email"],
+        subject=subj,
+        body_text=txt,
+        body_html=htm,
+        kind="registration_verify",
+        token_id=token_id,
+        raw_secret_for_dev_outbox=raw_otp,
     )
     await record_audit(oid, user["id"], "hr_resend_activation", "user", emp_id)
     return {"ok": True, "message": f"Activation invitation resent to {_mask_email(emp['email'])}"}
@@ -701,13 +1060,26 @@ async def hr_initiate_password_reset(
         "expires_at_dt": expires_dt,
         "created_at": now.isoformat(),
     })
+    org_doc = await db.organisations.find_one({"id": oid}, {"_id": 0, "name": 1}) or {}
     app_url = (os.environ.get("PUBLIC_APP_URL") or "https://clock-in-a4d85.web.app").rstrip("/")
     reset_link = f"{app_url}/reset-password?token={raw_token}"
+    subj, txt, htm = render_password_reset_email(
+        employee_name=emp["name"],
+        org_name=org_doc.get("name", "your organisation"),
+        reset_link=reset_link,
+        expiry_minutes=TOKEN_EXPIRY_MINUTES,
+        initiated_by_hr=True,
+    )
     await _dispatch_institutional_email(
-        oid=oid, user_id=emp_id, to_email=emp["email"],
-        subject="Clock-In Password Reset Initiated by HR",
-        body_text=f"Hello {emp['name']},\n\nYour HR administrator initiated a password reset for your Clock-In account.\nUse this single-use link within {TOKEN_EXPIRY_MINUTES} minutes:\n{reset_link}",
-        kind="password_reset", token_id=token_id, raw_secret_for_dev_outbox=raw_token,
+        oid=oid,
+        user_id=emp_id,
+        to_email=emp["email"],
+        subject=subj,
+        body_text=txt,
+        body_html=htm,
+        kind="password_reset",
+        token_id=token_id,
+        raw_secret_for_dev_outbox=raw_token,
     )
     await record_audit(oid, user["id"], "hr_initiate_password_reset", "user", emp_id)
     return {"ok": True, "message": f"Secure password reset link sent to {_mask_email(emp['email'])}"}
