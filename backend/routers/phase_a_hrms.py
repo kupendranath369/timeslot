@@ -549,8 +549,12 @@ async def create_helpdesk_ticket(body: TicketCreateIn, user: dict = Depends(curr
     tkt_no = f"TKT-{now.strftime('%Y%m')}-{cnt + 1:04d}"
     is_conf = body.category == "confidential_grievance"
 
+    tkt_id = new_id()
+    if body.attachment_url:
+        from storage import claim_internal_file_reference
+        await claim_internal_file_reference(db, oid, body.attachment_url, ref_kind="helpdesk_attachment", ref_id=tkt_id, require_db_record=False)
     doc = {
-        "id": new_id(),
+        "id": tkt_id,
         "org_id": oid,
         "ticket_number": tkt_no,
         "category": body.category,
@@ -573,7 +577,13 @@ async def create_helpdesk_ticket(body: TicketCreateIn, user: dict = Depends(curr
         "created_at": now.isoformat(),
         "updated_at": now.isoformat(),
     }
-    await db.helpdesk_tickets.insert_one(dict(doc))
+    try:
+        await db.helpdesk_tickets.insert_one(dict(doc))
+    except Exception:
+        if body.attachment_url:
+            from storage import release_internal_file_reference
+            await release_internal_file_reference(db, oid, body.attachment_url, ref_kind="helpdesk_attachment", ref_id=tkt_id)
+        raise
     await record_audit(oid, user["id"], "helpdesk_ticket_create", "helpdesk_ticket", doc["id"], after={"ticket_number": tkt_no, "category": body.category, "is_confidential": is_conf})
     return doc
 
@@ -649,12 +659,22 @@ async def comment_helpdesk_ticket(ticket_id: str, body: TicketCommentIn, user: d
         raise HTTPException(404, "Ticket not found")
     if not _can_view_ticket(user, tkt):
         raise HTTPException(403, "You are not authorised to reply to this ticket")
+    msg_id = new_id()
+    if body.attachment_url:
+        from storage import claim_internal_file_reference
+        await claim_internal_file_reference(db, oid, body.attachment_url, ref_kind="helpdesk_attachment", ref_id=msg_id, require_db_record=False)
     ts = now_utc().isoformat()
     msg = {
-        "id": new_id(), "author_id": user["id"], "author_name": user["name"], "author_role": user["role"],
+        "id": msg_id, "author_id": user["id"], "author_name": user["name"], "author_role": user["role"],
         "message": body.message.strip(), "attachment_url": body.attachment_url, "at": ts,
     }
-    await db.helpdesk_tickets.update_one({"id": ticket_id, "org_id": oid}, {"$push": {"comments": msg}, "$set": {"updated_at": ts}})
+    try:
+        await db.helpdesk_tickets.update_one({"id": ticket_id, "org_id": oid}, {"$push": {"comments": msg}, "$set": {"updated_at": ts}})
+    except Exception:
+        if body.attachment_url:
+            from storage import release_internal_file_reference
+            await release_internal_file_reference(db, oid, body.attachment_url, ref_kind="helpdesk_attachment", ref_id=msg_id)
+        raise
     return {"ok": True, "comment": msg}
 
 
@@ -790,10 +810,14 @@ async def create_task(body: TaskCreateIn, user: dict = Depends(current_user)):
     if len(emps) != len(set(assignee_ids)):
         raise HTTPException(404, "One or more assignees were not found in your organisation")
 
+    task_id = new_id()
+    if body.attachment_url:
+        from storage import claim_internal_file_reference
+        await claim_internal_file_reference(db, oid, body.attachment_url, ref_kind="task_attachment", ref_id=task_id, require_db_record=False)
     ts = now_utc().isoformat()
     subtasks = [{"id": new_id()[:8], "title": s.title.strip(), "done": bool(s.done)} for s in body.subtasks]
     doc = {
-        "id": new_id(),
+        "id": task_id,
         "org_id": oid,
         "title": body.title.strip(),
         "description": body.description.strip(),
@@ -817,7 +841,13 @@ async def create_task(body: TaskCreateIn, user: dict = Depends(current_user)):
         "created_at": ts,
         "updated_at": ts,
     }
-    await db.tasks.insert_one(dict(doc))
+    try:
+        await db.tasks.insert_one(dict(doc))
+    except Exception:
+        if body.attachment_url:
+            from storage import release_internal_file_reference
+            await release_internal_file_reference(db, oid, body.attachment_url, ref_kind="task_attachment", ref_id=task_id)
+        raise
     for e in emps:
         if e["id"] != user["id"]:
             await create_notification(oid, e["id"], f"New Task Assigned: {doc['title']}", f"Due {doc['deadline']} · Priority: {doc['priority']}", kind="task_assigned", ref_id=doc["id"])

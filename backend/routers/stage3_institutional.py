@@ -912,8 +912,14 @@ async def update_approval_workflows(
 @router.post("/requests/extended")
 async def create_extended_request(body: ExtendedRequestIn, user: dict = Depends(current_user)):
     oid = org_id_of(user)
+    req_id = new_id()
+    det = body.details if isinstance(body.details, dict) else {}
+    att_ref = det.get("attachment_url") or det.get("document_url")
+    if att_ref:
+        from storage import claim_internal_file_reference, release_internal_file_reference
+        await claim_internal_file_reference(db, oid, att_ref, ref_kind="extended_request_attachment", ref_id=req_id, require_db_record=False)
     doc = {
-        "id": new_id(),
+        "id": req_id,
         "org_id": oid,
         "request_type": body.request_type,
         "user_id": user["id"],
@@ -921,11 +927,18 @@ async def create_extended_request(body: ExtendedRequestIn, user: dict = Depends(
         "department": user.get("department"),
         "target_date": body.target_date,
         "details": body.details,
+        "attachment_url": att_ref,
         "reason": body.reason,
         "status": "pending",
         "created_at": now_utc().isoformat(),
     }
-    await db.extended_requests.insert_one(dict(doc))
+    try:
+        await db.extended_requests.insert_one(dict(doc))
+    except Exception:
+        if att_ref:
+            if not await db.extended_requests.find_one({"id": req_id, "org_id": oid}, {"_id": 0, "id": 1}):
+                await release_internal_file_reference(db, oid, att_ref, ref_kind="extended_request_attachment", ref_id=req_id)
+        raise
     await record_audit(oid, user["id"], f"create_{body.request_type}", "extended_request", doc["id"], after=doc)
     return doc
 

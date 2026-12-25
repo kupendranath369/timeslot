@@ -951,7 +951,15 @@ async def record_unified_punch(
             "timezone": policy.get("timezone", "Asia/Kolkata"),
         }
 
+        claimed_selfie_ref_id: Optional[str] = None
         if resolved_action == "in":
+            att_record_id = rec["id"] if rec else new_id()
+            if selfie_path:
+                from storage import claim_internal_file_reference
+                await claim_internal_file_reference(
+                    db, oid, selfie_path, ref_kind="attendance_selfie", ref_id=att_record_id, owner_id=user["id"], mark_purpose="attendance_selfie", require_db_record=False
+                )
+                claimed_selfie_ref_id = att_record_id
             sess = {
                 "in": effective_utc.isoformat(),
                 "out": None,
@@ -983,7 +991,7 @@ async def record_unified_punch(
 
             if not rec:
                 rec = {
-                    "id": new_id(),
+                    "id": att_record_id,
                     "org_id": oid,
                     "user_id": user["id"],
                     "date": biz_date,
@@ -1170,6 +1178,58 @@ async def record_unified_punch(
                 punch_req_doc=punch_req_doc,
             )
         except (DuplicateKeyError, PyMongoError) as exc:
+            def _record_references_selfie(att_doc: Optional[dict], candidate_path: Optional[str]) -> bool:
+                if not att_doc or not candidate_path:
+                    return False
+                from storage import extract_internal_storage_key
+
+                def _norm_key(val: Optional[str]) -> Optional[str]:
+                    if not val or not isinstance(val, str):
+                        return None
+                    try:
+                        return extract_internal_storage_key(val) or val.strip()
+                    except HTTPException:
+                        return val.strip()
+
+                target_key = _norm_key(candidate_path)
+                if not target_key:
+                    return False
+                if _norm_key(att_doc.get("selfie_path")) == target_key:
+                    return True
+                for s_item in (att_doc.get("sessions") or []):
+                    if isinstance(s_item, dict) and _norm_key(s_item.get("selfie_path")) == target_key:
+                        return True
+                return False
+
+            async def _reconcile_selfie_claim_for_winner(winner_rec: dict) -> None:
+                if not (claimed_selfie_ref_id and selfie_path):
+                    return
+                from storage import claim_internal_file_reference, release_internal_file_reference
+
+                winner_id = winner_rec.get("id")
+                if _record_references_selfie(winner_rec, selfie_path):
+                    # Ensure winner's record ID pins this active selfie before releasing any temporary claim ID
+                    if winner_id and winner_id != claimed_selfie_ref_id:
+                        await claim_internal_file_reference(
+                            db,
+                            oid,
+                            selfie_path,
+                            ref_kind="attendance_selfie",
+                            ref_id=winner_id,
+                            owner_id=user["id"],
+                            mark_purpose="attendance_selfie",
+                            require_db_record=False,
+                        )
+                        await release_internal_file_reference(
+                            db, oid, selfie_path, ref_kind="attendance_selfie", ref_id=claimed_selfie_ref_id
+                        )
+                    # If winner_id == claimed_selfie_ref_id, retain the existing valid claim untouched.
+                else:
+                    # Winner record uses a different selfie (or no selfie): safely release our unused temp claim.
+                    await release_internal_file_reference(
+                        db, oid, selfie_path, ref_kind="attendance_selfie", ref_id=claimed_selfie_ref_id
+                    )
+
             # Handle concurrent identical request_id races across workers cleanly:
             # if a peer worker won the transaction for the same (org_id, request_id, user_id),
             # return the winning committed record as an idempotent replay.
@@ -1178,6 +1238,7 @@ async def record_unified_punch(
                 if prev and prev.get("user_id") == user["id"] and prev.get("record_id"):
                     existing_rec = await db.attendance.find_one({"id": prev["record_id"], "org_id": oid}, NO_ID)
                     if existing_rec:
+                        await _reconcile_selfie_claim_for_winner(existing_rec)
                         return {
                             "action": prev.get("action") or resolved_action,
                             "record": existing_rec,
@@ -1188,8 +1249,11 @@ async def record_unified_punch(
                             "risk_flags": existing_rec.get("risk_flags") or [],
                             "idempotent_replay": True,
                         }
+                # Always run incomplete-punch recovery regardless of whether a selfie was supplied.
+                # If recovery raises an exception, treat outcome as ambiguous and DO NOT release the selfie claim.
                 recovered_rec = await _recover_incomplete_punch(oid, user["id"], dedup_key)
                 if recovered_rec:
+                    await _reconcile_selfie_claim_for_winner(recovered_rec)
                     return {
                         "action": recovered_rec.get("last_request_action") or resolved_action,
                         "record": recovered_rec,
@@ -1200,6 +1264,23 @@ async def record_unified_punch(
                         "risk_flags": recovered_rec.get("risk_flags") or [],
                         "idempotent_replay": True,
                     }
+
+            # No winner/recovered record returned. Release temporary selfie claim ONLY if DB confirms
+            # `claimed_selfie_ref_id` does not persist an active reference to `selfie_path` (fail-safe on DB error).
+            if claimed_selfie_ref_id and selfie_path:
+                try:
+                    persisted = await db.attendance.find_one(
+                        {"id": claimed_selfie_ref_id, "org_id": oid}, NO_ID
+                    )
+                    if not _record_references_selfie(persisted, selfie_path):
+                        from storage import release_internal_file_reference
+                        await release_internal_file_reference(
+                            db, oid, selfie_path, ref_kind="attendance_selfie", ref_id=claimed_selfie_ref_id
+                        )
+                except Exception:
+                    # Ambiguous DB state: preserve selfie pin rather than risking accidental deletion.
+                    pass
+
             if isinstance(exc, DuplicateKeyError):
                 raise HTTPException(409, "Simultaneous duplicate attendance record detected")
             raise

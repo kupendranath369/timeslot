@@ -382,6 +382,10 @@ async def _legacy_smart_punch_unused(body: SmartPunchIn, user: dict):
     elif body.method == "selfie":
         if not body.selfie_url:
             raise HTTPException(400, "Selfie photo is required for selfie attendance")
+        from storage import claim_internal_file_reference
+        await claim_internal_file_reference(
+            db, oid, body.selfie_url, ref_kind="attendance_selfie", owner_id=user["id"], mark_purpose="attendance_selfie", require_db_record=False
+        )
     elif body.method == "face_verification":
         if not body.face_verification_id:
             raise HTTPException(400, "Complete face verification first or use an alternative method")
@@ -747,8 +751,14 @@ async def sync_offline_attendance(body: OfflineSyncBatchIn, user: dict = Depends
         if item.accuracy_m is not None and item.accuracy_m > float(policy.get("max_gps_accuracy_m", 150)):
             flags.append("low_gps_accuracy")
 
+        off_id = new_id()
+        if item.evidence_url:
+            from storage import claim_internal_file_reference, release_internal_file_reference
+            await claim_internal_file_reference(
+                db, oid, item.evidence_url, ref_kind="attendance_selfie", ref_id=off_id, owner_id=user["id"], mark_purpose="attendance_selfie", require_db_record=False
+            )
         doc = {
-            "id": new_id(),
+            "id": off_id,
             "org_id": oid,
             "user_id": user["id"],
             "request_id": item.request_id,
@@ -765,7 +775,13 @@ async def sync_offline_attendance(body: OfflineSyncBatchIn, user: dict = Depends
             "status": "pending_verification",
             "date": dev_dt.astimezone(IST).date().isoformat(),
         }
-        await db.offline_attendance.insert_one(dict(doc))
+        try:
+            await db.offline_attendance.insert_one(dict(doc))
+        except Exception:
+            if item.evidence_url:
+                if not await db.offline_attendance.find_one({"id": off_id, "org_id": oid}, {"_id": 0, "id": 1}):
+                    await release_internal_file_reference(db, oid, item.evidence_url, ref_kind="attendance_selfie", ref_id=off_id)
+            raise
         results.append({"request_id": item.request_id, "id": doc["id"], "status": "pending_verification", "flags": flags})
 
     return {"synced": len(results), "results": results}

@@ -68,7 +68,19 @@ from services.attendance_service import (
     is_weekly_off_date,
     record_unified_punch,
 )
-from storage import build_org_key, get_storage, read_bounded_upload, validate_file_signature, validate_safe_key
+from storage import (
+    build_org_key,
+    claim_internal_file_reference,
+    classify_storage_delete_error,
+    get_storage,
+    is_definitive_db_write_failure,
+    is_file_referenced_in_collections,
+    read_bounded_upload,
+    reconcile_file_deletion_state,
+    release_internal_file_reference,
+    validate_file_signature,
+    validate_safe_key,
+)
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / ".env")
@@ -151,6 +163,7 @@ INDEXES: dict[str, list[IndexModel]] = {
     "shifts": [IndexModel([("org_id", ASCENDING), ("name", ASCENDING)], name="org_name")],
     "settings": [IndexModel([("org_id", ASCENDING), ("id", ASCENDING)], name="org_setting_id")],
     "files": [IndexModel([("storage_path", ASCENDING)], name="storage_path", unique=True), IndexModel([("org_id", ASCENDING), ("owner_id", ASCENDING)], name="org_owner")],
+    "privacy_purge_locks": [IndexModel([("expires_at", ASCENDING)], name="expires_at")],
     "rosters": [IndexModel([("org_id", ASCENDING), ("scope", ASCENDING), ("effective_from", DESCENDING)], name="org_scope_eff")],
     "biometric_devices": [IndexModel([("org_id", ASCENDING), ("id", ASCENDING)], name="org_dev_id", unique=True)],
     "biometric_mappings": [IndexModel([("org_id", ASCENDING), ("device_id", ASCENDING), ("device_employee_code", ASCENDING)], name="org_dev_emp", unique=True)],
@@ -454,6 +467,7 @@ class AnnouncementIn(BaseModel):
     title: str = Field(..., min_length=3, max_length=120)
     body: str = Field(..., min_length=3, max_length=1000)
     tag: str = Field("General", max_length=30)
+    attachment_url: Optional[str] = Field(None, max_length=500)
 
 
 class EmployeeIn(BaseModel):
@@ -1125,25 +1139,76 @@ async def documents(user: dict = Depends(current_user)):
 
 
 @api.post("/upload")
-async def upload(file: UploadFile = File(...), user: dict = Depends(current_user)):
+async def upload(
+    file: UploadFile = File(...),
+    purpose: Optional[str] = Query(default=None, max_length=64),
+    user: dict = Depends(current_user),
+):
     oid = org_id_of(user)
     data = await read_bounded_upload(file, 8 * 1024 * 1024)
     verified_ct = validate_file_signature(data, file.content_type or "image/jpeg")
-    key, ctype = build_org_key(oid, "receipts", user["id"], verified_ct)
+    norm_purpose = (purpose or "").strip().lower() or None
+    category = "selfies" if norm_purpose == "attendance_selfie" else "receipts"
+    key, ctype = build_org_key(oid, category, user["id"], verified_ct)
     store = get_storage()
     result = await run_in_threadpool(store.put_bytes, key, data, ctype)
-    await db.files.insert_one({
+    file_doc = {
         "id": new_id(),
         "org_id": oid,
         "storage_path": result["path"],
         "storage_backend": result.get("backend", "local"),
         "owner_id": user["id"],
         "content_type": ctype,
+        "purpose": norm_purpose,
+        "ref_kinds": [norm_purpose] if norm_purpose else [],
+        "active_refs": [],
+        "active_ref_count": 0,
+        "purge_state": None,
+        "purge_quarantine_token": None,
         "original_filename": Path(file.filename or "upload").name[:120],
         "size": len(data),
         "is_deleted": False,
         "created_at": now_utc().isoformat(),
-    })
+    }
+    try:
+        await db.files.insert_one(file_doc)
+    except Exception as insert_exc:
+        # Stage 5C.2C.5D (R-2): Distinguish definitive DB write failures from ambiguous
+        # network/timeout/failover errors. Never perform compensating physical deletion
+        # solely because an immediate confirmation read returns None after an ambiguous write.
+        if not is_definitive_db_write_failure(insert_exc):
+            try:
+                existing = await db.files.find_one({"org_id": oid, "storage_path": result["path"]}, NO_ID)
+            except Exception:
+                existing = None
+            if existing is not None:
+                return {"path": existing["storage_path"]}
+            logging.getLogger("clockin.storage").warning(
+                "Ambiguous upload metadata write (error_code=UploadMetadataAmbiguous, exc_type=%s); preserving storage object",
+                type(insert_exc).__name__,
+            )
+            raise insert_exc
+
+        try:
+            existing = await db.files.find_one({"org_id": oid, "storage_path": result["path"]}, NO_ID)
+        except Exception:
+            # Database unavailable during confirmation: preserve uploaded object (never blindly delete).
+            logging.getLogger("clockin.storage").warning(
+                "Upload metadata confirmation unavailable (error_code=UploadMetadataAmbiguous); preserving storage object"
+            )
+            raise insert_exc
+        if existing is not None:
+            # Write actually committed despite error: preserve object and return path.
+            return {"path": existing["storage_path"]}
+        # Definitive metadata write failure confirmed absent & unreferenced -> safe compensating delete.
+        try:
+            if not await is_file_referenced_in_collections(db, oid, result["path"]):
+                await run_in_threadpool(store.delete, result["path"])
+        except Exception:
+            logging.getLogger("clockin.storage").warning(
+                "Compensating delete for unpersisted upload object failed (error_code=OrphanCleanupFailed)"
+            )
+        raise insert_exc
     return {"path": result["path"]}
 
 
@@ -1165,16 +1230,130 @@ async def download(path: str, request: Request):
 
 @api.delete("/files/{path:path}")
 async def delete_uploaded_file(path: str, user: dict = Depends(current_user)):
+    """
+    Stage 5C.2C.5B Issue B: Hardened manual file deletion with:
+    - Org isolation (404 cross-org) and owner / HR / org_admin authorization (403).
+    - Atomic quarantine gate blocking concurrent reference claims and rejecting active `active_refs` (409).
+    - Post-quarantine cross-collection legacy reference validation with atomic restore on conflict (409).
+    - CR-1 durable state transitions (`quarantined` -> `delete_attempted` -> `deleted_confirmed` / `uncertain_r2_state`)
+      and idempotent recovery on repeated requests.
+    """
     validate_safe_key(path)
-    rec = await db.files.find_one(org_filter(user, {"storage_path": path, "is_deleted": False}), NO_ID)
+    oid = org_id_of(user)
+    rec = await db.files.find_one({"org_id": oid, "storage_path": path}, NO_ID)
     if not rec:
         raise HTTPException(404, "File not found")
     if rec["owner_id"] != user["id"] and user["role"] not in ("hr_admin", "org_admin"):
         raise HTTPException(403, "You cannot delete this file")
+
+    now_dt = now_utc()
+    now_iso = now_dt.isoformat()
+    ttl_seconds = 600
+    exp_iso = (now_dt + timedelta(seconds=ttl_seconds)).isoformat()
     store = get_storage()
-    await run_in_threadpool(store.delete, path)
-    await db.files.update_one(org_filter(user, {"storage_path": path}), {"$set": {"is_deleted": True, "deleted_at": now_utc().isoformat()}})
-    return {"ok": True}
+
+    # 1. Idempotent return if already confirmed deleted
+    p_state = rec.get("purge_state")
+    if p_state == "deleted_confirmed" or (rec.get("is_deleted") and not p_state and not rec.get("purge_quarantine_token")):
+        return {"ok": True, "already_deleted": True}
+
+    # 2. Handle active vs stale/uncertain quarantine states safely before attempting a new delete
+    if p_state in ("quarantined", "delete_attempted", "uncertain_r2_state") or rec.get("purge_quarantine_token"):
+        q_exp = str(rec.get("purge_quarantine_expires_at") or "")
+        is_stale = (not q_exp) or (q_exp <= now_iso)
+        if not is_stale and p_state != "uncertain_r2_state":
+            raise HTTPException(409, "File deletion is already in progress")
+        reconciled = await reconcile_file_deletion_state(db, oid, rec, store, now_dt=now_dt, ttl_seconds=ttl_seconds)
+        if reconciled == "deleted_confirmed":
+            return {"ok": True, "recovered": True}
+        if reconciled == "kept_uncertain":
+            raise HTTPException(503, "Storage deletion status could not be confirmed; file remains quarantined for recovery")
+        # If reconciled == "restored", proceed to fresh atomic quarantine + reference checks below.
+
+    # 3. Atomic quarantine gate: requires `is_deleted: False`, no active quarantine/state, AND empty `active_refs`
+    del_token = new_id()
+    q_doc = await db.files.find_one_and_update(
+        {
+            "org_id": oid,
+            "storage_path": path,
+            "is_deleted": False,
+            "$and": [
+                {"$or": [{"purge_quarantine_token": {"$exists": False}}, {"purge_quarantine_token": None}]},
+                {"$or": [{"purge_state": {"$exists": False}}, {"purge_state": None}]},
+                {"$or": [{"active_refs": {"$exists": False}}, {"active_refs": []}, {"active_refs": None}]},
+            ],
+        },
+        {
+            "$set": {
+                "is_deleted": True,
+                "deleted_at": now_iso,
+                "deleted_reason": "manual_delete",
+                "purge_state": "quarantined",
+                "purge_quarantine_token": del_token,
+                "purge_quarantined_at": now_iso,
+                "purge_quarantine_expires_at": exp_iso,
+            }
+        },
+    )
+    if q_doc is None:
+        latest = await db.files.find_one({"org_id": oid, "storage_path": path}, NO_ID)
+        if latest and (latest.get("purge_state") == "deleted_confirmed" or (latest.get("is_deleted") and not latest.get("purge_state"))):
+            return {"ok": True, "already_deleted": True}
+        if latest and (latest.get("active_refs") or []):
+            raise HTTPException(409, "File is actively referenced and cannot be deleted")
+        raise HTTPException(409, "File is actively referenced or deletion is already in progress")
+
+    # 4. Post-quarantine cross-collection legacy & active reference validation
+    if await is_file_referenced_in_collections(db, oid, path):
+        # Safe to restore availability because physical delete has NOT been attempted yet
+        await db.files.update_one(
+            {"org_id": oid, "storage_path": path, "purge_quarantine_token": del_token, "purge_state": "quarantined"},
+            {
+                "$set": {"is_deleted": False},
+                "$unset": {
+                    "deleted_at": "",
+                    "deleted_reason": "",
+                    "purge_quarantine_token": "",
+                    "purge_quarantined_at": "",
+                    "purge_quarantine_expires_at": "",
+                    "purge_state": "",
+                },
+            },
+        )
+        raise HTTPException(409, "File is actively referenced by an attendance or HRMS record and cannot be deleted")
+
+    # 5. CR-1 State 2: Persist `delete_attempted` BEFORE calling physical storage delete
+    da_res = await db.files.update_one(
+        {"org_id": oid, "storage_path": path, "purge_quarantine_token": del_token, "purge_state": "quarantined"},
+        {"$set": {"purge_state": "delete_attempted", "delete_attempted_at": now_utc().isoformat()}},
+    )
+    if da_res.matched_count != 1:
+        raise HTTPException(409, "File deletion state changed concurrently; please retry")
+
+    # 6. Physical storage deletion with SF-1 structured error classification
+    try:
+        deleted = await run_in_threadpool(store.delete, path)
+        outcome = "deleted" if deleted is not False else "already_missing"
+    except Exception as exc:
+        outcome = classify_storage_delete_error(exc)
+
+    if outcome == "failed":
+        # CR-1 State 4: NEVER restore availability after an uncertain/failed physical delete attempt!
+        await db.files.update_one(
+            {"org_id": oid, "storage_path": path, "purge_quarantine_token": del_token},
+            {"$set": {"is_deleted": True, "purge_state": "uncertain_r2_state", "purge_quarantine_expires_at": exp_iso}},
+        )
+        raise HTTPException(503, "Storage deletion could not be confirmed; file remains quarantined for recovery")
+
+    # CR-1 State 3: Finalize `deleted_confirmed`
+    await db.files.update_one(
+        {"org_id": oid, "storage_path": path, "purge_quarantine_token": del_token},
+        {
+            "$set": {"is_deleted": True, "purge_state": "deleted_confirmed", "r2_deleted_confirmed": True},
+            "$unset": {"purge_quarantine_token": "", "purge_quarantine_expires_at": ""},
+        },
+    )
+    return {"ok": True, "status": outcome}
 
 
 # ---------------------------------------------------------------- claims
@@ -1186,11 +1365,18 @@ async def create_claim(body: ClaimIn, user: dict = Depends(current_user)):
     d = parse_date(body.date)
     if d > today_ist():
         raise HTTPException(400, "Expense date can't be in the future")
-    if body.receipt_path and not await db.files.find_one(org_filter(user, {"storage_path": body.receipt_path, "owner_id": user["id"]})):
-        raise HTTPException(400, "Receipt not found, please upload again")
-    doc = {"id": new_id(), "org_id": oid, "user_id": user["id"], **body.model_dump(), "status": "pending", "approver_id": await approver_for(user),
+    claim_id = new_id()
+    if body.receipt_path:
+        await claim_internal_file_reference(db, oid, body.receipt_path, ref_kind="expense_receipt", ref_id=claim_id, owner_id=user["id"])
+    doc = {"id": claim_id, "org_id": oid, "user_id": user["id"], **body.model_dump(), "status": "pending", "approver_id": await approver_for(user),
            "comment": "", "created_at": now_utc().isoformat(), "timeline": [{"status": "pending", "at": now_utc().isoformat()}]}
-    await db.claims.insert_one(dict(doc))
+    try:
+        await db.claims.insert_one(dict(doc))
+    except Exception:
+        if body.receipt_path:
+            if not await db.claims.find_one({"id": claim_id, "org_id": oid}, {"_id": 0, "id": 1}):
+                await release_internal_file_reference(db, oid, body.receipt_path, ref_kind="expense_receipt", ref_id=claim_id)
+        raise
     return {k: v for k, v in doc.items() if k != "_id"}
 
 
@@ -1458,8 +1644,20 @@ async def list_announcements(user: dict = Depends(current_user)):
 
 @api.post("/announcements")
 async def post_announcement(body: AnnouncementIn, user: dict = Depends(require_roles("hr_admin", "org_admin", "principal"))):
-    doc = {"id": new_id(), "org_id": org_id_of(user), **body.model_dump(), "posted_by": user["name"], "created_at": now_utc().isoformat()}
-    await db.announcements.insert_one(dict(doc))
+    oid = org_id_of(user)
+    ann_id = new_id()
+    dumped = body.model_dump()
+    att_url = dumped.get("attachment_url")
+    if att_url:
+        await claim_internal_file_reference(db, oid, att_url, ref_kind="announcement_attachment", ref_id=ann_id, require_db_record=False)
+    doc = {"id": ann_id, "org_id": oid, **dumped, "posted_by": user["name"], "created_at": now_utc().isoformat()}
+    try:
+        await db.announcements.insert_one(dict(doc))
+    except Exception:
+        if att_url:
+            if not await db.announcements.find_one({"id": ann_id, "org_id": oid}, {"_id": 0, "id": 1}):
+                await release_internal_file_reference(db, oid, att_url, ref_kind="announcement_attachment", ref_id=ann_id)
+        raise
     return {k: v for k, v in doc.items() if k != "_id"}
 
 
