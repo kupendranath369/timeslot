@@ -20,7 +20,19 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, EmailStr, Field
 from pymongo import ReturnDocument
-from pymongo.errors import DuplicateKeyError
+from pymongo.errors import (
+    AutoReconnect,
+    ConfigurationError,
+    ConnectionFailure,
+    DuplicateKeyError,
+    ExecutionTimeout,
+    InvalidOperation,
+    NetworkTimeout,
+    OperationFailure,
+    ServerSelectionTimeoutError,
+    WTimeoutError,
+    WriteError,
+)
 
 from core import (
     IS_PROD,
@@ -161,11 +173,12 @@ async def _acquire_otp_cooldown(oid: str, user_id: str, kind: str, now: datetime
 async def _issue_registration_otp(oid: str, user_doc: dict, now: datetime) -> tuple[str, str]:
     """
     Invalidate all prior unused registration OTPs for `user_doc` and atomically insert a new
-    10-minute HMAC-SHA256-protected 6-digit OTP with `expires_at_dt` and `max_attempts=5`.
+    10-minute HMAC-SHA256-protected 6-digit OTP with `expires_at_dt`, `max_attempts=5`,
+    and the HR-registered institutional `email` bound at issuance time.
     """
     await db.auth_tokens.update_many(
         {"user_id": user_doc["id"], "org_id": oid, "kind": "registration_verify", "used": False},
-        {"$set": {"used": True, "invalidated_reason": "superseded", "invalidated_at": now.isoformat()}},
+        {"$set": {"used": True, "superseded": True, "invalidated_reason": "superseded", "invalidated_at": now.isoformat()}},
     )
     raw_otp = f"{secrets.randbelow(1000000):06d}"
     token_id = new_id()
@@ -177,11 +190,13 @@ async def _issue_registration_otp(oid: str, user_doc: dict, now: datetime) -> tu
         user_id=user_doc["id"],
         kind="registration_verify",
     )
+    bound_email = str(user_doc.get("email") or "").strip().lower()
     await db.auth_tokens.insert_one({
         "id": token_id,
         "org_id": oid,
         "user_id": user_doc["id"],
         "employee_code": user_doc["employee_code"],
+        "email": bound_email,
         "kind": "registration_verify",
         "token_hash": tok_hash,
         "hmac_version": 2,
@@ -193,6 +208,91 @@ async def _issue_registration_otp(oid: str, user_doc: dict, now: datetime) -> tu
         "created_at": now.isoformat(),
     })
     return token_id, raw_otp
+
+
+def _is_definite_db_rejection(exc: BaseException) -> bool:
+    """
+    Distinguish confirmed MongoDB rejections (the write definitely did NOT commit)
+    from ambiguous network/timeout outcomes where the server may have applied the write.
+    """
+    if isinstance(
+        exc,
+        (
+            NetworkTimeout,
+            AutoReconnect,
+            ConnectionFailure,
+            ExecutionTimeout,
+            WTimeoutError,
+            ServerSelectionTimeoutError,
+            TimeoutError,
+            OSError,
+        ),
+    ):
+        return False
+    if isinstance(exc, (WriteError, DuplicateKeyError, OperationFailure, InvalidOperation, ConfigurationError)):
+        return True
+    return False
+
+
+async def _safe_restore_otp_if_recoverable(
+    active_tok: dict,
+    org_id: str,
+    claim_id: str,
+    now: datetime,
+) -> bool:
+    """
+    Restore a claimed OTP ONLY when:
+    - Activation write is confirmed NOT to have committed;
+    - Token has not expired (`expires_at > now`);
+    - Token has not exceeded attempts, has not been invalidated, and has not been superseded
+      by a newer `registration_verify` token for the same (user_id, org_id).
+    """
+    try:
+        if datetime.fromisoformat(active_tok["expires_at"]) <= now:
+            return False
+        max_att = int(active_tok.get("max_attempts") or OTP_MAX_ATTEMPTS)
+        newer = await db.auth_tokens.find_one(
+            {
+                "user_id": active_tok["user_id"],
+                "org_id": org_id,
+                "kind": "registration_verify",
+                "id": {"$ne": active_tok["id"]},
+                "created_at": {"$gt": str(active_tok.get("created_at") or "")},
+            },
+            {"_id": 1},
+        )
+        if newer:
+            return False
+        res = await db.auth_tokens.update_one(
+            {
+                "id": active_tok["id"],
+                "org_id": org_id,
+                "user_id": active_tok["user_id"],
+                "kind": "registration_verify",
+                "used": True,
+                "activation_claim_id": claim_id,
+                "superseded": {"$ne": True},
+                "invalidated_reason": {"$exists": False},
+                "attempts": {"$lt": max_att},
+                "expires_at": {"$gt": now.isoformat()},
+            },
+            {
+                "$set": {"used": False, "activation_state": "restored"},
+                "$unset": {"used_at": "", "activation_claim_id": ""},
+            },
+        )
+        return getattr(res, "modified_count", 0) == 1
+    except Exception:
+        return False
+
+
+async def _clear_otp_cooldown_best_effort(oid: str, user_id: str, kind: str) -> None:
+    """Best-effort release of resend cooldown so an uncertain DB failure never causes lockout."""
+    try:
+        cd_id = f"otp_cd:{oid}:{user_id}:{kind}"
+        await db.auth_otp_cooldowns.delete_one({"_id": cd_id})
+    except Exception:
+        pass
 
 
 def _mask_email(email: str) -> str:
@@ -621,7 +721,18 @@ async def register_employee_complete(body: RegisterCompleteIn, request: Request)
             raise HTTPException(400, "Verification code has been invalidated after 5 incorrect attempts. Please request a new code.")
         raise HTTPException(400, "Invalid or already used verification code")
 
+    # Verify institutional email bound to OTP still matches HR-registered employee email
+    tok_email = str(active_tok.get("email") or "").strip().lower()
+    user_email = str(user.get("email") or "").strip().lower()
+    if tok_email and tok_email != user_email:
+        await db.auth_tokens.update_one(
+            {"id": active_tok["id"], "org_id": org["id"], "used": False},
+            {"$set": {"used": True, "invalidated_reason": "email_changed", "invalidated_at": now_iso}},
+        )
+        raise HTTPException(400, "Invalid or expired verification code. Please request a new code.")
+
     # Atomic single-use consumption prevents concurrent replay of the same OTP
+    claim_id = new_id()
     consumed = await db.auth_tokens.find_one_and_update(
         {
             "id": active_tok["id"],
@@ -630,17 +741,52 @@ async def register_employee_complete(body: RegisterCompleteIn, request: Request)
             "kind": "registration_verify",
             "used": False,
             "attempts": {"$lt": max_att},
+            "expires_at": {"$gt": now_iso},
         },
-        {"$set": {"used": True, "used_at": now_iso}},
+        {
+            "$set": {
+                "used": True,
+                "used_at": now_iso,
+                "activation_claim_id": claim_id,
+                "activation_state": "claimed",
+            }
+        },
         projection=NO_ID,
     )
     if not consumed:
         raise HTTPException(400, "Invalid or already used verification code")
 
-    # Recoverable activation: if DB user update fails midway, roll back token consumption so employee can retry
+    # Re-verify organisation eligibility at activation time
+    org_live = await db.organisations.find_one(
+        {"id": org["id"], "status": "active", "active": {"$ne": False}},
+        NO_ID,
+    )
+    if not org_live:
+        await db.auth_tokens.update_one(
+            {"id": active_tok["id"], "org_id": org["id"], "activation_claim_id": claim_id},
+            {"$set": {"invalidated_reason": "org_inactive", "invalidated_at": now_iso, "activation_state": "rejected"}},
+        )
+        raise HTTPException(400, "Invalid or expired verification details. Please check your code or contact HR.")
+
+    # Atomic conditional employee activation update enforcing all eligibility invariants
+    eligibility_filter: dict[str, Any] = {
+        "id": user["id"],
+        "org_id": org["id"],
+        "employee_code": user["employee_code"],
+        "active": {"$ne": False},
+        "deleted": {"$ne": True},
+        "deleted_at": {"$exists": False},
+        "auth_activated": {"$ne": True},
+        "password_hash": None,
+        "account_status": {"$in": ["pending_registration", None, ""]},
+        "employment_status": {"$nin": ["suspended", "deactivated", "exited", "terminated"]},
+    }
+    if tok_email:
+        eligibility_filter["email"] = tok_email
+
     try:
-        await db.users.update_one(
-            {"id": user["id"], "org_id": org["id"]},
+        upd = await db.users.update_one(
+            eligibility_filter,
             {
                 "$set": {
                     "password_hash": hash_pw(body.password),
@@ -648,24 +794,85 @@ async def register_employee_complete(body: RegisterCompleteIn, request: Request)
                     "auth_activated": True,
                     "email_verified": True,
                     "activated_at": now_iso,
+                    "activation_claim_id": claim_id,
                 },
                 "$inc": {"token_version": 1},
                 "$unset": {"activation_code": ""},
             },
         )
-    except Exception:
-        try:
-            check_u = await db.users.find_one({"id": user["id"], "org_id": org["id"]}, {"_id": 0, "auth_activated": 1})
-            if not check_u or not check_u.get("auth_activated"):
-                await db.auth_tokens.update_one(
-                    {"id": active_tok["id"], "org_id": org["id"]},
-                    {"$set": {"used": False}, "$unset": {"used_at": ""}},
-                )
-        except Exception:
-            pass
-        raise
+    except Exception as exc:
+        err_now = now_utc()
+        if _is_definite_db_rejection(exc):
+            # Confirmed DB rejection: activation write did NOT commit; safely restore OTP if still recoverable
+            restored = await _safe_restore_otp_if_recoverable(active_tok, org["id"], claim_id, err_now)
+            if not restored:
+                await _clear_otp_cooldown_best_effort(org["id"], user["id"], "registration_verify")
+            logger.error("Employee activation rejected by database (%s); otp_restored=%s", type(exc).__name__, restored)
+            raise HTTPException(503, "Unable to complete account activation right now. Please try again.")
 
-    updated_user = await db.users.find_one({"id": user["id"], "org_id": org["id"]}, NO_ID)
+        # Ambiguous write outcome (timeout/network/reconnect): NEVER blindly restore OTP and NEVER issue session
+        try:
+            check_u = await db.users.find_one({"id": user["id"], "org_id": org["id"]}, NO_ID)
+        except Exception as read_exc:
+            # Confirmation read also failed: keep OTP consumed (no replay), release cooldown so user can request a fresh OTP
+            logger.error(
+                "Employee activation outcome uncertain (%s) and confirmation read failed (%s)",
+                type(exc).__name__,
+                type(read_exc).__name__,
+            )
+            try:
+                await db.auth_tokens.update_one(
+                    {"id": active_tok["id"], "org_id": org["id"], "activation_claim_id": claim_id},
+                    {"$set": {"activation_state": "uncertain_unconfirmed"}},
+                )
+            except Exception:
+                pass
+            await _clear_otp_cooldown_best_effort(org["id"], user["id"], "registration_verify")
+            raise HTTPException(
+                503,
+                "We could not confirm account activation right now. Please try signing in or request a new verification code.",
+            )
+
+        if check_u and (check_u.get("auth_activated") is True or check_u.get("password_hash")):
+            # Ambiguous write actually committed: keep OTP permanently consumed, do NOT restore, do NOT issue session
+            try:
+                await db.auth_tokens.update_one(
+                    {"id": active_tok["id"], "org_id": org["id"], "activation_claim_id": claim_id},
+                    {"$set": {"activation_state": "uncertain_committed"}},
+                )
+            except Exception:
+                pass
+            logger.warning("Ambiguous activation write confirmed committed; keeping OTP consumed without issuing session")
+            raise HTTPException(
+                503,
+                "We could not confirm account activation right now. Please try signing in or request a new verification code.",
+            )
+
+        # Confirmation read succeeded and proved activation did NOT commit: safely restore only if unexpired & not superseded
+        restored = await _safe_restore_otp_if_recoverable(active_tok, org["id"], claim_id, err_now)
+        if not restored:
+            await _clear_otp_cooldown_best_effort(org["id"], user["id"], "registration_verify")
+        logger.warning("Ambiguous activation write confirmed uncommitted; otp_restored=%s", restored)
+        raise HTTPException(503, "Unable to complete account activation right now. Please try again.")
+
+    if getattr(upd, "matched_count", 0) != 1 or getattr(upd, "modified_count", 0) != 1:
+        await db.auth_tokens.update_one(
+            {"id": active_tok["id"], "org_id": org["id"], "activation_claim_id": claim_id},
+            {"$set": {"invalidated_reason": "eligibility_failed", "invalidated_at": now_iso, "activation_state": "rejected"}},
+        )
+        raise HTTPException(400, "Invalid or expired verification details. Please check your code or contact HR.")
+
+    updated_user = await db.users.find_one(
+        {"id": user["id"], "org_id": org["id"], "auth_activated": True, "activation_claim_id": claim_id},
+        NO_ID,
+    )
+    if not updated_user or _compute_account_status(updated_user) != "Active":
+        raise HTTPException(503, "Unable to confirm account activation right now. Please try signing in.")
+
+    await db.auth_tokens.update_one(
+        {"id": active_tok["id"], "org_id": org["id"], "activation_claim_id": claim_id},
+        {"$set": {"activation_state": "completed"}},
+    )
     await record_audit(org["id"], user["id"], "employee_registration_completed", "user", user["id"], after={"employee_code": user["employee_code"], "account_status": "active"})
     token = make_token(updated_user)
     synced = await build_synced_profile(updated_user)
@@ -989,6 +1196,11 @@ async def hr_update_account_status(
         upd["$inc"] = {"token_version": 1}  # Automatically revoke active sessions
 
     await db.users.update_one({"id": emp_id, "org_id": oid}, upd)
+    if not is_active:
+        await db.auth_tokens.update_many(
+            {"user_id": emp_id, "org_id": oid, "used": False},
+            {"$set": {"used": True, "invalidated_reason": f"account_{body.status}", "invalidated_at": now_utc().isoformat()}},
+        )
     await record_audit(oid, user["id"], f"hr_account_{body.status}", "user", emp_id, after={"status": body.status, "reason": body.reason.strip()})
     return {"ok": True, "user_id": emp_id, "account_status_label": _compute_account_status({**emp, "active": is_active, "account_status": next_acc_status})}
 
@@ -1048,10 +1260,13 @@ async def hr_initiate_password_reset(
     if not emp.get("email"):
         raise HTTPException(400, "Employee has no institutional email address")
 
-    await db.auth_tokens.update_many({"user_id": emp_id, "kind": "password_reset", "used": False}, {"$set": {"used": True}})
+    now = now_utc()
+    await db.auth_tokens.update_many(
+        {"user_id": emp_id, "org_id": oid, "kind": "password_reset", "used": False},
+        {"$set": {"used": True, "superseded": True, "invalidated_reason": "superseded", "invalidated_at": now.isoformat()}},
+    )
     raw_token = secrets.token_urlsafe(32)
     token_id = new_id()
-    now = now_utc()
     expires_dt = now + timedelta(minutes=TOKEN_EXPIRY_MINUTES)
     await db.auth_tokens.insert_one({
         "id": token_id, "org_id": oid, "user_id": emp_id, "employee_code": emp["employee_code"],
