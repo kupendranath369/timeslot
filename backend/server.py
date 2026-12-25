@@ -73,6 +73,7 @@ from storage import (
     claim_internal_file_reference,
     classify_storage_delete_error,
     get_storage,
+    is_definitive_db_write_failure,
     is_file_referenced_in_collections,
     read_bounded_upload,
     reconcile_file_deletion_state,
@@ -1172,7 +1173,22 @@ async def upload(
     try:
         await db.files.insert_one(file_doc)
     except Exception as insert_exc:
-        # Stage 5C.2C.5B Issue A: Distinguish confirmed DB metadata failure from ambiguous commit.
+        # Stage 5C.2C.5D (R-2): Distinguish definitive DB write failures from ambiguous
+        # network/timeout/failover errors. Never perform compensating physical deletion
+        # solely because an immediate confirmation read returns None after an ambiguous write.
+        if not is_definitive_db_write_failure(insert_exc):
+            try:
+                existing = await db.files.find_one({"org_id": oid, "storage_path": result["path"]}, NO_ID)
+            except Exception:
+                existing = None
+            if existing is not None:
+                return {"path": existing["storage_path"]}
+            logging.getLogger("clockin.storage").warning(
+                "Ambiguous upload metadata write (error_code=UploadMetadataAmbiguous, exc_type=%s); preserving storage object",
+                type(insert_exc).__name__,
+            )
+            raise insert_exc
+
         try:
             existing = await db.files.find_one({"org_id": oid, "storage_path": result["path"]}, NO_ID)
         except Exception:
@@ -1182,9 +1198,9 @@ async def upload(
             )
             raise insert_exc
         if existing is not None:
-            # Write actually committed despite error (e.g. post-commit ack timeout): preserve object and return path.
+            # Write actually committed despite error: preserve object and return path.
             return {"path": existing["storage_path"]}
-        # Confirmed metadata creation did NOT succeed: verify no reference exists before compensating delete.
+        # Definitive metadata write failure confirmed absent & unreferenced -> safe compensating delete.
         try:
             if not await is_file_referenced_in_collections(db, oid, result["path"]):
                 await run_in_threadpool(store.delete, result["path"])

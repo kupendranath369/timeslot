@@ -401,6 +401,139 @@ class Stage5C2C5BManualDeleteAndUploadTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(st_unavail.delete_calls, [])
         self.assertEqual(len(st_unavail.objects), 1)
 
+    # ── 5. Stage 5C.2C.5D: R-1 Delayed Deletion Safety & R-2 Ambiguous Uploads ─
+
+    async def test_08_r1_delayed_worker_after_delete_attempted_never_restores_availability(self):
+        past_exp = (self.now_t - timedelta(minutes=15)).isoformat()
+
+        # A. Object STILL exists in storage after `delete_attempted` & lease expiry (delayed Worker A).
+        # Recovery MUST NOT restore `is_deleted: False`; instead it completes deletion safely so a
+        # concurrent writer can NEVER claim an object that delayed Worker A may still delete!
+        p_del_still = "org-a/receipts/u-emp-1/delayed_worker_still_exists.jpg"
+        await self._seed_file(
+            p_del_still, active_refs=[],
+            extra={"is_deleted": True, "deleted_reason": "manual_delete", "purge_state": "delete_attempted",
+                   "purge_quarantine_token": "delayed-wA", "purge_quarantine_expires_at": past_exp},
+        )
+        st_still = _FakeStorage5B(objects={p_del_still: b"payload"})
+
+        # Concurrent writer attempting to claim during/after recovery MUST be blocked with HTTP 409
+        async def _try_claim():
+            try:
+                await st.claim_internal_file_reference(self.mock_db, "org-a", p_del_still, ref_kind="expense_receipt", ref_id="c-race")
+                return "claimed"
+            except HTTPException as exc:
+                return f"http_{exc.status_code}"
+
+        async def _try_recover():
+            with patch.object(srv, "get_storage", return_value=st_still), patch.object(srv, "now_utc", return_value=self.now_t):
+                return await srv.delete_uploaded_file(p_del_still, user=self.emp1)
+
+        rec_out, claim_out = await asyncio.gather(_try_recover(), _try_claim())
+        self.assertTrue(rec_out["ok"])
+        self.assertEqual(claim_out, "http_409")
+        self.assertNotIn(p_del_still, st_still.objects)
+        fdoc = await self.mock_db.files.find_one({"storage_path": p_del_still})
+        self.assertEqual(fdoc["purge_state"], "deleted_confirmed")
+        self.assertTrue(fdoc["is_deleted"])
+
+        # Repeated recovery is idempotent (no errors, no extra delete calls)
+        with patch.object(srv, "get_storage", return_value=st_still), patch.object(srv, "now_utc", return_value=self.now_t):
+            rec_repeat = await srv.delete_uploaded_file(p_del_still, user=self.emp1)
+        self.assertTrue(rec_repeat["ok"])
+        self.assertTrue(rec_repeat.get("already_deleted"))
+        self.assertEqual(len(st_still.delete_calls), 1)
+
+        # B. Object STILL exists after `delete_attempted`, AND retry delete times out -> stays uncertain_r2_state (NEVER restored!)
+        p_unc = "org-a/receipts/u-emp-1/delayed_worker_timeout.jpg"
+        await self._seed_file(
+            p_unc, active_refs=[],
+            extra={"is_deleted": True, "deleted_reason": "manual_delete", "purge_state": "delete_attempted",
+                   "purge_quarantine_token": "delayed-wB", "purge_quarantine_expires_at": past_exp},
+        )
+        st_to = _FakeStorage5B(objects={p_unc: b"payload"}, fail_delete_exc={p_unc: TimeoutError("R2 timeout")})
+        with patch.object(srv, "get_storage", return_value=st_to), patch.object(srv, "now_utc", return_value=self.now_t):
+            with self.assertRaises(HTTPException) as ctx_503:
+                await srv.delete_uploaded_file(p_unc, user=self.emp1)
+            self.assertEqual(ctx_503.exception.status_code, 503)
+        f_unc = await self.mock_db.files.find_one({"storage_path": p_unc})
+        self.assertEqual(f_unc["purge_state"], "uncertain_r2_state")
+        self.assertTrue(f_unc["is_deleted"])
+        with self.assertRaises(HTTPException) as ctx_blk:
+            await st.claim_internal_file_reference(self.mock_db, "org-a", p_unc, ref_kind="expense_receipt", ref_id="c-blk")
+        self.assertEqual(ctx_blk.exception.status_code, 409)
+
+        # C. Quarantine where deletion was NEVER attempted (`purge_state == "quarantined"`) STILL legitimately restores!
+        p_qonly = "org-a/receipts/u-emp-1/quar_only_never_deleted.jpg"
+        await self._seed_file(
+            p_qonly, active_refs=[],
+            extra={"is_deleted": True, "deleted_reason": "manual_delete", "purge_state": "quarantined",
+                   "purge_quarantine_token": "dead-qonly", "purge_quarantine_expires_at": past_exp},
+        )
+        f_qdoc = await self.mock_db.files.find_one({"storage_path": p_qonly})
+        rec_q = await st.reconcile_file_deletion_state(self.mock_db, "org-a", f_qdoc, st_still, now_dt=self.now_t)
+        self.assertEqual(rec_q, "restored")
+        f_qafter = await self.mock_db.files.find_one({"storage_path": p_qonly})
+        self.assertFalse(f_qafter["is_deleted"])
+        self.assertNotIn("purge_state", f_qafter)
+
+    async def test_09_r2_ambiguous_upload_timeout_empty_read_preserves_object_vs_definitive_write_error(self):
+        from pymongo.errors import AutoReconnect, NetworkTimeout, WriteError
+
+        def _jpeg_upload(name="ambig.jpg"):
+            return UploadFile(filename=name, file=io.BytesIO(b"\xff\xd8\xff\xe0JPEGDATA"), headers={"content-type": "image/jpeg"})
+
+        orig_ins = type(self.mock_db.files).insert_one
+
+        # A. Ambiguous NetworkTimeout & AutoReconnect followed by an EMPTY initial confirmation read ->
+        #    MUST preserve storage object (0 delete calls!) so a delayed primary commit stays valid!
+        for amb_exc in (NetworkTimeout("primary socket timeout"), AutoReconnect("primary stepdown")):
+            st_amb = _FakeStorage5B()
+
+            async def _fail_ambiguous(col_self, doc, *args, _exc=amb_exc, **kwargs):
+                if getattr(col_self, "name", "") == "files":
+                    raise _exc
+                return await orig_ins(col_self, doc, *args, **kwargs)
+
+            with patch.object(srv, "get_storage", return_value=st_amb), \
+                 patch.object(type(self.mock_db.files), "insert_one", _fail_ambiguous):
+                with self.assertRaises(type(amb_exc)):
+                    await srv.upload(file=_jpeg_upload(), purpose="attendance_selfie", user=self.emp1)
+
+            self.assertEqual(len(st_amb.put_calls), 1)
+            self.assertEqual(st_amb.delete_calls, [])  # NEVER deleted after ambiguous write!
+            self.assertEqual(len(st_amb.objects), 1)
+
+        # B. Delayed commit where metadata becomes visible on confirmation read -> returns committed path, 0 deletes
+        st_delay = _FakeStorage5B()
+
+        async def _commit_then_timeout(col_self, doc, *args, **kwargs):
+            res = await orig_ins(col_self, doc, *args, **kwargs)
+            if getattr(col_self, "name", "") == "files":
+                raise NetworkTimeout("ack lost after commit")
+            return res
+
+        with patch.object(srv, "get_storage", return_value=st_delay), \
+             patch.object(type(self.mock_db.files), "insert_one", _commit_then_timeout):
+            out = await srv.upload(file=_jpeg_upload(), purpose=None, user=self.emp1)
+        self.assertIn(out["path"], st_delay.objects)
+        self.assertEqual(st_delay.delete_calls, [])
+
+        # C. Definitive WriteError (explicit server rejection) -> confirmed absent -> compensating delete cleans orphan!
+        st_def = _FakeStorage5B()
+
+        async def _fail_definitive(col_self, doc, *args, **kwargs):
+            if getattr(col_self, "name", "") == "files":
+                raise WriteError("Document failed validation", code=121)
+            return await orig_ins(col_self, doc, *args, **kwargs)
+
+        with patch.object(srv, "get_storage", return_value=st_def), \
+             patch.object(type(self.mock_db.files), "insert_one", _fail_definitive):
+            with self.assertRaises(WriteError):
+                await srv.upload(file=_jpeg_upload(), purpose=None, user=self.emp1)
+        self.assertEqual(len(st_def.delete_calls), 1)
+        self.assertEqual(len(st_def.objects), 0)
+
 
 @unittest.skipUnless(
     os.environ.get("TEST_REAL_MONGO_URL", "").strip(),
@@ -519,6 +652,58 @@ class Stage5C2C5BRealMongoTests(unittest.IsolatedAsyncioTestCase):
                 )
         self.assertEqual(len(st_up.objects), 0)
         self.assertEqual(len(st_up.delete_calls), 1)
+
+    async def test_10_real_mongo_r1_delayed_delete_and_r2_ambiguous_upload(self):
+        from pymongo.errors import NetworkTimeout
+
+        # R-1 on real MongoDB: stale `delete_attempted` with object still present MUST NOT restore availability
+        past_exp = (self.now_t - timedelta(minutes=15)).isoformat()
+        p_r1 = "org-r/receipts/u-r1/real_r1_delayed.jpg"
+        await self.db.files.insert_one({
+            "id": "rf-r1", "org_id": "org-r", "owner_id": "u-r1", "storage_path": p_r1,
+            "content_type": "image/jpeg", "is_deleted": True, "deleted_reason": "manual_delete",
+            "purge_state": "delete_attempted", "purge_quarantine_token": "stale-tok",
+            "purge_quarantine_expires_at": past_exp, "active_refs": [],
+        })
+        st_r1 = _FakeStorage5B(objects={p_r1: b"realbytes"})
+
+        async def _r1_claim():
+            try:
+                await st.claim_internal_file_reference(self.db, "org-r", p_r1, ref_kind="expense_receipt", ref_id="rc-1")
+                return "claimed"
+            except HTTPException as exc:
+                return f"http_{exc.status_code}"
+
+        async def _r1_recover():
+            with patch.object(srv, "get_storage", return_value=st_r1), patch.object(srv, "now_utc", return_value=self.now_t):
+                return await srv.delete_uploaded_file(p_r1, user=self.emp)
+
+        r_rec, r_clm = await asyncio.gather(_r1_recover(), _r1_claim())
+        self.assertTrue(r_rec["ok"])
+        self.assertEqual(r_clm, "http_409")
+        self.assertNotIn(p_r1, st_r1.objects)
+        f_r1 = await self.db.files.find_one({"id": "rf-r1"})
+        self.assertEqual(f_r1["purge_state"], "deleted_confirmed")
+        self.assertTrue(f_r1["is_deleted"])
+
+        # R-2 on real MongoDB: NetworkTimeout + empty initial read MUST preserve storage object
+        st_r2 = _FakeStorage5B()
+        orig_ins = type(self.db.files).insert_one
+
+        async def _fail_net_to(col_self, *args, **kwargs):
+            if getattr(col_self, "name", "") == "files":
+                raise NetworkTimeout("real mongo simulated timeout")
+            return await orig_ins(col_self, *args, **kwargs)
+
+        with patch.object(srv, "get_storage", return_value=st_r2), \
+             patch.object(type(self.db.files), "insert_one", _fail_net_to):
+            with self.assertRaises(NetworkTimeout):
+                await srv.upload(
+                    file=UploadFile(filename="t.jpg", file=io.BytesIO(b"\xff\xd8\xff\xe0TO"), headers={"content-type": "image/jpeg"}),
+                    purpose=None, user=self.emp,
+                )
+        self.assertEqual(st_r2.delete_calls, [])
+        self.assertEqual(len(st_r2.objects), 1)
 
 
 if __name__ == "__main__":

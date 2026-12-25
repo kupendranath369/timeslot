@@ -622,6 +622,40 @@ async def reconcile_file_deletion_state(
         )
         return "deleted_confirmed"
 
+    # R-1 (Stage 5C.2C.5D): Once `delete_attempted` or `uncertain_r2_state` has been persisted,
+    # NEVER restore `is_deleted: False` merely because `exists()` is True — a delayed worker
+    # may still wake up and execute physical deletion. Instead, keep the object quarantined
+    # (`is_deleted: True`) and idempotently complete physical deletion so recovery eventually
+    # resolves to `deleted_confirmed` without ever exposing the object to new active references.
+    if p_state in ("delete_attempted", "uncertain_r2_state"):
+        delete_fn = getattr(store, "delete", None)
+        if not callable(delete_fn):
+            await db_handle.files.update_one(
+                match_q,
+                {"$set": {"is_deleted": True, "purge_state": "uncertain_r2_state", "purge_quarantine_expires_at": next_exp}},
+            )
+            return "kept_uncertain"
+        try:
+            del_res = await run_in_threadpool(delete_fn, sp)
+            outcome = "deleted" if del_res is not False else "already_missing"
+        except Exception as exc:
+            outcome = classify_storage_delete_error(exc)
+        if outcome in ("deleted", "already_missing"):
+            await db_handle.files.update_one(
+                match_q,
+                {
+                    "$set": {"is_deleted": True, "purge_state": "deleted_confirmed", "r2_deleted_confirmed": True},
+                    "$unset": {"purge_quarantine_token": "", "purge_quarantine_expires_at": ""},
+                },
+            )
+            return "deleted_confirmed"
+        await db_handle.files.update_one(
+            match_q,
+            {"$set": {"is_deleted": True, "purge_state": "uncertain_r2_state", "purge_quarantine_expires_at": next_exp}},
+        )
+        return "kept_uncertain"
+
+    # Legacy pre-CR-1 quarantine record (no `purge_state`) confirmed still present -> safe to restore
     await db_handle.files.update_one(
         match_q,
         {
@@ -637,3 +671,58 @@ async def reconcile_file_deletion_state(
         },
     )
     return "restored"
+
+
+def is_definitive_db_write_failure(exc: Exception) -> bool:
+    """
+    R-2 (Stage 5C.2C.5D): Distinguish definitive database write rejections from ambiguous
+    network, timeout, failover, or retryable errors where the write may still commit on primary.
+    Returns False (ambiguous -> preserve uploaded object) for any network/timeout/reconnect error.
+    """
+    from pymongo.errors import (
+        AutoReconnect,
+        ConnectionFailure,
+        DuplicateKeyError,
+        ExecutionTimeout,
+        NetworkTimeout,
+        NotPrimaryError,
+        PyMongoError,
+        ServerSelectionTimeoutError,
+        WTimeoutError,
+        WriteError,
+    )
+
+    if isinstance(
+        exc,
+        (
+            AutoReconnect,
+            NetworkTimeout,
+            ConnectionFailure,
+            ExecutionTimeout,
+            WTimeoutError,
+            NotPrimaryError,
+            ServerSelectionTimeoutError,
+            TimeoutError,
+            ConnectionError,
+            OSError,
+        ),
+    ):
+        return False
+
+    has_label = getattr(exc, "has_error_label", None)
+    if callable(has_label):
+        try:
+            if has_label("RetryableWriteError") or has_label("UnknownTransactionCommitResult"):
+                return False
+        except Exception:
+            return False
+
+    if isinstance(exc, (DuplicateKeyError, WriteError)):
+        return True
+
+    # Unknown PyMongoError subclasses default to ambiguous (fail-safe: preserve object)
+    if isinstance(exc, PyMongoError):
+        return False
+
+    # Non-network application/validation/runtime errors are definitive failures
+    return True
