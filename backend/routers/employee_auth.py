@@ -85,6 +85,12 @@ def _is_production_env() -> bool:
     return (os.environ.get("APP_ENV") or "development").strip().lower() == "production" or IS_PROD
 
 
+def _is_strict_auth_config_env() -> bool:
+    """True in both production and staging environments where strong auth secrets are mandatory."""
+    app_env = (os.environ.get("APP_ENV") or "development").strip().lower()
+    return app_env in ("production", "staging") or IS_PROD
+
+
 def _is_staging_email_restriction_enabled() -> bool:
     """
     Stage 5D.5C.2: Staging email isolation is active whenever STAGING_EMAIL_RESTRICTION_ENABLED
@@ -177,19 +183,46 @@ def _enforce_staging_email_recipient_allowlist(recipients: str | list[str]) -> N
         raise HTTPException(403, "Outbound email delivery is restricted in this staging environment.")
 
 
+def validate_otp_hmac_config() -> None:
+    """
+    Stage 5D.5C.9C (SEC-1): Validate OTP_HMAC_SECRET at application startup for
+    production and staging environments. Rejects missing, blank/whitespace-only,
+    < 32-character values, and values identical to JWT_SECRET without logging secrets.
+    """
+    if not _is_strict_auth_config_env():
+        return
+    raw = (os.environ.get("OTP_HMAC_SECRET") or "").strip()
+    if not raw:
+        logger.error("OTP_HMAC_SECRET startup validation failed (error_code=OtpHmacSecretMissing)")
+        raise RuntimeError("OTP_HMAC_SECRET must be configured and non-empty in production/staging.")
+    if len(raw) < 32:
+        logger.error("OTP_HMAC_SECRET startup validation failed (error_code=OtpHmacSecretTooShort)")
+        raise RuntimeError("OTP_HMAC_SECRET must be at least 32 characters in production/staging.")
+    jwt_s = (os.environ.get("JWT_SECRET") or "").strip()
+    if jwt_s and hmac.compare_digest(raw, jwt_s):
+        logger.error("OTP_HMAC_SECRET startup validation failed (error_code=OtpHmacSecretMatchesJwtSecret)")
+        raise RuntimeError("OTP_HMAC_SECRET must be distinct from JWT_SECRET in production/staging.")
+
+
 def _get_otp_hmac_secret() -> bytes:
     """
-    Stage 5D.2: Return dedicated server-side OTP HMAC secret from `OTP_HMAC_SECRET`.
+    Stage 5D.2 / 5D.5C.9C: Return dedicated server-side OTP HMAC secret from `OTP_HMAC_SECRET`.
     Never hardcodes a secret and never reuses `JWT_SECRET`.
-    Fails closed in production if missing or shorter than 32 characters.
+    Fails closed in production/staging if missing, blank, < 32 chars, or identical to JWT_SECRET.
     """
     raw = (os.environ.get("OTP_HMAC_SECRET") or "").strip()
+    strict = _is_strict_auth_config_env()
     if raw:
-        if _is_production_env() and len(raw) < 32:
+        if strict and len(raw) < 32:
+            logger.error("OTP_HMAC_SECRET rejected at runtime (error_code=OtpHmacSecretTooShort)")
+            raise HTTPException(503, "Verification service is not properly configured. Please contact your administrator.")
+        jwt_s = (os.environ.get("JWT_SECRET") or "").strip()
+        if strict and jwt_s and hmac.compare_digest(raw, jwt_s):
+            logger.error("OTP_HMAC_SECRET rejected at runtime (error_code=OtpHmacSecretMatchesJwtSecret)")
             raise HTTPException(503, "Verification service is not properly configured. Please contact your administrator.")
         return raw.encode("utf-8")
-    if _is_production_env():
-        logger.error("OTP_HMAC_SECRET is missing in production; refusing OTP operation")
+    if strict:
+        logger.error("OTP_HMAC_SECRET is missing in production/staging; refusing OTP operation (error_code=OtpHmacSecretMissing)")
         raise HTTPException(503, "Verification service is not configured for production. Please contact your administrator.")
     return _EPHEMERAL_DEV_OTP_SECRET
 

@@ -32,6 +32,26 @@ JWT_SECRET = os.environ["JWT_SECRET"]
 JWT_ALG = "HS256"
 APP_ENV = (os.environ.get("APP_ENV") or "development").strip().lower()
 IS_PROD = APP_ENV == "production"
+MIN_AUTH_SECRET_LEN = 32
+
+
+def validate_jwt_secret_config() -> None:
+    """
+    Stage 5D.5C.9C (SEC-2): Validate JWT_SECRET at application startup for
+    production and staging environments. Rejects missing, blank/whitespace-only,
+    or < 32-character values without logging any secret material.
+    """
+    app_env = (os.environ.get("APP_ENV") or APP_ENV or "development").strip().lower()
+    if app_env not in ("production", "staging") and not IS_PROD:
+        return
+    raw_env = os.environ.get("JWT_SECRET")
+    val = (raw_env if raw_env is not None else JWT_SECRET or "").strip()
+    if not val:
+        logger.error("JWT_SECRET startup validation failed (error_code=JwtSecretMissing)")
+        raise RuntimeError("JWT_SECRET must be configured and non-empty in production/staging.")
+    if len(val) < MIN_AUTH_SECRET_LEN:
+        logger.error("JWT_SECRET startup validation failed (error_code=JwtSecretTooShort)")
+        raise RuntimeError(f"JWT_SECRET must be at least {MIN_AUTH_SECRET_LEN} characters in production/staging.")
 TOKEN_HOURS = max(1, int(os.environ.get("JWT_EXPIRY_HOURS") or (24 if IS_PROD else 168)))
 TOKEN_DAYS = TOKEN_HOURS / 24.0
 IST = ZoneInfo("Asia/Kolkata")

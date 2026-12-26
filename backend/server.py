@@ -55,6 +55,7 @@ from core import (
     reserve_org_employee_slot,
     resolve_user_or_rt,
     today_ist,
+    validate_jwt_secret_config,
     validate_new_password,
     verify_pw,
 )
@@ -2260,6 +2261,8 @@ async def startup():
     except Exception as exc:
         logger.exception("seed/migration failed: %s", exc)
     get_storage()
+    validate_jwt_secret_config()
+    employee_auth.validate_otp_hmac_config()
     employee_auth.validate_staging_email_restriction_config()
 
 
