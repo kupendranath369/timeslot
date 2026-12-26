@@ -37,6 +37,7 @@ export default function ResetPasswordScreen() {
   const [linkInvalid, setLinkInvalid] = useState(false);
   const [completed, setCompleted] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [focusedField, setFocusedField] = useState<"token" | "newPassword" | "confirmPassword" | null>(null);
 
   const inFlightRef = useRef(false);
 
@@ -168,7 +169,16 @@ export default function ResetPasswordScreen() {
                   <T variant="caption" style={{ fontFamily: font.semibold, color: colors.onSurface }}>
                     Reset Token
                   </T>
-                  <View style={[styles.inputBox, { backgroundColor: colors.surface, borderColor: colors.border }]}>
+                  <View
+                    style={[
+                      styles.inputBox,
+                      {
+                        backgroundColor: "#FFFFFF",
+                        borderColor: focusedField === "token" ? colors.brandPrimary : colors.border,
+                      },
+                      focusedField === "token" && styles.inputBoxFocused,
+                    ]}
+                  >
                     <TextInput
                       testID="reset-token-input"
                       accessibilityLabel="Reset Token"
@@ -178,6 +188,8 @@ export default function ResetPasswordScreen() {
                         setLinkInvalid(false);
                         setToken(v);
                       }}
+                      onFocus={() => setFocusedField("token")}
+                      onBlur={() => setFocusedField((f) => (f === "token" ? null : f))}
                       secureTextEntry
                       placeholder="Paste reset token from your institutional email"
                       placeholderTextColor={colors.muted}
@@ -193,7 +205,16 @@ export default function ResetPasswordScreen() {
                 <T variant="caption" style={{ fontFamily: font.semibold, color: colors.onSurface }}>
                   New password
                 </T>
-                <View style={[styles.inputBox, { backgroundColor: colors.surface, borderColor: colors.border }]}>
+                <View
+                  style={[
+                    styles.inputBox,
+                    {
+                      backgroundColor: "#FFFFFF",
+                      borderColor: focusedField === "newPassword" ? colors.brandPrimary : colors.border,
+                    },
+                    focusedField === "newPassword" && styles.inputBoxFocused,
+                  ]}
+                >
                   <TextInput
                     testID="reset-new-password"
                     accessibilityLabel="New password"
@@ -202,6 +223,8 @@ export default function ResetPasswordScreen() {
                       setError("");
                       setNewPassword(v);
                     }}
+                    onFocus={() => setFocusedField("newPassword")}
+                    onBlur={() => setFocusedField((f) => (f === "newPassword" ? null : f))}
                     secureTextEntry={!showNewPw}
                     placeholder="At least 12 characters"
                     placeholderTextColor={colors.muted}
@@ -234,7 +257,16 @@ export default function ResetPasswordScreen() {
                 <T variant="caption" style={{ fontFamily: font.semibold, color: colors.onSurface }}>
                   Confirm password
                 </T>
-                <View style={[styles.inputBox, { backgroundColor: colors.surface, borderColor: colors.border }]}>
+                <View
+                  style={[
+                    styles.inputBox,
+                    {
+                      backgroundColor: "#FFFFFF",
+                      borderColor: focusedField === "confirmPassword" ? colors.brandPrimary : colors.border,
+                    },
+                    focusedField === "confirmPassword" && styles.inputBoxFocused,
+                  ]}
+                >
                   <TextInput
                     testID="reset-confirm-password"
                     accessibilityLabel="Confirm password"
@@ -243,6 +275,8 @@ export default function ResetPasswordScreen() {
                       setError("");
                       setConfirmPassword(v);
                     }}
+                    onFocus={() => setFocusedField("confirmPassword")}
+                    onBlur={() => setFocusedField((f) => (f === "confirmPassword" ? null : f))}
                     secureTextEntry={!showConfirmPw}
                     placeholder="Re-enter new password"
                     placeholderTextColor={colors.muted}
@@ -371,12 +405,16 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     paddingHorizontal: 14,
   },
+  inputBoxFocused: {
+    ...(Platform.OS === "web" ? ({ boxShadow: "0 0 0 2px rgba(2, 132, 199, 0.16)" } as any) : {}),
+  },
   input: {
     flex: 1,
     fontFamily: font.regular,
     fontSize: 15,
     paddingVertical: 11,
-    ...(Platform.OS === "web" ? ({ outlineStyle: "none", outlineWidth: 0 } as any) : {}),
+    backgroundColor: "transparent",
+    ...(Platform.OS === "web" ? ({ outline: "none", outlineStyle: "none", outlineWidth: 0, boxShadow: "none", borderWidth: 0 } as any) : {}),
   },
   errorBox: {
     flexDirection: "row",

@@ -33,6 +33,7 @@ export default function ForgotPasswordScreen() {
   const [confirmation, setConfirmation] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [focusedField, setFocusedField] = useState<"email" | "orgCode" | "employeeId" | null>(null);
 
   const inFlightRef = useRef(false);
 
@@ -173,7 +174,16 @@ export default function ForgotPasswordScreen() {
               <T variant="caption" style={{ fontFamily: font.semibold, color: colors.onSurface }}>
                 Institutional Email
               </T>
-              <View style={[styles.inputBox, { backgroundColor: colors.surface, borderColor: colors.border }]}>
+              <View
+                style={[
+                  styles.inputBox,
+                  {
+                    backgroundColor: "#FFFFFF",
+                    borderColor: focusedField === "email" ? colors.brandPrimary : colors.border,
+                  },
+                  focusedField === "email" && styles.inputBoxFocused,
+                ]}
+              >
                 <TextInput
                   testID="forgot-email-input"
                   accessibilityLabel="Institutional Email"
@@ -182,6 +192,8 @@ export default function ForgotPasswordScreen() {
                     setError("");
                     setEmail(v);
                   }}
+                  onFocus={() => setFocusedField("email")}
+                  onBlur={() => setFocusedField((f) => (f === "email" ? null : f))}
                   placeholder="name@institution.edu"
                   placeholderTextColor={colors.muted}
                   keyboardType="email-address"
@@ -199,7 +211,16 @@ export default function ForgotPasswordScreen() {
                 <T variant="caption" style={{ fontFamily: font.semibold, color: colors.onSurface }}>
                   Organisation Code
                 </T>
-                <View style={[styles.inputBox, { backgroundColor: colors.surface, borderColor: colors.border }]}>
+                <View
+                  style={[
+                    styles.inputBox,
+                    {
+                      backgroundColor: "#FFFFFF",
+                      borderColor: focusedField === "orgCode" ? colors.brandPrimary : colors.border,
+                    },
+                    focusedField === "orgCode" && styles.inputBoxFocused,
+                  ]}
+                >
                   <TextInput
                     testID="forgot-org-code"
                     accessibilityLabel="Organisation Code"
@@ -208,6 +229,8 @@ export default function ForgotPasswordScreen() {
                       setError("");
                       setOrgCode(v);
                     }}
+                    onFocus={() => setFocusedField("orgCode")}
+                    onBlur={() => setFocusedField((f) => (f === "orgCode" ? null : f))}
                     placeholder="e.g. CLOCKIN"
                     placeholderTextColor={colors.muted}
                     autoCapitalize="characters"
@@ -222,7 +245,16 @@ export default function ForgotPasswordScreen() {
                 <T variant="caption" style={{ fontFamily: font.semibold, color: colors.onSurface }}>
                   Employee ID
                 </T>
-                <View style={[styles.inputBox, { backgroundColor: colors.surface, borderColor: colors.border }]}>
+                <View
+                  style={[
+                    styles.inputBox,
+                    {
+                      backgroundColor: "#FFFFFF",
+                      borderColor: focusedField === "employeeId" ? colors.brandPrimary : colors.border,
+                    },
+                    focusedField === "employeeId" && styles.inputBoxFocused,
+                  ]}
+                >
                   <TextInput
                     testID="forgot-employee-id"
                     accessibilityLabel="Employee ID"
@@ -231,6 +263,8 @@ export default function ForgotPasswordScreen() {
                       setError("");
                       setEmployeeId(v);
                     }}
+                    onFocus={() => setFocusedField("employeeId")}
+                    onBlur={() => setFocusedField((f) => (f === "employeeId" ? null : f))}
                     placeholder="e.g. EMP001"
                     placeholderTextColor={colors.muted}
                     autoCapitalize="characters"
@@ -353,12 +387,16 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     paddingHorizontal: 14,
   },
+  inputBoxFocused: {
+    ...(Platform.OS === "web" ? ({ boxShadow: "0 0 0 2px rgba(2, 132, 199, 0.16)" } as any) : {}),
+  },
   input: {
     flex: 1,
     fontFamily: font.regular,
     fontSize: 15,
     paddingVertical: 11,
-    ...(Platform.OS === "web" ? ({ outlineStyle: "none", outlineWidth: 0 } as any) : {}),
+    backgroundColor: "transparent",
+    ...(Platform.OS === "web" ? ({ outline: "none", outlineStyle: "none", outlineWidth: 0, boxShadow: "none", borderWidth: 0 } as any) : {}),
   },
   errorBox: {
     flexDirection: "row",

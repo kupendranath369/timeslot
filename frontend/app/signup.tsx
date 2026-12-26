@@ -56,6 +56,7 @@ export default function RegisterEmployeeScreen() {
   const [needsNewCode, setNeedsNewCode] = useState(false);
   const [busy, setBusy] = useState(false);
   const [resending, setResending] = useState(false);
+  const [focusedField, setFocusedField] = useState<"orgCode" | "employeeId" | "password" | "confirmPassword" | null>(null);
 
   const inFlightRef = useRef(false);
   const otpRefs = useRef<(ComponentRef<typeof TextInput> | null)[]>([]);
@@ -355,7 +356,16 @@ export default function RegisterEmployeeScreen() {
                 <T variant="caption" style={{ fontFamily: font.semibold, color: colors.onSurface }}>
                   Organisation Code
                 </T>
-                <View style={[styles.inputBox, { backgroundColor: colors.surface, borderColor: colors.border }]}>
+                <View
+                  style={[
+                    styles.inputBox,
+                    {
+                      backgroundColor: "#FFFFFF",
+                      borderColor: focusedField === "orgCode" ? colors.brandPrimary : colors.border,
+                    },
+                    focusedField === "orgCode" && styles.inputBoxFocused,
+                  ]}
+                >
                   <TextInput
                     testID="reg-org-code"
                     accessibilityLabel="Organisation Code"
@@ -364,6 +374,8 @@ export default function RegisterEmployeeScreen() {
                       setError("");
                       setOrgCode(v);
                     }}
+                    onFocus={() => setFocusedField("orgCode")}
+                    onBlur={() => setFocusedField((f) => (f === "orgCode" ? null : f))}
                     placeholder="e.g. CLOCKIN"
                     placeholderTextColor={colors.muted}
                     autoCapitalize="characters"
@@ -378,7 +390,16 @@ export default function RegisterEmployeeScreen() {
                 <T variant="caption" style={{ fontFamily: font.semibold, color: colors.onSurface }}>
                   Employee ID
                 </T>
-                <View style={[styles.inputBox, { backgroundColor: colors.surface, borderColor: colors.border }]}>
+                <View
+                  style={[
+                    styles.inputBox,
+                    {
+                      backgroundColor: "#FFFFFF",
+                      borderColor: focusedField === "employeeId" ? colors.brandPrimary : colors.border,
+                    },
+                    focusedField === "employeeId" && styles.inputBoxFocused,
+                  ]}
+                >
                   <TextInput
                     testID="reg-employee-id"
                     accessibilityLabel="Employee ID"
@@ -387,6 +408,8 @@ export default function RegisterEmployeeScreen() {
                       setError("");
                       setEmployeeId(v);
                     }}
+                    onFocus={() => setFocusedField("employeeId")}
+                    onBlur={() => setFocusedField((f) => (f === "employeeId" ? null : f))}
                     placeholder="e.g. EMP001"
                     placeholderTextColor={colors.muted}
                     autoCapitalize="characters"
@@ -612,7 +635,16 @@ export default function RegisterEmployeeScreen() {
                 <T variant="caption" style={{ fontFamily: font.semibold, color: colors.onSurface }}>
                   New password
                 </T>
-                <View style={[styles.inputBox, { backgroundColor: colors.surface, borderColor: colors.border }]}>
+                <View
+                  style={[
+                    styles.inputBox,
+                    {
+                      backgroundColor: "#FFFFFF",
+                      borderColor: focusedField === "password" ? colors.brandPrimary : colors.border,
+                    },
+                    focusedField === "password" && styles.inputBoxFocused,
+                  ]}
+                >
                   <TextInput
                     testID="reg-password"
                     accessibilityLabel="New password"
@@ -621,6 +653,8 @@ export default function RegisterEmployeeScreen() {
                       setError("");
                       setPassword(v);
                     }}
+                    onFocus={() => setFocusedField("password")}
+                    onBlur={() => setFocusedField((f) => (f === "password" ? null : f))}
                     secureTextEntry={!showPassword}
                     placeholder="At least 12 characters"
                     placeholderTextColor={colors.muted}
@@ -653,7 +687,16 @@ export default function RegisterEmployeeScreen() {
                 <T variant="caption" style={{ fontFamily: font.semibold, color: colors.onSurface }}>
                   Confirm password
                 </T>
-                <View style={[styles.inputBox, { backgroundColor: colors.surface, borderColor: colors.border }]}>
+                <View
+                  style={[
+                    styles.inputBox,
+                    {
+                      backgroundColor: "#FFFFFF",
+                      borderColor: focusedField === "confirmPassword" ? colors.brandPrimary : colors.border,
+                    },
+                    focusedField === "confirmPassword" && styles.inputBoxFocused,
+                  ]}
+                >
                   <TextInput
                     testID="reg-confirm-password"
                     accessibilityLabel="Confirm password"
@@ -662,6 +705,8 @@ export default function RegisterEmployeeScreen() {
                       setError("");
                       setConfirmPassword(v);
                     }}
+                    onFocus={() => setFocusedField("confirmPassword")}
+                    onBlur={() => setFocusedField((f) => (f === "confirmPassword" ? null : f))}
                     secureTextEntry={!showConfirmPassword}
                     placeholder="Re-enter your password"
                     placeholderTextColor={colors.muted}
@@ -820,12 +865,16 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     paddingHorizontal: 14,
   },
+  inputBoxFocused: {
+    ...(Platform.OS === "web" ? ({ boxShadow: "0 0 0 2px rgba(2, 132, 199, 0.16)" } as any) : {}),
+  },
   input: {
     flex: 1,
     fontFamily: font.regular,
     fontSize: 15,
     paddingVertical: 11,
-    ...(Platform.OS === "web" ? ({ outlineStyle: "none", outlineWidth: 0 } as any) : {}),
+    backgroundColor: "transparent",
+    ...(Platform.OS === "web" ? ({ outline: "none", outlineStyle: "none", outlineWidth: 0, boxShadow: "none", borderWidth: 0 } as any) : {}),
   },
   otpRow: {
     flexDirection: "row",
