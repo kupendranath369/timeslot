@@ -172,6 +172,17 @@ async def update_leave_workflow(body: LeaveWorkflowConfigIn, user: dict = Depend
     return {"leave_workflow": dedup}
 
 
+UNLIMITED_LEAVE_TYPES = {"lwp", "on_duty", "academic"}
+
+
+def _balance_bucket(leave_type: str) -> Optional[str]:
+    if leave_type in UNLIMITED_LEAVE_TYPES:
+        return None
+    if leave_type in ("short_leave", "half_day"):
+        return "casual"
+    return leave_type
+
+
 @router.post("/workflow/leaves")
 async def submit_workflow_leave(body: WorkflowLeaveIn, user: dict = Depends(current_user)):
     oid = org_id_of(user)
@@ -187,6 +198,13 @@ async def submit_workflow_leave(body: WorkflowLeaveIn, user: dict = Depends(curr
 
     from services.attendance_service import get_org_attendance_bundle, is_weekly_off_date
     _, _, _, org_pol = await get_org_attendance_bundle(oid, user.get("office_id"))
+    hol_docs = await db.holidays.find({"org_id": oid}, {"_id": 0, "date": 1, "office_ids": 1}).to_list(300)
+    emp_off = user.get("office_id")
+    hol_dates = {
+        h["date"]
+        for h in hol_docs
+        if h.get("date") and (not h.get("office_ids") or emp_off in (h.get("office_ids") or []))
+    }
 
     short_hours: Optional[float] = None
     if body.short_leave:
@@ -231,16 +249,16 @@ async def submit_workflow_leave(body: WorkflowLeaveIn, user: dict = Depends(curr
         short_hours = round(diff_min / 60.0, 2)
         days = round(short_hours / 8.0, 2)
     elif body.half_day:
-        days = 0.5
+        days = 0.0 if (is_weekly_off_date(fd, org_pol) or fd.isoformat() in hol_dates) else 0.5
     else:
         days = 0.0
         cur = fd
         while cur <= td:
-            if not is_weekly_off_date(cur, org_pol):
+            if not is_weekly_off_date(cur, org_pol) and cur.isoformat() not in hol_dates:
                 days += 1.0
             cur += timedelta(days=1)
     if days <= 0:
-        raise HTTPException(400, "Selected dates contain no working days")
+        raise HTTPException(400, "Selected dates fall on weekends or holidays")
 
     # Acquire atomic per-user leave submission lock (multi-worker safe via unique _id)
     lock_id = f"leave_submit:{oid}:{user['id']}"
@@ -287,13 +305,15 @@ async def submit_workflow_leave(body: WorkflowLeaveIn, user: dict = Depends(curr
             else:
                 raise HTTPException(400, "You already have a leave request covering these dates")
 
-        if body.leave_type not in ("lwp", "on_duty", "academic"):
-            bal = float((user.get("leave_balance") or {}).get(body.leave_type, 0))
+        bucket = _balance_bucket(body.leave_type)
+        if bucket is not None:
+            bal = float((user.get("leave_balance") or {}).get(bucket, 0))
+            match_types = [bucket, "short_leave", "half_day"] if bucket == "casual" else [bucket]
             pend_rows = await db.leaves.find(
                 {
                     "org_id": oid,
                     "user_id": user["id"],
-                    "leave_type": body.leave_type,
+                    "leave_type": {"$in": match_types},
                     "status": {"$in": ["pending", "pending_hod", "pending_hr", "pending_principal"]},
                 },
                 {"_id": 0, "days": 1},
@@ -301,7 +321,7 @@ async def submit_workflow_leave(body: WorkflowLeaveIn, user: dict = Depends(curr
             pending_days = sum(float(p.get("days") or 0) for p in pend_rows)
             available = round(bal - pending_days, 2)
             if days > available:
-                raise HTTPException(400, f"Only {max(0.0, available):g} {body.leave_type} day(s) available")
+                raise HTTPException(400, f"Only {max(0.0, available):g} {bucket} day(s) available")
 
         wf = await _org_leave_workflow(oid)
         first_stage = wf[0]
@@ -521,26 +541,37 @@ async def decide_workflow_leave(
     if res.matched_count == 0:
         raise HTTPException(409, "Leave request already finalized")
 
-    emp = await db.users.find_one({"id": item["user_id"]}, NO_ID)
-    if emp:
-        bal = (emp.get("leave_balance") or {}).get(item["leave_type"], 0)
-        new_bal = max(0, round(bal - item["days"], 2))
-        await db.users.update_one({"id": item["user_id"]}, {"$set": {f"leave_balance.{item['leave_type']}": new_bal}})
+    emp = await db.users.find_one({"id": item["user_id"], "org_id": oid}, NO_ID)
+    bucket = _balance_bucket(str(item.get("leave_type") or ""))
+    if emp and bucket is not None:
+        bal = float((emp.get("leave_balance") or {}).get(bucket, 0))
+        new_bal = max(0.0, round(bal - float(item.get("days") or 0), 2))
+        await db.users.update_one({"id": item["user_id"], "org_id": oid}, {"$set": {f"leave_balance.{bucket}": new_bal}})
 
-    # Sync approved leave dates into attendance collection
-    cur_d = date.fromisoformat(item["from_date"])
-    end_d = date.fromisoformat(item["to_date"])
-    while cur_d <= end_d:
-        if cur_d.weekday() < 5:
-            await db.attendance.update_one(
-                {"user_id": item["user_id"], "date": cur_d.isoformat()},
-                {
-                    "$set": {"org_id": oid, "status": "leave", "mode": "leave", "leave_id": leave_id},
-                    "$setOnInsert": {"id": new_id(), "hours": 0, "regularized": False},
-                },
-                upsert=True,
-            )
-        cur_d += timedelta(days=1)
+    # Sync approved full/half-day leave dates into attendance collection (preserve punch records on short leave days)
+    if not item.get("short_leave"):
+        from services.attendance_service import get_org_attendance_bundle, is_weekly_off_date
+        emp_office = (emp or {}).get("office_id")
+        _, _, _, org_pol = await get_org_attendance_bundle(oid, emp_office)
+        hol_docs = await db.holidays.find({"org_id": oid}, {"_id": 0, "date": 1, "office_ids": 1}).to_list(300)
+        hol_dates = {
+            h["date"]
+            for h in hol_docs
+            if h.get("date") and (not h.get("office_ids") or emp_office in (h.get("office_ids") or []))
+        }
+        cur_d = date.fromisoformat(item["from_date"])
+        end_d = date.fromisoformat(item["to_date"])
+        while cur_d <= end_d:
+            if not is_weekly_off_date(cur_d, org_pol) and cur_d.isoformat() not in hol_dates:
+                await db.attendance.update_one(
+                    {"org_id": oid, "user_id": item["user_id"], "date": cur_d.isoformat()},
+                    {
+                        "$set": {"org_id": oid, "status": "leave", "mode": "leave", "leave_id": leave_id},
+                        "$setOnInsert": {"id": new_id(), "hours": 0, "regularized": False},
+                    },
+                    upsert=True,
+                )
+            cur_d += timedelta(days=1)
 
     await create_notification(
         oid,

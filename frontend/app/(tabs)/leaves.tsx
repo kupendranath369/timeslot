@@ -140,6 +140,7 @@ export default function Leaves() {
         : String(l.status ?? "").toLowerCase() === filter,
   );
   const bal: Record<string, number> = q.data?.balance ?? {};
+  const availableBal: Record<string, number> = q.data?.available_balance ?? bal;
   const policies = policiesQ.data ?? {};
 
   // Build balance cards from actual balance keys (always include casual, sick, earned plus any extra institution categories with numeric balances)
@@ -465,7 +466,7 @@ export default function Leaves() {
         visible={open}
         initialMode={sheetMode}
         onClose={() => setOpen(false)}
-        balance={bal}
+        balance={availableBal}
       />
     </View>
   );
