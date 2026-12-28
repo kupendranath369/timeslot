@@ -3,7 +3,7 @@ import * as WebBrowser from "expo-web-browser";
 import { createContext, ReactNode, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import { Platform } from "react-native";
 
-import { api, setApiToken, setUnauthorizedHandler, TOKEN_KEY } from "@/src/api";
+import { api, clearResourceTokenCache, setApiToken, setUnauthorizedHandler, TOKEN_KEY } from "@/src/api";
 import { queryClient } from "@/src/query-client";
 import { storage } from "@/src/utils/storage";
 
@@ -111,6 +111,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [googleBusy, setGoogleBusy] = useState(false);
 
   const saveSession = useCallback(async (res: AuthResponse) => {
+    clearResourceTokenCache();
     setApiToken(res.access_token);
     await storage.secureSet(TOKEN_KEY, res.access_token);
     queryClient.clear();
@@ -123,6 +124,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     try {
       await api("/auth/logout", { method: "POST" });
     } catch {}
+    clearResourceTokenCache();
     setApiToken(null);
     await storage.secureRemove(TOKEN_KEY);
     queryClient.clear();

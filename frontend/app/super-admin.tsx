@@ -3,17 +3,19 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import * as ImagePicker from "expo-image-picker";
 import { Redirect, router } from "expo-router";
 import { useState } from "react";
-import { Image, Modal, Platform, Pressable, RefreshControl, ScrollView, StyleSheet, View } from "react-native";
+import { Modal, Pressable, RefreshControl, ScrollView, StyleSheet, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
-import { api, API_BASE, authHeaders } from "@/src/api";
+import { api, API_BASE, authHeaders, clearResourceTokenCache } from "@/src/api";
 import { useAuth } from "@/src/auth";
 import { AquaWave, ClockInLogo } from "@/src/components/BrandMark";
+import { OrgLogoMark } from "@/src/components/OrgBrandingHeader";
 import { formatIST, SuperAdminSystemHealthPanel } from "@/src/components/Stage4B3Panels";
 import { Button, Card, Field, Segmented, StatusBadge, T } from "@/src/components/ui";
 import { fmtDate } from "@/src/format";
 import { font, radius, spacing, useTheme } from "@/src/theme";
 import { useToast } from "@/src/toast";
+import { uploadForm } from "@/src/utils/upload";
 
 const ORG_TYPES = ["College", "University", "School", "Company", "Hospital", "Other"] as const;
 const ORG_STATUSES = ["active", "pending", "suspended"] as const;
@@ -134,33 +136,62 @@ export default function SuperAdminPortal() {
 
   async function uploadLogoForOrg(orgId: string, asset: ImagePicker.ImagePickerAsset) {
     setLogoBusy(true);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 30_000);
     try {
-      const fd = new FormData();
-      if (Platform.OS === "web") {
-        const blob = await (await fetch(asset.uri)).blob();
-        fd.append("file", blob, asset.fileName || "logo.png");
-      } else {
-        fd.append("file", {
-          uri: asset.uri,
-          name: asset.fileName || "logo.jpg",
-          type: asset.mimeType || "image/jpeg",
-        } as any);
+      const nativeFile = (asset as any).file as Blob | undefined;
+      const mime = (asset.mimeType || nativeFile?.type || "").toLowerCase().split(";")[0].trim();
+      const allowedMimes = ["image/jpeg", "image/jpg", "image/png", "image/webp"];
+      if (mime && !allowedMimes.includes(mime)) {
+        throw new Error("Logo must be a JPG, PNG, or WebP image.");
       }
-      const res = await fetch(`${API_BASE}/super-admin/organisations/${orgId}/logo`, {
-        method: "POST",
+      const sizeBytes = asset.fileSize ?? nativeFile?.size ?? 0;
+      if (sizeBytes > 2 * 1024 * 1024) {
+        throw new Error("Logo file is too large (maximum 2 MB).");
+      }
+
+      const ext = mime === "image/jpeg" || mime === "image/jpg" ? "jpg" : mime === "image/webp" ? "webp" : "png";
+      const fileName = asset.fileName || (nativeFile as any)?.name || `logo.${ext}`;
+
+      const res = await uploadForm(`${API_BASE}/super-admin/organisations/${orgId}/logo`, {
+        files: {
+          file: {
+            uri: asset.uri,
+            name: fileName,
+            mimeType: mime || "image/png",
+            file: nativeFile ?? null,
+          },
+        },
         headers: authHeaders(),
-        body: fd,
+        signal: controller.signal,
       });
+
       if (!res.ok) {
         const d = await res.json().catch(() => ({}));
-        throw new Error(d?.detail || "Logo upload failed");
+        if (res.status === 401 || res.status === 403) {
+          throw new Error(d?.detail || "Your session does not have permission to upload logos. Please sign in again.");
+        }
+        if (res.status === 413) {
+          throw new Error("Logo file is too large (maximum 2 MB).");
+        }
+        throw new Error(d?.detail || `Logo upload failed (HTTP ${res.status}).`);
       }
+      clearResourceTokenCache();
       qc.invalidateQueries({ queryKey: ["sa-orgs"] });
       qc.invalidateQueries({ queryKey: ["sa-org-detail", orgId] });
+      qc.invalidateQueries({ queryKey: ["branding-me"] });
+      qc.invalidateQueries({ queryKey: ["dashboard-summary"] });
       toast("Organisation logo updated");
     } catch (e: any) {
-      toast(e?.message ?? "Logo upload failed", "error");
+      if (e?.name === "AbortError") {
+        toast("Logo upload timed out. Please check your connection and try again.", "error");
+      } else if (typeof e?.message === "string" && /failed to fetch|network request failed/i.test(e.message)) {
+        toast("Unable to reach the server to upload the logo. Please check your connection and try again.", "error");
+      } else {
+        toast(e?.message ?? "Logo upload failed", "error");
+      }
     } finally {
+      clearTimeout(timer);
       setLogoBusy(false);
     }
   }
@@ -173,9 +204,8 @@ export default function SuperAdminPortal() {
     }
     const picked = await ImagePicker.launchImageLibraryAsync({
       mediaTypes: ["images"],
-      allowsEditing: true,
-      aspect: [1, 1],
-      quality: 0.8,
+      allowsEditing: false,
+      quality: 0.9,
     });
     if (picked.canceled || !picked.assets?.length) return;
     if (immediateOrgId) {
@@ -535,17 +565,20 @@ export default function SuperAdminPortal() {
                 </T>
               </Card>
             ) : (
-              (orgs.data ?? []).map((o) => {
-                const logoSrc = o.logo_url
-                  ? o.logo_url.startsWith("http")
-                    ? o.logo_url
-                    : `${API_BASE.replace(/\/api$/, "")}${o.logo_url}`
-                  : null;
-                return (
+              (orgs.data ?? []).map((o) => (
                   <Card key={o.id} style={{ gap: spacing.sm }} testID={`sa-org-card-${o.id}`}>
                     <View style={styles.orgTop}>
-                      {logoSrc ? (
-                        <Image source={{ uri: logoSrc }} style={styles.orgLogo} />
+                      {o.logo_url ? (
+                        <View style={styles.orgLogo}>
+                          <OrgLogoMark
+                            overrideOrgId={o.id}
+                            overrideOrgName={o.name}
+                            overrideLogoUrl={o.logo_url}
+                            maxWidth={44}
+                            maxHeight={44}
+                            testID={`sa-org-logo-${o.id}`}
+                          />
+                        </View>
                       ) : (
                         <View style={[styles.orgLogoFallback, { backgroundColor: colors.brandTertiary }]}>
                           <T variant="h3" color="brandPrimary">
@@ -609,8 +642,7 @@ export default function SuperAdminPortal() {
                       )}
                     </View>
                   </Card>
-                );
-              })
+                ))
             )}
           </View>
         ) : tab === "health" ? (
@@ -933,6 +965,28 @@ export default function SuperAdminPortal() {
                           loading={logoBusy}
                           onPress={() => pickLogo(detailOrg.id)}
                         />
+                        {!!detailOrg.logo_url && (
+                          <Button
+                            small
+                            variant="secondary"
+                            icon="trash-outline"
+                            title="Remove"
+                            loading={logoBusy}
+                            onPress={async () => {
+                              setLogoBusy(true);
+                              try {
+                                await api(`/super-admin/organisations/${detailOrg.id}/logo`, { method: "DELETE" });
+                                qc.invalidateQueries({ queryKey: ["sa-orgs"] });
+                                qc.invalidateQueries({ queryKey: ["org-branding"] });
+                                toast("Organisation logo removed");
+                              } catch (e: any) {
+                                toast(e?.message ?? "Could not remove logo", "error");
+                              } finally {
+                                setLogoBusy(false);
+                              }
+                            }}
+                          />
+                        )}
                         <Button
                           small
                           variant="secondary"

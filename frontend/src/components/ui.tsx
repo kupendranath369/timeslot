@@ -31,7 +31,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { API_BASE, buildAuthorizedUrl } from "@/src/api";
 import { useAuth } from "@/src/auth";
 import { initials } from "@/src/format";
-import { AquaWave, ClockInLogo } from "@/src/components/BrandMark";
+import { AuthenticatedHeader } from "@/src/components/OrgBrandingHeader";
 import { font, makeStyles, radius, shadows, spacing, ThemeColors, useTheme } from "@/src/theme";
 
 export type IconName = ComponentProps<typeof Ionicons>["name"];
@@ -281,16 +281,42 @@ export function ChipRow<K extends string>({ options, value, onChange, testID }: 
 }
 
 // ---------------------------------------------------------------- Field
-export function Field({ label, error, style, ...props }: TextInputProps & { label: string; error?: string }) {
+export function Field({ label, error, style, onFocus, onBlur, ...props }: TextInputProps & { label: string; error?: string }) {
   const { colors } = useTheme();
+  const [focused, setFocused] = useState(false);
   return (
     <View style={{ gap: spacing.xs }}>
       <T variant="label">{label}</T>
-      <TextInput
-        placeholderTextColor={colors.muted}
-        {...props}
-        style={[styles.input, { backgroundColor: colors.surfaceSecondary, color: colors.onSurface, borderColor: error ? colors.error : colors.border }, props.multiline && { minHeight: 84, textAlignVertical: "top", paddingTop: spacing.md }, style]}
-      />
+      <View
+        style={[
+          styles.fieldBox,
+          {
+            backgroundColor: "#FFFFFF",
+            borderColor: error ? colors.error : focused ? "#2563EB" : "#E2E8F0",
+          },
+          focused && !error && styles.fieldBoxFocused,
+          props.multiline && { minHeight: 84, alignItems: "flex-start" },
+        ]}
+      >
+        <TextInput
+          placeholderTextColor={colors.muted}
+          {...props}
+          onFocus={(e) => {
+            setFocused(true);
+            onFocus?.(e);
+          }}
+          onBlur={(e) => {
+            setFocused(false);
+            onBlur?.(e);
+          }}
+          style={[
+            styles.input,
+            { color: colors.onSurface },
+            props.multiline && { minHeight: 76, textAlignVertical: "top", paddingTop: spacing.sm },
+            style,
+          ]}
+        />
+      </View>
       {!!error && (
         <T variant="caption" color="error">
           {error}
@@ -390,24 +416,16 @@ export function Avatar({ name, email, photoUrl, size = 40 }: { name?: string; em
 // ---------------------------------------------------------------- Tab header (sticky, outside scroll)
 export function TabHeader({ title, subtitle }: { title: string; subtitle?: string; approvals?: number }) {
   const { user } = useAuth();
-  const { colors } = useTheme();
-  const insets = useSafeAreaInsets();
   return (
-    <View style={[styles.header, { paddingTop: insets.top + spacing.sm, backgroundColor: colors.surface, borderBottomColor: colors.divider }]}>
-      <AquaWave width={210} height={82} />
-      <View style={{ flex: 1, gap: 4, zIndex: 2 }}>
-        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginBottom: 4 }}>
-          <ClockInLogo size={26} wordmarkSize={16} />
-          <Pressable testID="header-profile-button" onPress={() => router.push("/profile")} hitSlop={6}>
-            <Avatar name={user?.name} email={user?.email} photoUrl={user?.profile_photo_url} size={36} />
-          </Pressable>
-        </View>
-        <T variant="title" numberOfLines={1} testID="screen-title">
-          {title}
-        </T>
-        {subtitle && <T variant="caption" style={{ fontSize: 13 }}>{subtitle}</T>}
-      </View>
-    </View>
+    <AuthenticatedHeader
+      title={title}
+      subtitle={subtitle}
+      right={
+        <Pressable testID="header-profile-button" onPress={() => router.push("/profile")} hitSlop={6}>
+          <Avatar name={user?.name} email={user?.email} photoUrl={user?.profile_photo_url} size={36} />
+        </Pressable>
+      }
+    />
   );
 }
 
@@ -463,7 +481,25 @@ const styles = StyleSheet.create({
   segText: { fontFamily: font.semibold, fontSize: 13 },
   chip: { height: 36, flexShrink: 0, flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 14, borderRadius: radius.pill, borderWidth: 1 },
   chipText: { fontFamily: font.medium, fontSize: 13 },
-  input: { minHeight: 48, borderRadius: radius.md, borderWidth: 1, paddingHorizontal: spacing.md, fontFamily: font.regular, fontSize: 15 },
+  fieldBox: {
+    minHeight: 48,
+    borderRadius: 14,
+    borderWidth: 1.5,
+    paddingHorizontal: spacing.md,
+    justifyContent: "center",
+  },
+  fieldBoxFocused: {
+    ...(Platform.OS === "web" ? ({ boxShadow: "0 0 0 3px rgba(37, 99, 235, 0.12)" } as any) : {}),
+  },
+  input: {
+    width: "100%",
+    minHeight: 44,
+    paddingVertical: 10,
+    fontFamily: font.regular,
+    fontSize: 15,
+    backgroundColor: "transparent",
+    ...(Platform.OS === "web" ? ({ outline: "none", outlineStyle: "none", outlineWidth: 0, boxShadow: "none", borderWidth: 0 } as any) : {}),
+  },
   sheet: { borderTopLeftRadius: radius.lg, borderTopRightRadius: radius.lg, maxHeight: "92%" },
   handle: { width: 40, height: 5, borderRadius: 3, alignSelf: "center", marginTop: spacing.sm },
   sheetHeader: { flexDirection: "row", alignItems: "center", paddingHorizontal: spacing.lg, paddingVertical: spacing.md },

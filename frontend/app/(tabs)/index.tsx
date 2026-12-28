@@ -9,7 +9,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { api } from "@/src/api";
 import { Role, useAuth } from "@/src/auth";
-import { AquaWave, ClockInLogo } from "@/src/components/BrandMark";
+import { AuthenticatedHeader } from "@/src/components/OrgBrandingHeader";
 import { NotificationBell } from "@/src/components/NotificationsSheet";
 import { PunchCard } from "@/src/components/PunchCard";
 import { RegularizeSheet } from "@/src/components/RegularizeSheet";
@@ -109,11 +109,10 @@ export default function Home() {
 
   return (
     <View style={{ flex: 1, backgroundColor: colors.surface }} testID="home-screen">
-      {/* Aqua Crystal Brand Header matching 01-Punch.png */}
-      <View style={[styles.headerWrap, { paddingTop: insets.top + spacing.sm, backgroundColor: colors.surface }]}>
-        <AquaWave />
-        <View style={[styles.headerTopRow, { maxWidth: isDesktop ? 920 : 620, width: "100%", alignSelf: "center" }]}>
-          <ClockInLogo size={38} wordmarkSize={22} />
+      {/* Redesigned White Authenticated Header: 32x32 Clock-In symbol left, Org Logo centered, Bell + 36x36 Avatar right */}
+      <AuthenticatedHeader
+        maxWidth={isDesktop ? 920 : 620}
+        right={
           <View style={styles.headerActions}>
             <NotificationBell />
             <Pressable
@@ -125,12 +124,12 @@ export default function Home() {
                 name={d?.user?.name ?? user?.name}
                 email={d?.user?.email ?? user?.email}
                 photoUrl={user?.profile_photo_url ?? d?.user?.profile_photo_url}
-                size={40}
+                size={36}
               />
             </Pressable>
           </View>
-        </View>
-      </View>
+        }
+      />
 
       {/* Multi-Role Switcher Bar (only shown if user has multiple backend-authorized roles) */}
       {(user?.roles?.length ?? 0) > 1 && (

@@ -818,7 +818,7 @@ async def dashboard_summary(user: dict = Depends(current_user)):
     oid = org_id_of(user)
     org = await db.organisations.find_one(
         {"id": oid},
-        {"_id": 0, "id": 1, "name": 1, "category": 1, "timezone": 1, "joining_code": 1, "attendance_config": 1, "attendance_methods": 1, "attendance_policy": 1, "education_mode": 1},
+        {"_id": 0, "id": 1, "name": 1, "logo_url": 1, "logo_version": 1, "category": 1, "timezone": 1, "joining_code": 1, "attendance_config": 1, "attendance_methods": 1, "attendance_policy": 1, "education_mode": 1},
     )
     org_tz = (org or {}).get("timezone") or ((org or {}).get("attendance_policy") or {}).get("timezone") or "Asia/Kolkata"
     settings, office, rec, anns = await asyncio.gather(

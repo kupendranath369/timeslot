@@ -6,6 +6,7 @@ import { Platform, Pressable, ScrollView, StyleSheet, Text, View } from "react-n
 
 import { useAuth } from "@/src/auth";
 import { ClockInLogo } from "@/src/components/BrandMark";
+import { OrgLogoMark } from "@/src/components/OrgBrandingHeader";
 import { OfflineBanner } from "@/src/components/OfflineBanner";
 import { TopNotificationBar } from "@/src/components/TopNotificationBar";
 import { font, radius, spacing, useBreakpoint, useTheme } from "@/src/theme";
@@ -60,7 +61,10 @@ export default function TabsLayout() {
           ]}
         >
           <View style={[styles.sidebarTop, { borderBottomColor: colors.divider }]}>
-            <ClockInLogo size={30} showWordmark={!collapsed} wordmarkSize={18} />
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flex: 1, overflow: "hidden" }}>
+              <ClockInLogo size={32} showWordmark={false} />
+              {!collapsed && <OrgLogoMark maxWidth={128} maxHeight={34} testID="sidebar-org-branding" />}
+            </View>
             <Pressable
               onPress={() => setCollapsed((v) => !v)}
               hitSlop={8}
