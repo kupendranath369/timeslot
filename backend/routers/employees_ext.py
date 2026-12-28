@@ -210,11 +210,10 @@ async def upload_my_photo(file: UploadFile = File(...), user: dict = Depends(cur
     key, ctype = build_org_key(storage_scope_org, "avatars", user["id"], verified_ct)
     store = get_storage()
     result = await run_in_threadpool(store.put_bytes, key, raw, ctype)
-    old_key = user.get("profile_photo_key")
 
     photo_url = f"/me/photo/{user['id']}?v={int(now_utc().timestamp() * 1000)}"
     user_q = {"id": user["id"]} if is_sa else org_filter(user, {"id": user["id"]})
-    await db.users.update_one(
+    prev_doc = await db.users.find_one_and_update(
         user_q,
         {
             "$set": {
@@ -223,14 +222,18 @@ async def upload_my_photo(file: UploadFile = File(...), user: dict = Depends(cur
                 "profile_photo_mime": ctype,
             }
         },
+        projection={"profile_photo_key": 1},
     )
-    # Delete the previous photo only AFTER MongoDB succeeds so a failed replacement
-    # can never destroy the employee's existing photograph.
+    old_key = (prev_doc or {}).get("profile_photo_key") or user.get("profile_photo_key")
+    # Delete the superseded photo only AFTER MongoDB succeeds AND only if it is
+    # not the currently referenced photograph (safe under simultaneous replacements).
     if old_key and old_key != result["path"]:
-        try:
-            await run_in_threadpool(store.delete, old_key)
-        except Exception:
-            pass
+        curr_doc = await db.users.find_one(user_q, {"_id": 0, "profile_photo_key": 1})
+        if not curr_doc or curr_doc.get("profile_photo_key") != old_key:
+            try:
+                await run_in_threadpool(store.delete, old_key)
+            except Exception:
+                pass
     await record_audit(oid, user["id"], "profile_photo_updated", "user", user["id"])
     return {"profile_photo_url": photo_url}
 

@@ -51,6 +51,9 @@ class _AsyncColl:
     async def update_one(self, flt, upd, upsert=False):
         return self._c.update_one(flt, upd, upsert=upsert)
 
+    async def find_one_and_update(self, flt, upd, projection=None, **kw):
+        return self._c.find_one_and_update(flt, upd, projection=projection, **kw)
+
 
 class _AsyncDB:
     def __init__(self):
@@ -227,12 +230,12 @@ class Stage5D6KProfilePhotoTests(unittest.TestCase):
             self.assertIn(orig_key, self.storage.objects)
 
             # Simulate MongoDB failure AFTER put_bytes -> existing photo MUST NOT be deleted
-            orig_update = self.db.users.update_one
+            orig_fau = self.db.users.find_one_and_update
 
-            async def failing_update(*args, **kwargs):
+            async def failing_fau(*args, **kwargs):
                 raise RuntimeError("Simulated MongoDB outage")
 
-            self.db.users.update_one = failing_update
+            self.db.users.find_one_and_update = failing_fau
             try:
                 with self.assertRaises(RuntimeError):
                     await employees_ext.upload_my_photo(
@@ -240,16 +243,26 @@ class Stage5D6KProfilePhotoTests(unittest.TestCase):
                         user=u_doc,
                     )
             finally:
-                self.db.users.update_one = orig_update
+                self.db.users.find_one_and_update = orig_fau
 
             self.assertIn(orig_key, self.storage.objects)
             self.assertNotIn(orig_key, self.storage.deleted)
 
+            # Simultaneous photo replacements: currently referenced photo MUST remain intact in storage
+            await asyncio.gather(
+                employees_ext.upload_my_photo(file=_make_upload(JPG_V2, "c1.jpg", "image/jpeg"), user=u_doc),
+                employees_ext.upload_my_photo(file=_make_upload(WEBP_V3, "c2.webp", "image/webp"), user=u_doc),
+            )
+            after_doc = await self.db.users.find_one({"id": self.emp_a["id"]})
+            active_key = after_doc["profile_photo_key"]
+            self.assertIsNotNone(active_key)
+            self.assertIn(active_key, self.storage.objects)
+
             # Delete photo -> storage object deleted and DB cleared
-            del_res = await employees_ext.delete_my_photo(user=u_doc)
+            del_res = await employees_ext.delete_my_photo(user=after_doc)
             self.assertTrue(del_res["ok"])
             self.assertIsNone(del_res["profile_photo_url"])
-            self.assertIn(orig_key, self.storage.deleted)
+            self.assertIn(active_key, self.storage.deleted)
 
         self._run(scenario())
 
