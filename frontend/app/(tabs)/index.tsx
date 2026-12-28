@@ -90,11 +90,16 @@ export default function Home() {
   const missedCheckout = (monthQ.data?.logs ?? []).find(
     (l: any) => l.date < todayIso && l.punch_in && !l.punch_out,
   );
-  const PRIMARY_ACTIONS: { label: string; icon: string; onPress: () => void }[] = [
-    { label: "Leave", icon: "calendar-outline", onPress: () => router.push("/(tabs)/leaves") },
-    { label: "Payslips", icon: "document-text-outline", onPress: () => router.push("/(tabs)/pay") },
-    { label: "Shifts", icon: "time-outline", onPress: () => router.push("/(tabs)/attendance") },
-    { label: "Holidays", icon: "sunny-outline", onPress: () => router.push("/(tabs)/events") },
+  const monthLogs: any[] = monthQ.data?.logs ?? [];
+  const monthPresent = monthQ.data?.summary?.present ?? monthLogs.filter((l: any) => ["present", "late", "wfh", "half_day"].includes(String(l.status ?? "").toLowerCase())).length;
+  const monthLeave = monthQ.data?.summary?.leave ?? monthLogs.filter((l: any) => String(l.status ?? "").toLowerCase().includes("leave")).length;
+  const monthAbsent = monthQ.data?.summary?.absent ?? monthLogs.filter((l: any) => String(l.status ?? "").toLowerCase() === "absent").length;
+
+  const PASTEL_QUICK_ACTIONS: { label: string; subtitle: string; icon: string; bg: string; tint: string; onPress: () => void }[] = [
+    { label: "Apply Leave", subtitle: "Casual, sick & earned", icon: "calendar-outline", bg: colors.infoPanel, tint: colors.brandPrimary, onPress: () => router.push("/(tabs)/leaves") },
+    { label: "Short Leave", subtitle: "Quick hourly pass", icon: "time-outline", bg: colors.lavenderPanel, tint: colors.purple, onPress: () => router.push("/(tabs)/leaves") },
+    { label: "Payslips", subtitle: "Monthly salary slips", icon: "document-text-outline", bg: colors.mintPanel, tint: colors.success, onPress: () => router.push("/(tabs)/pay") },
+    { label: "Holidays", subtitle: "Calendar & events", icon: "sunny-outline", bg: colors.amberPanel, tint: colors.warning, onPress: () => router.push("/(tabs)/events") },
   ];
   const MORE_SERVICES: { label: string; icon: string; onPress: () => void }[] = [
     { label: "Regularise", icon: "create-outline", onPress: () => { setRegDate(undefined); setRegOpen(true); } },
@@ -335,28 +340,37 @@ export default function Home() {
               )}
             </Animated.View>
 
-            {/* Quick Actions Row 1: Leave | Payslips | Shifts | Holidays */}
-            <Animated.View entering={FadeInDown.delay(60).duration(220)} style={[styles.quickStrip, { borderBottomColor: colors.divider }]}>
-              {PRIMARY_ACTIONS.map((t, idx) => (
+            {/* Four Pastel Quick Action Cards: Apply Leave, Short Leave, Payslips, Holidays */}
+            <Animated.View entering={FadeInDown.delay(60).duration(220)} style={styles.pastelGrid} testID="home-quick-actions">
+              {PASTEL_QUICK_ACTIONS.map((t) => (
                 <Pressable
                   key={t.label}
                   onPress={t.onPress}
                   style={({ pressed }) => [
-                    styles.quickItem,
-                    idx < PRIMARY_ACTIONS.length - 1 && { borderRightWidth: 1, borderRightColor: colors.divider },
-                    { opacity: pressed ? 0.72 : 1 },
+                    styles.pastelCard,
+                    {
+                      backgroundColor: t.bg,
+                      borderColor: colors.border,
+                      opacity: pressed ? 0.8 : 1,
+                      flexBasis: isDesktop ? "23%" : "47%",
+                    },
                   ]}
                 >
-                  <Ionicons name={t.icon as any} size={24} color={colors.brandPrimary} />
-                  <T variant="caption" color="onSurface" style={{ fontFamily: font.medium, fontSize: 13 }} numberOfLines={1}>
+                  <View style={[styles.pastelIconWrap, { backgroundColor: colors.surfaceSecondary }]}>
+                    <Ionicons name={t.icon as any} size={20} color={t.tint} />
+                  </View>
+                  <T variant="bodyMedium" color="onSurface" style={{ fontFamily: font.semibold }} numberOfLines={1}>
                     {t.label}
+                  </T>
+                  <T variant="caption" color="muted" numberOfLines={1} style={{ fontSize: 11 }}>
+                    {t.subtitle}
                   </T>
                 </Pressable>
               ))}
             </Animated.View>
 
-            {/* Quick Actions Row 2 (identical style): Regularise | Performance | Workplace | Academic */}
-            <Animated.View entering={FadeInDown.delay(80).duration(220)} style={[styles.quickStrip, { borderBottomColor: colors.divider, marginTop: -spacing.sm }]}>
+            {/* Secondary Utilities Strip */}
+            <Animated.View entering={FadeInDown.delay(80).duration(220)} style={[styles.quickStrip, { borderBottomColor: colors.divider }]}>
               {MORE_SERVICES.map((t, idx) => (
                 <Pressable
                   key={t.label}
@@ -367,45 +381,83 @@ export default function Home() {
                     { opacity: pressed ? 0.72 : 1 },
                   ]}
                 >
-                  <Ionicons name={t.icon as any} size={24} color={colors.brandPrimary} />
-                  <T variant="caption" color="onSurface" style={{ fontFamily: font.medium, fontSize: 13 }} numberOfLines={1}>
+                  <Ionicons name={t.icon as any} size={22} color={colors.brandPrimary} />
+                  <T variant="caption" color="onSurface" style={{ fontFamily: font.medium, fontSize: 12 }} numberOfLines={1}>
                     {t.label}
                   </T>
                 </Pressable>
               ))}
             </Animated.View>
 
-            {/* My Day Timeline (matching 01-Punch.png) */}
-            <Animated.View entering={FadeInDown.delay(90).duration(220)} style={{ gap: spacing.sm }} testID="my-day-section">
-              <SectionTitle title="My day" />
+            {/* Monthly Attendance Summary (Present / Leave / Absent — real monthQ data) */}
+            <Animated.View entering={FadeInDown.delay(90).duration(220)} style={{ gap: spacing.sm }} testID="home-monthly-summary">
+              <SectionTitle
+                title={`${clock.format("MMMM")} Summary`}
+                action="Attendance"
+                onAction={() => router.push("/(tabs)/attendance")}
+              />
+              <View style={styles.summaryRow}>
+                <Card style={[styles.summaryCard, { backgroundColor: colors.mintPanel, borderColor: colors.border }]}>
+                  <T variant="display" style={{ color: colors.success, fontSize: 26 }}>
+                    {monthPresent}
+                  </T>
+                  <T variant="caption" color="onSurface" style={{ fontFamily: font.medium }}>
+                    Present
+                  </T>
+                </Card>
+                <Card style={[styles.summaryCard, { backgroundColor: colors.amberPanel, borderColor: colors.border }]}>
+                  <T variant="display" style={{ color: colors.warning, fontSize: 26 }}>
+                    {monthLeave}
+                  </T>
+                  <T variant="caption" color="onSurface" style={{ fontFamily: font.medium }}>
+                    Leave
+                  </T>
+                </Card>
+                <Card style={[styles.summaryCard, { backgroundColor: colors.errorSoft, borderColor: colors.border }]}>
+                  <T variant="display" style={{ color: colors.error, fontSize: 26 }}>
+                    {monthAbsent}
+                  </T>
+                  <T variant="caption" color="onSurface" style={{ fontFamily: font.medium }}>
+                    Absent
+                  </T>
+                </Card>
+              </View>
+            </Animated.View>
+
+            {/* Announcements Card with View All */}
+            <Animated.View entering={FadeInDown.delay(100).duration(220)} style={{ gap: spacing.sm }} testID="home-announcements-section">
+              <SectionTitle
+                title="Announcements"
+                action="View All"
+                onAction={() => router.push("/(tabs)/announcements")}
+              />
               <Card style={{ gap: 0, paddingVertical: spacing.xs }}>
-                <View style={[styles.dayRow, { borderBottomColor: colors.divider }]}>
-                  <T variant="mono" color="onSurface" style={{ width: 84 }}>
-                    {d?.settings?.shift_start ?? "09:00"}
-                  </T>
-                  <View style={[styles.dayDivider, { backgroundColor: colors.divider }]} />
-                  <T variant="body" color="onSurface" style={{ flex: 1 }}>
-                    {(schedQ.data?.days?.[0]?.shift_name) ?? "Regular shift"} ({d?.settings?.shift_start ?? "09:00"} – {d?.settings?.shift_end ?? "17:30"})
-                  </T>
-                </View>
-                {(d.announcements ?? []).slice(0, 2).map((a: any, i: number) => (
-                  <Pressable
-                    key={a.id}
-                    onPress={() => router.push("/(tabs)/announcements")}
-                    style={[
-                      styles.dayRow,
-                      i < Math.min(2, (d.announcements ?? []).length) - 1 && { borderBottomColor: colors.divider, borderBottomWidth: 1 },
-                    ]}
-                  >
-                    <T variant="caption" color="brandPrimary" style={{ width: 84, fontFamily: font.semibold }}>
-                      Notice
-                    </T>
-                    <View style={[styles.dayDivider, { backgroundColor: colors.divider }]} />
-                    <T variant="body" color="onSurface" numberOfLines={1} style={{ flex: 1 }}>
-                      {a.title}
-                    </T>
-                  </Pressable>
-                ))}
+                {(d.announcements ?? []).length === 0 ? (
+                  <View style={{ paddingVertical: spacing.sm }}>
+                    <T variant="caption" color="muted">No recent institutional notices.</T>
+                  </View>
+                ) : (
+                  (d.announcements ?? []).slice(0, 3).map((a: any, i: number) => (
+                    <Pressable
+                      key={a.id}
+                      onPress={() => router.push("/(tabs)/announcements")}
+                      style={[
+                        styles.dayRow,
+                        i < Math.min(3, (d.announcements ?? []).length) - 1 && { borderBottomColor: colors.divider, borderBottomWidth: 1 },
+                      ]}
+                    >
+                      <View style={{ flex: 1, gap: 2 }}>
+                        <T variant="bodyMedium" color="onSurface" numberOfLines={1}>
+                          {a.title}
+                        </T>
+                        <T variant="caption" color="muted" style={{ fontSize: 11 }}>
+                          {a.created_at ? dayjs(a.created_at).format("DD MMM, hh:mm A") : "Notice"}
+                        </T>
+                      </View>
+                      <Ionicons name="chevron-forward" size={16} color={colors.muted} />
+                    </Pressable>
+                  ))
+                )}
               </Card>
             </Animated.View>
 
@@ -616,5 +668,37 @@ const styles = StyleSheet.create({
     maxWidth: 440,
     borderWidth: 1,
     gap: spacing.md,
+  },
+  pastelGrid: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: spacing.sm,
+  },
+  pastelCard: {
+    flexGrow: 1,
+    minWidth: 140,
+    minHeight: 92,
+    padding: spacing.md,
+    borderRadius: radius.lg,
+    borderWidth: 1,
+    gap: 6,
+  },
+  pastelIconWrap: {
+    width: 36,
+    height: 36,
+    borderRadius: radius.md,
+    alignItems: "center",
+    justifyContent: "center",
+    marginBottom: 2,
+  },
+  summaryRow: {
+    flexDirection: "row",
+    gap: spacing.sm,
+  },
+  summaryCard: {
+    flex: 1,
+    alignItems: "center",
+    paddingVertical: spacing.md,
+    gap: 2,
   },
 });

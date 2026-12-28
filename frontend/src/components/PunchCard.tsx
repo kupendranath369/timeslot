@@ -2,8 +2,9 @@ import { Ionicons } from "@react-native-vector-icons/ionicons";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import dayjs from "dayjs";
 import * as Location from "expo-location";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Platform, Pressable, StyleSheet, View } from "react-native";
+import Svg, { Path, Rect } from "react-native-svg";
 
 import { api } from "@/src/api";
 import { Button, T } from "@/src/components/ui";
@@ -83,6 +84,12 @@ export function PunchCard({
   const [wfh, setWfh] = useState(false);
   const [locStatus, setLocStatus] = useState<string>("");
   const [pendingReqId, setPendingReqId] = useState<string | null>(null);
+  const [nowTick, setNowTick] = useState(() => dayjs());
+
+  useEffect(() => {
+    const id = setInterval(() => setNowTick(dayjs()), 30000);
+    return () => clearInterval(id);
+  }, []);
 
   const running = !!today?.punch_in && !today?.punch_out;
   const completed = !!today?.punch_in && !!today?.punch_out;
@@ -149,19 +156,43 @@ export function PunchCard({
         {
           backgroundColor: colors.attendancePanel,
           borderColor: colors.border,
+          position: "relative",
+          overflow: "hidden",
         },
       ]}
     >
-      {/* Top Meta Row: Shift & Optional WFH Toggle */}
+      {/* Subtle Campus / Workplace Silhouette Illustration */}
+      <View pointerEvents="none" style={styles.campusArt}>
+        <Svg width={132} height={74} viewBox="0 0 132 74" fill="none">
+          <Rect x="10" y="28" width="28" height="46" rx="4" fill="#2563EB" opacity="0.08" />
+          <Rect x="44" y="12" width="42" height="62" rx="5" fill="#0F766E" opacity="0.09" />
+          <Rect x="92" y="34" width="30" height="40" rx="4" fill="#2563EB" opacity="0.07" />
+          <Rect x="54" y="22" width="8" height="8" rx="1.5" fill="#FFFFFF" opacity="0.7" />
+          <Rect x="68" y="22" width="8" height="8" rx="1.5" fill="#FFFFFF" opacity="0.7" />
+          <Rect x="54" y="36" width="8" height="8" rx="1.5" fill="#FFFFFF" opacity="0.7" />
+          <Rect x="68" y="36" width="8" height="8" rx="1.5" fill="#FFFFFF" opacity="0.7" />
+          <Path d="M0 73H132" stroke="#0F766E" strokeOpacity="0.14" strokeWidth="2" />
+        </Svg>
+      </View>
+
+      {/* Top Meta Row: Current Time, Shift & Optional WFH Toggle */}
       <View style={styles.metaRow} testID="geo-punch-card">
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1 }}>
-          <Ionicons name="locate-outline" size={15} color={colors.brandPrimary} />
-          <T variant="caption" color="onSurface" numberOfLines={1} style={{ fontFamily: font.medium }}>
-            {locStatus ||
-              (office
-                ? `${office.name} · ${settings?.shift_start ?? "09:00"}–${settings?.shift_end ?? "17:00"}`
-                : `Shift ${settings?.shift_start ?? "09:00"}–${settings?.shift_end ?? "17:00"}`)}
-          </T>
+        <View style={{ flex: 1, gap: 2 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+            <Ionicons name="time-outline" size={15} color={colors.brandPrimary} />
+            <T variant="bodyMedium" color="onSurface" style={{ fontVariant: ["tabular-nums"], fontFamily: font.semibold }}>
+              {nowTick.format("hh:mm A")}
+            </T>
+            <T variant="caption" color="muted">
+              · Shift {settings?.shift_start ?? "09:00"}–{settings?.shift_end ?? "17:00"}
+            </T>
+          </View>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+            <Ionicons name="locate-outline" size={14} color={colors.success} />
+            <T variant="caption" color="muted" numberOfLines={1} style={{ fontFamily: font.medium }}>
+              {locStatus || (office ? `${office.name} · Location ready` : "Verified workplace ready")}
+            </T>
+          </View>
         </View>
         {!today?.punch_in && (
           <Pressable
@@ -184,7 +215,7 @@ export function PunchCard({
         )}
       </View>
 
-      {/* Check In & Check Out Timings Row (no live clock clutter) */}
+      {/* Check In & Check Out Timings Row */}
       <View style={styles.timingsRow} testID="home-checkin-checkout-timings">
         <View style={[styles.timingCard, { backgroundColor: colors.surfaceSecondary, borderColor: colors.border }]}>
           <View style={styles.timingHead}>
@@ -217,29 +248,30 @@ export function PunchCard({
         </View>
       </View>
 
-      {/* Compact Status Indicator */}
+      {/* Live Elapsed / Completed Status Pill */}
       {completed ? (
-        <View style={styles.statusRow}>
-          <Ionicons name="checkmark" size={18} color={colors.success} />
+        <View style={[styles.statusPill, { backgroundColor: colors.mintPanel }]}>
+          <Ionicons name="checkmark-circle" size={18} color={colors.success} />
           <T variant="bodyMedium" color="onSurface">
             Shift complete · {today?.hours ?? 0}h worked
           </T>
         </View>
       ) : running ? (
-        <View style={styles.statusRow}>
-          <Ionicons name="checkmark" size={18} color={colors.success} />
-          <T variant="caption" color="onSurface">
+        <View style={[styles.statusPill, { backgroundColor: colors.surfaceSecondary }]}>
+          <Ionicons name="pulse-outline" size={16} color={colors.punchOutTeal} />
+          <T variant="caption" color="onSurface" style={{ fontFamily: font.semibold }}>
             {formatElapsed(today?.punch_in)} · {today?.mode === "wfh" ? "Work From Home" : "Geo Verified"}
           </T>
         </View>
       ) : null}
 
-      {/* Primary Rectangular Crystal Blue Action Button */}
+      {/* Primary Action Button: Crystal Blue for Punch In, Deep Teal for Punch Out */}
       {!completed && (
         <Button
           title={running ? "Punch Out" : wfh ? "Punch In (WFH)" : "Punch In"}
           icon={running ? "log-out-outline" : "log-in-outline"}
           variant="primary"
+          style={running ? { backgroundColor: colors.punchOutTeal } : undefined}
           loading={punchMutation.isPending}
           disabled={punchMutation.isPending}
           onPress={() => punchMutation.mutate()}
@@ -277,6 +309,21 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
     gap: 6,
+  },
+  statusPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 6,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderRadius: radius.pill,
+  },
+  campusArt: {
+    position: "absolute",
+    right: 6,
+    top: 2,
+    zIndex: 0,
   },
   timingsRow: {
     flexDirection: "row",
