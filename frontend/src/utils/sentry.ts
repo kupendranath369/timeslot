@@ -53,6 +53,9 @@ const SENSITIVE_KEY_TERMS = [
   "passwd",
   "pwd",
   "token",
+  "reset_token",
+  "otp",
+  "verification_code",
   "secret",
   "auth",
   "cookie",
@@ -112,6 +115,7 @@ const SENSITIVE_KEY_TERMS = [
 const VALUE_SCRUB_PATTERNS: [RegExp, string][] = [
   [/mongodb(?:\+srv)?:\/\/[^\s'"<>]+/gi, "[DB_URI_REDACTED]"],
   [/https?:\/\/[^@\s'"<>:]+:[^@\s'"<>]+@[^\s'"<>]+/gi, "[CREDENTIAL_URL_REDACTED]"],
+  [/([?&#](?:token|reset_token|otp|verification_code|code|session_id|id_token)=)[^&#\s'"]+/gi, "$1[REDACTED]"],
   [/data:(?:image|application)\/[A-Za-z0-9.+-]+;base64,[A-Za-z0-9+/=]+/gi, "[MEDIA_REDACTED]"],
   [/enc:v1:[A-Za-z0-9_\-=]+/g, "[CIPHERTEXT_REDACTED]"],
   [/\bBearer\s+[A-Za-z0-9._\-]+/gi, "Bearer [REDACTED]"],

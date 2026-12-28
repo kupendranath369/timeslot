@@ -1,7 +1,7 @@
 import { Ionicons } from "@react-native-vector-icons/ionicons";
 import { Redirect, router } from "expo-router";
 import { useState } from "react";
-import { ActivityIndicator, Pressable, StyleSheet, TextInput, View } from "react-native";
+import { ActivityIndicator, Platform, Pressable, StyleSheet, TextInput, View } from "react-native";
 import { KeyboardAwareScrollView } from "react-native-keyboard-controller";
 import Animated, { FadeInDown } from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -25,6 +25,7 @@ export default function Login() {
   const [showPw, setShowPw] = useState(false);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [focusedField, setFocusedField] = useState<"employeeId" | "orgCode" | "password" | null>(null);
 
   if (user) return <Redirect href={user.role === "super_admin" ? "/super-admin" : "/(tabs)"} />;
 
@@ -92,11 +93,22 @@ export default function Login() {
 
           {/* Login Form */}
           <Animated.View entering={FadeInDown.delay(80).duration(200)} style={{ gap: spacing.md }}>
-            <View style={[styles.inputBox, { backgroundColor: colors.surfaceSecondary, borderColor: colors.border }]}>
+            <View
+              style={[
+                styles.inputBox,
+                {
+                  backgroundColor: "#FFFFFF",
+                  borderColor: focusedField === "employeeId" ? "#2563EB" : "#E2E8F0",
+                },
+                focusedField === "employeeId" && styles.inputBoxFocused,
+              ]}
+            >
               <TextInput
                 testID="login-email-input"
                 value={employeeId}
                 onChangeText={setEmployeeId}
+                onFocus={() => setFocusedField("employeeId")}
+                onBlur={() => setFocusedField((f) => (f === "employeeId" ? null : f))}
                 autoCapitalize="none"
                 placeholder="Employee ID"
                 placeholderTextColor={colors.muted}
@@ -105,11 +117,22 @@ export default function Login() {
             </View>
 
             {needOrgCode && (
-              <View style={[styles.inputBox, { backgroundColor: colors.surfaceSecondary, borderColor: colors.border }]}>
+              <View
+                style={[
+                  styles.inputBox,
+                  {
+                    backgroundColor: "#FFFFFF",
+                    borderColor: focusedField === "orgCode" ? "#2563EB" : "#E2E8F0",
+                  },
+                  focusedField === "orgCode" && styles.inputBoxFocused,
+                ]}
+              >
                 <TextInput
                   testID="login-org-code-input"
                   value={orgCode}
                   onChangeText={setOrgCode}
+                  onFocus={() => setFocusedField("orgCode")}
+                  onBlur={() => setFocusedField((f) => (f === "orgCode" ? null : f))}
                   autoCapitalize="characters"
                   placeholder="Organisation Code"
                   placeholderTextColor={colors.muted}
@@ -118,11 +141,22 @@ export default function Login() {
               </View>
             )}
 
-            <View style={[styles.inputBox, { backgroundColor: colors.surfaceSecondary, borderColor: colors.border }]}>
+            <View
+              style={[
+                styles.inputBox,
+                {
+                  backgroundColor: "#FFFFFF",
+                  borderColor: focusedField === "password" ? "#2563EB" : "#E2E8F0",
+                },
+                focusedField === "password" && styles.inputBoxFocused,
+              ]}
+            >
               <TextInput
                 testID="login-password-input"
                 value={password}
                 onChangeText={setPassword}
+                onFocus={() => setFocusedField("password")}
+                onBlur={() => setFocusedField((f) => (f === "password" ? null : f))}
                 secureTextEntry={!showPw}
                 placeholder="Password"
                 placeholderTextColor={colors.muted}
@@ -220,15 +254,20 @@ const styles = StyleSheet.create({
     alignItems: "center",
     gap: 10,
     minHeight: 52,
-    borderRadius: radius.md,
-    borderWidth: 1,
+    borderRadius: 14,
+    borderWidth: 1.5,
     paddingHorizontal: 16,
+  },
+  inputBoxFocused: {
+    ...(Platform.OS === "web" ? ({ boxShadow: "0 0 0 3px rgba(37, 99, 235, 0.12)" } as any) : {}),
   },
   input: {
     flex: 1,
     fontFamily: font.regular,
     fontSize: 15,
     paddingVertical: 12,
+    backgroundColor: "transparent",
+    ...(Platform.OS === "web" ? ({ outline: "none", outlineStyle: "none", outlineWidth: 0, boxShadow: "none", borderWidth: 0 } as any) : {}),
   },
   errorBox: {
     flexDirection: "row",

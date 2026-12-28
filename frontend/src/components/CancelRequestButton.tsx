@@ -5,9 +5,19 @@ import { Button } from "@/src/components/ui";
 import { useToast } from "@/src/toast";
 
 const KEYS: Record<string, string[]> = {
-  leave: ["leaves", "dashboard", "leave-preview"],
-  regularization: ["regs", "dashboard"],
-  claim: ["claims", "dashboard"],
+  leave: [
+    "leaves",
+    "dashboard",
+    "leave-preview",
+    "workflow-pending-leaves",
+    "wf-leaves-pending",
+    "approvals",
+    "hod-dash",
+    "hr-dash",
+    "principal-dash",
+  ],
+  regularization: ["regs", "dashboard", "approvals"],
+  claim: ["claims", "dashboard", "approvals"],
 };
 
 export function CancelRequestButton({ kind, id }: { kind: "leave" | "regularization" | "claim"; id: string }) {

@@ -1,7 +1,7 @@
 import { Ionicons } from "@react-native-vector-icons/ionicons";
 import { router, useLocalSearchParams } from "expo-router";
 import { useEffect, useState } from "react";
-import { Pressable, ScrollView, StyleSheet, TextInput, View } from "react-native";
+import { Platform, Pressable, ScrollView, StyleSheet, TextInput, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { api } from "@/src/api";
@@ -10,6 +10,7 @@ import { AquaWave, ClockInLogo } from "@/src/components/BrandMark";
 import { Button, Card, T } from "@/src/components/ui";
 import { font, radius, spacing, useTheme } from "@/src/theme";
 import { useToast } from "@/src/toast";
+import { MIN_PASSWORD_LENGTH } from "@/src/utils/auth-flow";
 
 export default function ActivateHrAdmin() {
   const { token } = useLocalSearchParams<{ token?: string }>();
@@ -29,8 +30,9 @@ export default function ActivateHrAdmin() {
   const [showPw, setShowPw] = useState(false);
   const [submitError, setSubmitError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [focusedField, setFocusedField] = useState<"password" | "confirmPassword" | null>(null);
 
-  const pwValid = password.length >= 12;
+  const pwValid = password.length >= MIN_PASSWORD_LENGTH;
   const confirmValid = pwValid && confirmPassword === password;
 
   useEffect(() => {
@@ -53,8 +55,8 @@ export default function ActivateHrAdmin() {
 
   async function handleActivate() {
     setSubmitError("");
-    if (password.length < 12) {
-      setSubmitError("Password must be at least 12 characters long.");
+    if (password.length < MIN_PASSWORD_LENGTH) {
+      setSubmitError(`Password must be at least ${MIN_PASSWORD_LENGTH} characters long.`);
       return;
     }
     if (password !== confirmPassword) {
@@ -139,13 +141,24 @@ export default function ActivateHrAdmin() {
             {/* Password Fields with Jade Green Checkmarks */}
             <View style={{ gap: spacing.xs }}>
               <T variant="label">Create password</T>
-              <View style={[styles.pwBox, { backgroundColor: colors.surfaceSecondary, borderColor: colors.border }]}>
+              <View
+                style={[
+                  styles.pwBox,
+                  {
+                    backgroundColor: "#FFFFFF",
+                    borderColor: focusedField === "password" ? "#2563EB" : "#E2E8F0",
+                  },
+                  focusedField === "password" && styles.pwBoxFocused,
+                ]}
+              >
                 <TextInput
                   testID="activate-hr-password"
                   value={password}
                   onChangeText={setPassword}
+                  onFocus={() => setFocusedField("password")}
+                  onBlur={() => setFocusedField((prev) => (prev === "password" ? null : prev))}
                   secureTextEntry={!showPw}
-                  placeholder="Enter a strong password"
+                  placeholder={`At least ${MIN_PASSWORD_LENGTH} characters`}
                   placeholderTextColor={colors.muted}
                   style={[styles.pwInput, { color: colors.onSurface }]}
                 />
@@ -155,11 +168,22 @@ export default function ActivateHrAdmin() {
 
             <View style={{ gap: spacing.xs }}>
               <T variant="label">Confirm password</T>
-              <View style={[styles.pwBox, { backgroundColor: colors.surfaceSecondary, borderColor: colors.border }]}>
+              <View
+                style={[
+                  styles.pwBox,
+                  {
+                    backgroundColor: "#FFFFFF",
+                    borderColor: focusedField === "confirmPassword" ? "#2563EB" : "#E2E8F0",
+                  },
+                  focusedField === "confirmPassword" && styles.pwBoxFocused,
+                ]}
+              >
                 <TextInput
                   testID="activate-hr-confirm"
                   value={confirmPassword}
                   onChangeText={setConfirmPassword}
+                  onFocus={() => setFocusedField("confirmPassword")}
+                  onBlur={() => setFocusedField((prev) => (prev === "confirmPassword" ? null : prev))}
                   secureTextEntry={!showPw}
                   placeholder="Re-enter password"
                   placeholderTextColor={colors.muted}
@@ -171,7 +195,7 @@ export default function ActivateHrAdmin() {
 
             <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
               <T variant="caption" color="muted">
-                At least 12 characters
+                At least {MIN_PASSWORD_LENGTH} characters
               </T>
               <Pressable onPress={() => setShowPw((v) => !v)} style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
                 <Ionicons name={showPw ? "eye-off-outline" : "eye-outline"} size={16} color={colors.brandPrimary} />
@@ -227,14 +251,20 @@ const styles = StyleSheet.create({
     alignItems: "center",
     gap: 8,
     minHeight: 50,
-    borderRadius: radius.md,
-    borderWidth: 1,
+    borderRadius: 14,
+    borderWidth: 1.5,
     paddingHorizontal: 14,
+  },
+  pwBoxFocused: {
+    borderColor: "#2563EB",
+    ...(Platform.OS === "web" ? ({ boxShadow: "0 0 0 3px rgba(37, 99, 235, 0.12)" } as any) : {}),
   },
   pwInput: {
     flex: 1,
     fontFamily: font.regular,
     fontSize: 15,
     paddingVertical: 10,
+    backgroundColor: "transparent",
+    ...(Platform.OS === "web" ? ({ outline: "none", outlineStyle: "none", outlineWidth: 0, boxShadow: "none", borderWidth: 0 } as any) : {}),
   },
 });

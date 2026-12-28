@@ -32,6 +32,7 @@ from core import (
     IST,
     JWT_ALG,
     JWT_SECRET,
+    MIN_PASSWORD_LEN,
     NO_ID,
     TOKEN_DAYS,
     client,
@@ -55,6 +56,7 @@ from core import (
     reserve_org_employee_slot,
     resolve_user_or_rt,
     today_ist,
+    validate_jwt_secret_config,
     validate_new_password,
     verify_pw,
 )
@@ -124,7 +126,11 @@ INDEXES: dict[str, list[IndexModel]] = {
     "auth_tokens": [
         IndexModel([("kind", ASCENDING), ("token_hash", ASCENDING)], name="kind_token_hash"),
         IndexModel([("user_id", ASCENDING), ("kind", ASCENDING)], name="user_kind"),
+        IndexModel([("user_id", ASCENDING), ("kind", ASCENDING), ("created_at", DESCENDING)], name="user_kind_created_desc"),
         IndexModel([("expires_at_dt", ASCENDING)], name="auth_tokens_ttl", expireAfterSeconds=0),
+    ],
+    "auth_otp_cooldowns": [
+        IndexModel([("expires_at_dt", ASCENDING)], name="auth_otp_cooldowns_ttl", expireAfterSeconds=0),
     ],
     "auth_rate_limits": [
         IndexModel([("key", ASCENDING), ("at", DESCENDING)], name="key_at"),
@@ -397,14 +403,14 @@ class ActivateIn(BaseModel):
     employee_code: str = Field(..., min_length=3, max_length=20)
     email: EmailStr
     activation_code: str = Field(..., min_length=6, max_length=6)
-    password: str = Field(..., min_length=12, max_length=128)
+    password: str = Field(..., min_length=MIN_PASSWORD_LEN, max_length=128)
     org_code: Optional[str] = Field(default=None, max_length=40)
 
 
 class ChangePasswordIn(BaseModel):
     current_password: str = Field(..., min_length=1, max_length=128)
-    new_password: str = Field(..., min_length=12, max_length=128)
-    confirm_password: str = Field(..., min_length=12, max_length=128)
+    new_password: str = Field(..., min_length=MIN_PASSWORD_LEN, max_length=128)
+    confirm_password: str = Field(..., min_length=MIN_PASSWORD_LEN, max_length=128)
 
 
 class GoogleSessionIn(BaseModel):
@@ -620,8 +626,27 @@ async def login(body: LoginIn):
     return _auth_response(user)
 
 
+def _legacy_activation_enabled() -> bool:
+    """
+    Stage 5D.2: Disable legacy plaintext activation_code flow by default in production.
+    Can be explicitly toggled via ALLOW_LEGACY_ACTIVATION during controlled transition.
+    """
+    raw = (os.environ.get("ALLOW_LEGACY_ACTIVATION") or "").strip().lower()
+    if raw in ("true", "1", "yes"):
+        return True
+    if raw in ("false", "0", "no"):
+        return False
+    is_prod = (os.environ.get("APP_ENV") or "development").strip().lower() == "production" or IS_PROD
+    return not is_prod
+
+
 @api.post("/auth/activate")
 async def activate(body: ActivateIn):
+    if not _legacy_activation_enabled():
+        raise HTTPException(
+            410,
+            "Legacy activation codes are disabled. Please use 'Register Employee' to verify your institutional email with a 6-digit code.",
+        )
     code = body.employee_code.strip().upper()
     key = f"activate:{code}"
     await check_lock(key)
@@ -802,16 +827,39 @@ async def dashboard_summary(user: dict = Depends(current_user)):
         today_record(uid, oid, org_tz),
         db.announcements.find({"org_id": oid}, NO_ID).sort("created_at", -1).limit(3).to_list(3),
     )
+    pending_leave_statuses = ["pending", "pending_hod", "pending_hr", "pending_principal"]
     my_pending = sum(await asyncio.gather(
-        db.leaves.count_documents({"org_id": oid, "user_id": uid, "status": "pending"}),
+        db.leaves.count_documents({"org_id": oid, "user_id": uid, "status": {"$in": pending_leave_statuses}}),
         db.regularizations.count_documents({"org_id": oid, "user_id": uid, "status": "pending"}),
         db.claims.count_documents({"org_id": oid, "user_id": uid, "status": "pending"}),
     ))
     approvals = 0
-    if user["role"] in ("manager", "hr_admin", "org_admin"):
-        q = {"org_id": oid, "status": "pending"} if user["role"] in ("hr_admin", "org_admin") else {"org_id": oid, "status": "pending", "approver_id": uid}
-        q_self = {**q, "user_id": {"$ne": uid}}
-        approvals = sum(await asyncio.gather(db.leaves.count_documents(q_self), db.regularizations.count_documents(q_self), db.claims.count_documents(q_self)))
+    role = user.get("role")
+    if role in ("hod", "manager", "hr_admin", "org_admin", "principal"):
+        if role in ("hod", "manager"):
+            depts = user.get("authorized_departments") or [user.get("department", "General")]
+            q_leave = {
+                "org_id": oid,
+                "user_id": {"$ne": uid},
+                "department": {"$in": depts},
+                "status": {"$in": ["pending_hod", "pending"]},
+            }
+            q_other = (
+                {"org_id": oid, "status": "pending", "user_id": {"$ne": uid}, "approver_id": uid}
+                if role == "manager"
+                else {"org_id": oid, "status": "pending", "user_id": {"$ne": uid}}
+            )
+        elif role in ("hr_admin", "org_admin"):
+            q_leave = {"org_id": oid, "user_id": {"$ne": uid}, "status": {"$in": ["pending_hr", "pending_hod", "pending"]}}
+            q_other = {"org_id": oid, "status": "pending", "user_id": {"$ne": uid}}
+        else:  # principal
+            q_leave = {"org_id": oid, "user_id": {"$ne": uid}, "status": {"$in": pending_leave_statuses}}
+            q_other = {"org_id": oid, "status": "pending", "user_id": {"$ne": uid}}
+        approvals = sum(await asyncio.gather(
+            db.leaves.count_documents(q_leave),
+            db.regularizations.count_documents(q_other),
+            db.claims.count_documents(q_other),
+        ))
     latest = await db.payslips.find({"user_id": uid, "published": True}, {"_id": 0, "month_label": 1, "net_pay": 1, "id": 1}).sort("month", -1).limit(1).to_list(1)
     att_cfg = {**DEFAULT_ATTENDANCE_CONFIG, **((org or {}).get("attendance_config") or {})}
     return {
@@ -1073,8 +1121,59 @@ async def apply_leave(body: LeaveIn, user: dict = Depends(current_user)):
 
 @api.get("/leaves")
 async def my_leaves(user: dict = Depends(current_user)):
+    oid = org_id_of(user)
     items = await db.leaves.find(org_filter(user, {"user_id": user["id"]}), NO_ID).sort("created_at", -1).to_list(200)
-    return {"balance": user.get("leave_balance", {}), "items": items}
+    pending_statuses = {"pending", "pending_hod", "pending_hr", "pending_principal"}
+    stage_labels = {
+        "pending": "Pending Approval",
+        "pending_hod": "Pending HOD Approval",
+        "pending_hr": "Pending HR Approval",
+        "pending_principal": "Pending Principal Approval",
+        "approved": "Approved",
+        "rejected": "Rejected",
+        "cancelled": "Cancelled",
+    }
+    # Resolve current approver display name by stage/department for pending items
+    stage_approver_cache: dict[tuple[str, str], Optional[str]] = {}
+    enriched = []
+    pending_count = 0
+    for item in items:
+        st = str(item.get("status") or "").lower()
+        is_pend = st in pending_statuses
+        if is_pend:
+            pending_count += 1
+        cur_stage = item.get("current_stage") or (
+            "hod" if st == "pending_hod" else "hr_admin" if st == "pending_hr" else "principal" if st == "pending_principal" else None
+        )
+        approver_name = None
+        if is_pend and cur_stage:
+            dept = item.get("department") or user.get("department") or "General"
+            cache_key = (cur_stage, dept)
+            if cache_key not in stage_approver_cache:
+                if cur_stage == "hod":
+                    aq = {
+                        "org_id": oid,
+                        "active": True,
+                        "id": {"$ne": user["id"]},
+                        "$and": [
+                            {"$or": [{"role": {"$in": ["hod", "manager"]}}, {"roles": {"$in": ["hod", "manager"]}}]},
+                            {"$or": [{"department": dept}, {"authorized_departments": dept}]},
+                        ],
+                    }
+                elif cur_stage == "hr_admin":
+                    aq = {"org_id": oid, "active": True, "id": {"$ne": user["id"]}, "$or": [{"role": {"$in": ["hr_admin", "org_admin"]}}, {"roles": {"$in": ["hr_admin", "org_admin"]}}]}
+                else:
+                    aq = {"org_id": oid, "active": True, "id": {"$ne": user["id"]}, "$or": [{"role": "principal"}, {"roles": "principal"}]}
+                ap = await db.users.find_one(aq, {"_id": 0, "name": 1})
+                stage_approver_cache[cache_key] = ap.get("name") if ap else None
+            approver_name = stage_approver_cache[cache_key]
+        enriched.append({
+            **item,
+            "is_pending": is_pend,
+            "status_label": item.get("status_label") or stage_labels.get(st, st.capitalize()),
+            "current_approver_name": approver_name,
+        })
+    return {"balance": user.get("leave_balance", {}), "pending_count": pending_count, "items": enriched}
 
 
 @api.get("/leaves/preview")
@@ -1403,19 +1502,32 @@ COLL = {"leave": "leaves", "regularization": "regularizations", "claim": "claims
 @api.get("/approvals")
 async def approvals(user: dict = Depends(require_roles("manager", "hod", "principal", "hr_admin", "org_admin"))):
     oid = org_id_of(user)
+    role = user["role"]
     q: dict = {"org_id": oid, "status": "pending", "user_id": {"$ne": user["id"]}}
-    if user["role"] == "manager":
+    q_leave: dict = {"org_id": oid, "user_id": {"$ne": user["id"]}}
+    if role == "manager":
         q["approver_id"] = user["id"]
-    elif user["role"] == "hod":
-        dept = user.get("department")
+        depts = user.get("authorized_departments") or [user.get("department", "General")]
+        q_leave["$or"] = [
+            {"approver_id": user["id"], "status": "pending"},
+            {"department": {"$in": depts}, "status": {"$in": ["pending_hod", "pending"]}},
+        ]
+    elif role == "hod":
+        depts = user.get("authorized_departments") or [user.get("department", "General")]
         dept_uids = [
             u["id"]
-            for u in await db.users.find({"org_id": oid, "department": dept}, {"_id": 0, "id": 1}).to_list(500)
+            for u in await db.users.find({"org_id": oid, "department": {"$in": depts}}, {"_id": 0, "id": 1}).to_list(500)
             if u["id"] != user["id"]
         ]
         q["user_id"] = {"$in": dept_uids}
+        q_leave["department"] = {"$in": depts}
+        q_leave["status"] = {"$in": ["pending_hod", "pending"]}
+    elif role in ("hr_admin", "org_admin"):
+        q_leave["status"] = {"$in": ["pending_hr", "pending_hod", "pending"]}
+    elif role == "principal":
+        q_leave["status"] = {"$in": ["pending_principal", "pending_hr", "pending_hod", "pending"]}
     leaves, regs, claims = await asyncio.gather(
-        db.leaves.find(q, NO_ID).sort("created_at", -1).to_list(200),
+        db.leaves.find(q_leave, NO_ID).sort("created_at", -1).to_list(200),
         db.regularizations.find(q, NO_ID).sort("created_at", -1).to_list(200),
         db.claims.find(q, NO_ID).sort("created_at", -1).to_list(200),
     )
@@ -1430,7 +1542,15 @@ async def decide(kind: Literal["leave", "regularization", "claim"], item_id: str
     coll = db[COLL[kind]]
     oid = org_id_of(user)
     item = await coll.find_one({"id": item_id, "org_id": oid}, NO_ID)
-    if not item or item["status"] != "pending":
+    if not item:
+        raise HTTPException(404, "Request not found or already processed")
+    if kind == "leave" and item.get("status") in ("pending_hod", "pending_hr", "pending_principal"):
+        return await role_dashboards.decide_workflow_leave(
+            item_id,
+            role_dashboards.WorkflowDecisionIn(action=body.action, remarks=body.comment),
+            user,
+        )
+    if item["status"] != "pending":
         raise HTTPException(404, "Request not found or already processed")
     if item["user_id"] == user["id"]:
         raise HTTPException(403, "You can't approve your own request")
@@ -1522,7 +1642,7 @@ async def cancel_request(kind: Literal["leave", "regularization", "claim"], item
     if item["status"] not in ("pending", "pending_hod", "pending_hr", "pending_principal"):
         raise HTTPException(400, "Only pending requests can be cancelled")
     n = now_utc().isoformat()
-    update: dict = {"$set": {"status": "cancelled", "cancelled_at": n}}
+    update: dict = {"$set": {"status": "cancelled", "status_label": "Cancelled", "cancelled_at": n}}
     if kind == "claim":
         update["$push"] = {"timeline": {"status": "cancelled", "at": n}}
     await coll.update_one(org_filter(user, {"id": item_id}), update)
@@ -1682,9 +1802,16 @@ async def create_employee(body: EmployeeIn, user: dict = Depends(require_roles("
     codes = await db.users.find({"org_id": oid, "employee_code": {"$regex": r"^TM\d+$"}}, {"_id": 0, "employee_code": 1}).to_list(10000)
     code = f"TM{max([int(c['employee_code'][2:]) for c in codes] + [1000]) + 1}"
     data = body.model_dump()
-    doc = {"id": new_id(), "org_id": oid, **data, "branch_id": data.get("office_id"), "google_email": gmail, "email": body.email.lower(), "employee_code": code, "password_hash": None, "activation_code": new_activation_code(),
-           "phone": "", "joining_date": today_ist().isoformat(), "leave_balance": {"casual": 12, "sick": 10, "earned": 18}, "employment_status": "Active", "active": True,
-           "created_at": now_utc().isoformat()}
+    doc = {
+        "id": new_id(), "org_id": oid, **data, "branch_id": data.get("office_id"), "google_email": gmail,
+        "email": body.email.lower(), "employee_code": code, "password_hash": None,
+        "account_status": "pending_registration", "auth_activated": False, "email_verified": False,
+        "token_version": 0, "activation_code": None,
+        "phone": "", "joining_date": today_ist().isoformat(),
+        "leave_balance": {"casual": 12, "sick": 10, "earned": 18},
+        "employment_status": "active", "active": True,
+        "created_at": now_utc().isoformat(),
+    }
     try:
         await db.users.insert_one(dict(doc))
     except Exception:
@@ -1714,6 +1841,11 @@ async def update_employee(eid: str, body: EmployeeUpdate, user: dict = Depends(r
 
 @api.post("/admin/employees/{eid}/activation-code")
 async def reset_activation_code(eid: str, user: dict = Depends(require_roles("hr_admin", "org_admin"))):
+    if not _legacy_activation_enabled():
+        raise HTTPException(
+            410,
+            "Plaintext activation codes are deprecated. Use POST /api/hr/accounts/{emp_id}/resend-activation to send a verified email OTP.",
+        )
     emp = await db.users.find_one(org_filter(user, {"id": eid}), NO_ID)
     if not emp:
         raise HTTPException(404, "Employee not found")
@@ -2190,8 +2322,8 @@ async def bootstrap_superadmin_from_env() -> None:
             "Run `python scripts/bootstrap_superadmin.py --bootstrap` to initialize one securely."
         )
         return
-    if len(sa_password) < 12 or sa_password in _DISALLOWED_BOOTSTRAP_PASSWORDS:
-        logger.error("SUPERADMIN_INITIAL_PASSWORD rejected: must be at least 12 characters and not a default password.")
+    if len(sa_password) < MIN_PASSWORD_LEN or sa_password in _DISALLOWED_BOOTSTRAP_PASSWORDS:
+        logger.error("SUPERADMIN_INITIAL_PASSWORD rejected: must be at least %d characters and not a default password.", MIN_PASSWORD_LEN)
         return
     await db.users.insert_one({
         "id": new_id(),
@@ -2225,6 +2357,9 @@ async def startup():
     except Exception as exc:
         logger.exception("seed/migration failed: %s", exc)
     get_storage()
+    validate_jwt_secret_config()
+    employee_auth.validate_otp_hmac_config()
+    employee_auth.validate_staging_email_restriction_config()
 
 
 @app.on_event("shutdown")

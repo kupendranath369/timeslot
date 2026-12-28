@@ -148,11 +148,29 @@ export function IconButton({ icon, onPress, testID, badge, color }: { icon: Icon
 }
 
 // ---------------------------------------------------------------- Badge
-export function StatusBadge({ status, testID }: { status: string; testID?: string }) {
+const STATUS_LABELS: Record<string, string> = {
+  pending: "Pending",
+  pending_hod: "Pending HOD",
+  pending_hr: "Pending HR",
+  pending_principal: "Pending Principal",
+  pending_hr_review: "Pending HR Review",
+  approved: "Approved",
+  rejected: "Rejected",
+  cancelled: "Cancelled",
+  active: "Active",
+  suspended: "Suspended",
+  paid: "Paid",
+  published: "Published",
+  draft: "Draft",
+};
+
+export function StatusBadge({ status, label, testID }: { status: string; label?: string; testID?: string }) {
   const { colors } = useTheme();
-  const m: Record<string, [string, string]> = {
+  const key = String(status || "").trim().toLowerCase();
+  const isPending = key === "pending" || key.startsWith("pending_") || key.startsWith("pending ");
+  const m: Record<string, [string, string, string?]> = {
     active: [colors.successSoft, colors.successText],
-    pending: [colors.infoSoft, colors.brandSecondary],
+    pending: ["#FEF3C7", "#B45309", "#F59E0B"],
     approved: [colors.successSoft, colors.successText],
     rejected: [colors.errorSoft, colors.error],
     suspended: [colors.errorSoft, colors.error],
@@ -161,11 +179,17 @@ export function StatusBadge({ status, testID }: { status: string; testID?: strin
     draft: [colors.surfaceTertiary, colors.onSurfaceTertiary],
     cancelled: [colors.surfaceTertiary, colors.muted],
   };
-  const [bg, fg] = m[status] ?? [colors.surfaceTertiary, colors.onSurfaceTertiary];
+  const [bg, fg, dotColor] = isPending
+    ? ["#FEF3C7", "#B45309", "#F59E0B"]
+    : (m[key] ?? [colors.surfaceTertiary, colors.onSurfaceTertiary, undefined]);
+  const text =
+    label ||
+    STATUS_LABELS[key] ||
+    (status ? status.replace(/_/g, " ").replace(/^\w/, (c) => c.toUpperCase()) : "");
   return (
     <View testID={testID} style={[styles.badge, { backgroundColor: bg }]}>
-      <View style={[styles.dot, { backgroundColor: fg }]} />
-      <Text style={[styles.badgeText, { color: fg }]}>{status.charAt(0).toUpperCase() + status.slice(1)}</Text>
+      <View style={[styles.dot, { backgroundColor: dotColor ?? fg }]} />
+      <Text style={[styles.badgeText, { color: fg }]}>{text}</Text>
     </View>
   );
 }
