@@ -99,16 +99,17 @@ export default function Home() {
   const monthLeave = monthQ.data?.counts?.leave ?? monthQ.data?.summary?.leave ?? monthLogs.filter((l: any) => String(l.status ?? "").toLowerCase().includes("leave")).length;
   const monthAbsent = monthQ.data?.counts?.absent ?? monthQ.data?.summary?.absent ?? monthLogs.filter((l: any) => String(l.status ?? "").toLowerCase() === "absent").length;
 
-  const QUICK_ROW_1: { label: string; icon: string; bg: string; tint: string; onPress: () => void }[] = [
-    { label: "Leaves", icon: "calendar-outline", bg: "#DDF0FF", tint: "#2563EB", onPress: () => router.push("/(tabs)/leaves") },
-    { label: "Payslip", icon: "document-text-outline", bg: "#E9E5FF", tint: "#6D28D9", onPress: () => router.push("/(tabs)/pay") },
-    { label: "Holidays", icon: "sunny-outline", bg: "#FFF3D6", tint: "#D97706", onPress: () => router.push("/(tabs)/events") },
-    { label: "Regularise", icon: "create-outline", bg: "#FCE7F3", tint: "#DB2777", onPress: () => { setRegDate(undefined); setRegOpen(true); } },
+  const QUICK_ROW_1: { label: string; icon: string; onPress: () => void }[] = [
+    { label: "Leave", icon: "calendar-outline", onPress: () => router.push("/(tabs)/leaves") },
+    { label: "Payslips", icon: "document-text-outline", onPress: () => router.push("/(tabs)/pay") },
+    { label: "Shifts", icon: "time-outline", onPress: () => setShiftModalOpen(true) },
+    { label: "Holidays", icon: "sunny-outline", onPress: () => router.push("/(tabs)/events") },
   ];
-  const QUICK_ROW_2: { label: string; icon: string; bg: string; tint: string; onPress: () => void }[] = [
-    { label: "Performance", icon: "trending-up-outline", bg: "#DDF8EF", tint: "#059669", onPress: () => router.push("/(tabs)/performance") },
-    { label: "Announcement", icon: "megaphone-outline", bg: "#DDF0FF", tint: "#2563EB", onPress: () => router.push("/(tabs)/announcements") },
-    { label: "General Shift", icon: "time-outline", bg: "#EDE9FE", tint: "#7C3AED", onPress: () => setShiftModalOpen(true) },
+  const QUICK_ROW_2: { label: string; icon: string; onPress: () => void }[] = [
+    { label: "Regularise", icon: "create-outline", onPress: () => { setRegDate(undefined); setRegOpen(true); } },
+    { label: "Performance", icon: "trending-up-outline", onPress: () => router.push("/(tabs)/performance") },
+    { label: "Workplace", icon: "briefcase-outline", onPress: () => router.push("/workplace") },
+    { label: "Profile", icon: "person-outline", onPress: () => router.push("/profile?tab=personal" as any) },
   ];
 
   const isHrAdmin = user?.role === "hr_admin" || user?.role === "org_admin";
@@ -336,85 +337,94 @@ export default function Home() {
               )}
             </Animated.View>
 
-            {/* Quick Actions — Exactly Seven: Row 1 (4 equal cards) + Row 2 (3 equal cards) */}
-            <Animated.View entering={FadeInDown.delay(60).duration(220)} style={{ gap: 10 }} testID="home-quick-actions">
-              <Text style={[styles.serifSectionTitle, { color: colors.onSurface }]}>Quick Actions</Text>
-              <View style={styles.qaRow}>
-                {QUICK_ROW_1.map((t) => (
-                  <Pressable
-                    key={t.label}
-                    onPress={t.onPress}
-                    testID={`qa-${t.label.toLowerCase().replace(/\s+/g, "-")}`}
-                    style={({ pressed }) => [
-                      styles.qaCard,
-                      { backgroundColor: t.bg, opacity: pressed ? 0.82 : 1 },
-                    ]}
-                  >
-                    <Ionicons name={t.icon as any} size={26} color={t.tint} />
-                    <Text
-                      style={[styles.qaLabel, { color: colors.onSurface, fontSize: qaLabelSize }]}
-                      numberOfLines={1}
-                      adjustsFontSizeToFit
+            {/* Quick Actions — Clean White 4x2 Grid with Thin Internal Dividers (No Heading, No Coloured Cards) */}
+            <Animated.View entering={FadeInDown.delay(60).duration(220)} testID="home-quick-actions">
+              <View style={styles.qaGridContainer}>
+                <View style={styles.qaRow}>
+                  {QUICK_ROW_1.map((t, idx) => (
+                    <Pressable
+                      key={t.label}
+                      onPress={t.onPress}
+                      accessibilityRole="button"
+                      testID={`qa-${t.label.toLowerCase().replace(/\s+/g, "-")}`}
+                      style={({ pressed }) => [
+                        styles.qaCell,
+                        idx < QUICK_ROW_1.length - 1 && styles.qaCellBorderRight,
+                        { backgroundColor: pressed ? "#F8FAFC" : "#FFFFFF" },
+                      ]}
                     >
-                      {t.label}
-                    </Text>
-                  </Pressable>
-                ))}
-              </View>
-              <View style={styles.qaRow}>
-                {QUICK_ROW_2.map((t) => (
-                  <Pressable
-                    key={t.label}
-                    onPress={t.onPress}
-                    testID={`qa-${t.label.toLowerCase().replace(/\s+/g, "-")}`}
-                    style={({ pressed }) => [
-                      styles.qaCard,
-                      { backgroundColor: t.bg, opacity: pressed ? 0.82 : 1 },
-                    ]}
-                  >
-                    <Ionicons name={t.icon as any} size={26} color={t.tint} />
-                    <Text
-                      style={[styles.qaLabel, { color: colors.onSurface, fontSize: qaLabelSize }]}
-                      numberOfLines={1}
-                      adjustsFontSizeToFit
+                      <Ionicons name={t.icon as any} size={28} color="#2563EB" />
+                      <Text
+                        style={[styles.qaLabel, { fontSize: qaLabelSize }]}
+                        numberOfLines={1}
+                        adjustsFontSizeToFit
+                      >
+                        {t.label}
+                      </Text>
+                    </Pressable>
+                  ))}
+                </View>
+                <View style={styles.qaRowDivider} />
+                <View style={styles.qaRow}>
+                  {QUICK_ROW_2.map((t, idx) => (
+                    <Pressable
+                      key={t.label}
+                      onPress={t.onPress}
+                      accessibilityRole="button"
+                      testID={`qa-${t.label.toLowerCase().replace(/\s+/g, "-")}`}
+                      style={({ pressed }) => [
+                        styles.qaCell,
+                        idx < QUICK_ROW_2.length - 1 && styles.qaCellBorderRight,
+                        { backgroundColor: pressed ? "#F8FAFC" : "#FFFFFF" },
+                      ]}
                     >
-                      {t.label}
-                    </Text>
-                  </Pressable>
-                ))}
+                      <Ionicons name={t.icon as any} size={28} color="#2563EB" />
+                      <Text
+                        style={[styles.qaLabel, { fontSize: qaLabelSize }]}
+                        numberOfLines={1}
+                        adjustsFontSizeToFit
+                      >
+                        {t.label}
+                      </Text>
+                    </Pressable>
+                  ))}
+                </View>
               </View>
             </Animated.View>
 
-            {/* Monthly Attendance Summary — ONE White Rounded Card with Thin Vertical Dividers */}
-            <Animated.View entering={FadeInDown.delay(90).duration(220)} style={{ gap: spacing.sm }} testID="home-monthly-summary">
-              <Pressable onPress={() => router.push("/(tabs)/attendance")}>
-                <View style={[styles.monthlyCard, { backgroundColor: "#FFFFFF", borderColor: colors.border }]}>
-                  <Text style={[styles.serifSectionTitle, { color: colors.onSurface, marginBottom: spacing.sm }]}>
-                    {clock.format("MMMM")} Attendance
-                  </Text>
+            {/* Monthly Attendance Summary — Clean White Card with Right Navigation Arrow */}
+            <Animated.View entering={FadeInDown.delay(90).duration(220)} testID="home-monthly-summary">
+              <Pressable onPress={() => router.push("/(tabs)/attendance")} testID="monthly-attendance-card">
+                <View style={[styles.monthlyCard, { backgroundColor: "#FFFFFF", borderColor: "#E2E8F0" }]}>
+                  <View style={styles.monthlyHeader}>
+                    <Text style={[styles.serifSectionTitle, { color: "#0F172A" }]}>
+                      {clock.format("MMMM")} Attendance
+                    </Text>
+                    <Ionicons name="chevron-forward" size={20} color="#64748B" />
+                  </View>
                   <View style={styles.monthlyRow}>
                     <View style={styles.monthlyCol}>
+                      <Text style={[styles.monthlyCount, { color: "#0F172A" }]}>{monthPresent}</Text>
                       <View style={styles.monthlyLabelRow}>
                         <View style={[styles.statusDot, { backgroundColor: "#059669" }]} />
-                        <Text style={[styles.monthlyLabel, { color: colors.muted }]}>Present</Text>
+                        <Text style={[styles.monthlyLabel, { color: "#64748B" }]}>Present</Text>
                       </View>
-                      <Text style={[styles.monthlyCount, { color: colors.onSurface }]}>{monthPresent}</Text>
                     </View>
-                    <View style={[styles.monthlyDivider, { backgroundColor: colors.divider }]} />
+                    <View style={[styles.monthlyDivider, { backgroundColor: "#E2E8F0" }]} />
                     <View style={styles.monthlyCol}>
+                      <Text style={[styles.monthlyCount, { color: "#0F172A" }]}>{monthLeave}</Text>
                       <View style={styles.monthlyLabelRow}>
                         <View style={[styles.statusDot, { backgroundColor: "#F59E0B" }]} />
-                        <Text style={[styles.monthlyLabel, { color: colors.muted }]}>Leave</Text>
+                        <Text style={[styles.monthlyLabel, { color: "#64748B" }]}>Leave</Text>
                       </View>
-                      <Text style={[styles.monthlyCount, { color: colors.onSurface }]}>{monthLeave}</Text>
                     </View>
-                    <View style={[styles.monthlyDivider, { backgroundColor: colors.divider }]} />
+                    <View style={[styles.monthlyDivider, { backgroundColor: "#E2E8F0" }]} />
                     <View style={styles.monthlyCol}>
+                      <Text style={[styles.monthlyCount, { color: "#0F172A" }]}>{monthAbsent}</Text>
                       <View style={styles.monthlyLabelRow}>
                         <View style={[styles.statusDot, { backgroundColor: "#DC2626" }]} />
-                        <Text style={[styles.monthlyLabel, { color: colors.muted }]}>Absent</Text>
+                        <Text style={[styles.monthlyLabel, { color: "#64748B" }]}>Absent</Text>
                       </View>
-                      <Text style={[styles.monthlyCount, { color: colors.onSurface }]}>{monthAbsent}</Text>
                     </View>
                   </View>
                 </View>
@@ -766,33 +776,51 @@ const styles = StyleSheet.create({
     fontSize: 21,
     fontWeight: "700",
   },
+  qaGridContainer: {
+    backgroundColor: "#FFFFFF",
+    borderColor: "#E2E8F0",
+    borderWidth: 1,
+    borderRadius: 16,
+    overflow: "hidden",
+  },
   qaRow: {
     flexDirection: "row",
-    gap: 10,
   },
-  qaCard: {
+  qaRowDivider: {
+    height: StyleSheet.hairlineWidth,
+    backgroundColor: "#E2E8F0",
+  },
+  qaCell: {
     flex: 1,
     minWidth: 0,
-    height: 92,
-    borderRadius: 16,
-    borderWidth: 1,
-    borderColor: "rgba(15, 23, 42, 0.06)",
+    minHeight: 86,
     alignItems: "center",
     justifyContent: "center",
     paddingVertical: 14,
-    paddingHorizontal: 6,
+    paddingHorizontal: 4,
     gap: 8,
+  },
+  qaCellBorderRight: {
+    borderRightWidth: StyleSheet.hairlineWidth,
+    borderRightColor: "#E2E8F0",
   },
   qaLabel: {
     fontFamily: serifFont,
     fontSize: 13,
     fontWeight: "700",
+    color: "#0F172A",
     textAlign: "center",
   },
   monthlyCard: {
     borderRadius: 18,
     borderWidth: 1,
     padding: spacing.lg,
+    gap: spacing.sm,
+  },
+  monthlyHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
   },
   monthlyRow: {
     flexDirection: "row",

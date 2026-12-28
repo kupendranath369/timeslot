@@ -120,6 +120,13 @@ export default function AppSettingsScreen() {
 
   const workplaceItems: MenuItem[] = [
     {
+      id: "workplace-announcements",
+      label: "Announcements",
+      subtitle: "Institutional & department notices",
+      icon: "megaphone-outline",
+      onPress: () => router.push("/(tabs)/announcements" as any),
+    },
+    {
       id: "workplace-details",
       label: "Workplace Details",
       subtitle: "Assigned office & geofence location",
