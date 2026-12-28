@@ -61,9 +61,17 @@ export function ClaimSheet({ visible, onClose }: { visible: boolean; onClose: ()
     mutationFn: async () => {
       let receipt_path: string | null = null;
       if (asset) {
+        const nativeFile = (asset as any).file as Blob | undefined;
         const res = await uploadForm(`${API_BASE}/upload`, {
           headers: authHeaders(),
-          files: { file: { uri: asset.uri, name: asset.fileName ?? "receipt.jpg", mimeType: asset.mimeType ?? "image/jpeg" } },
+          files: {
+            file: {
+              uri: asset.uri,
+              name: asset.fileName ?? (nativeFile as any)?.name ?? "receipt.jpg",
+              mimeType: asset.mimeType ?? nativeFile?.type ?? "image/jpeg",
+              file: nativeFile ?? null,
+            },
+          },
         });
         const body = await res.json().catch(() => ({}));
         if (!res.ok) throw new Error(body?.detail ?? "Receipt upload failed");

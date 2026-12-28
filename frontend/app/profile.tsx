@@ -6,12 +6,13 @@ import { ComponentProps, createElement, useState } from "react";
 import { Platform, Pressable, ScrollView, StyleSheet, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
-import { api, API_BASE, authHeaders } from "@/src/api";
+import { api, API_BASE, authHeaders, clearResourceTokenCache } from "@/src/api";
 import { useAuth } from "@/src/auth";
 import { StackHeader } from "@/src/components/StackHeader";
 import { Avatar, Button, Card, Field, T } from "@/src/components/ui";
 import { radius, spacing, useTheme } from "@/src/theme";
 import { useToast } from "@/src/toast";
+import { uploadForm } from "@/src/utils/upload";
 
 type IconName = ComponentProps<typeof Ionicons>["name"];
 type ProfileTab = "personal" | "official";
@@ -204,6 +205,8 @@ export default function Profile() {
   });
 
   const pickAndUploadPhoto = async () => {
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | null = null;
     try {
       const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
       if (!perm.granted) {
@@ -218,33 +221,63 @@ export default function Profile() {
       });
       if (picked.canceled || !picked.assets?.length) return;
       const asset = picked.assets[0];
-      setPhotoBusy(true);
-      const fd = new FormData();
-      if (Platform.OS === "web") {
-        const blob = await fetch(asset.uri).then((r) => r.blob());
-        fd.append("file", blob, asset.fileName ?? "avatar.jpg");
-      } else {
-        fd.append("file", {
-          uri: asset.uri,
-          name: asset.fileName ?? "avatar.jpg",
-          type: asset.mimeType ?? "image/jpeg",
-        } as any);
+      const nativeFile = (asset as any).file as Blob | undefined;
+      const mime = (asset.mimeType || nativeFile?.type || "").toLowerCase().split(";")[0].trim();
+      const allowedMimes = ["image/jpeg", "image/jpg", "image/png", "image/webp"];
+      if (mime && !allowedMimes.includes(mime)) {
+        toast("Please upload a JPG, PNG, or WebP image.", "error");
+        return;
       }
-      const res = await fetch(`${API_BASE}/me/photo`, {
-        method: "POST",
+      const sizeBytes = asset.fileSize ?? nativeFile?.size ?? 0;
+      if (sizeBytes > 3 * 1024 * 1024) {
+        toast("Profile photo is too large (maximum 3 MB).", "error");
+        return;
+      }
+
+      setPhotoBusy(true);
+      timer = setTimeout(() => controller.abort(), 30_000);
+      const ext = mime === "image/png" ? "png" : mime === "image/webp" ? "webp" : "jpg";
+      const fileName = asset.fileName || (nativeFile as any)?.name || `avatar.${ext}`;
+
+      const res = await uploadForm(`${API_BASE}/me/photo`, {
         headers: authHeaders(),
-        body: fd,
+        files: {
+          file: {
+            uri: asset.uri,
+            name: fileName,
+            mimeType: mime || "image/jpeg",
+            file: nativeFile ?? null,
+          },
+        },
+        signal: controller.signal,
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.detail ?? "Photo upload failed");
+      if (!res.ok) {
+        if (res.status === 401 || res.status === 403) {
+          throw new Error(data.detail ?? "Session expired. Please sign in again.");
+        }
+        if (res.status === 413) {
+          throw new Error("Profile photo is too large (maximum 3 MB).");
+        }
+        throw new Error(data.detail ?? `Photo upload failed (HTTP ${res.status}).`);
+      }
+      clearResourceTokenCache();
       setLocalPhoto(data.profile_photo_url);
       await refreshUser();
       qc.invalidateQueries({ queryKey: ["my-profile"] });
       qc.invalidateQueries({ queryKey: ["dashboard"] });
+      qc.invalidateQueries({ queryKey: ["dashboard-summary"] });
       toast("Profile photo updated");
     } catch (e: any) {
-      toast(e.message ?? "Could not upload photo", "error");
+      if (e?.name === "AbortError") {
+        toast("Photo upload timed out. Please check your connection and try again.", "error");
+      } else if (typeof e?.message === "string" && /failed to fetch|network request failed/i.test(e.message)) {
+        toast("Unable to reach the server to upload your photo. Please check your connection and try again.", "error");
+      } else {
+        toast(e?.message ?? "Could not upload photo", "error");
+      }
     } finally {
+      if (timer) clearTimeout(timer);
       setPhotoBusy(false);
     }
   };
@@ -253,10 +286,12 @@ export default function Profile() {
     try {
       setPhotoBusy(true);
       await api("/me/photo", { method: "DELETE" });
+      clearResourceTokenCache();
       setLocalPhoto(null);
       await refreshUser();
       qc.invalidateQueries({ queryKey: ["my-profile"] });
       qc.invalidateQueries({ queryKey: ["dashboard"] });
+      qc.invalidateQueries({ queryKey: ["dashboard-summary"] });
       toast("Profile photo removed", "info");
     } catch (e: any) {
       toast(e.message ?? "Could not remove photo", "error");
