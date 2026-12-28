@@ -8,6 +8,7 @@ import openpyxl
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
+from pymongo.errors import DuplicateKeyError
 
 from core import (
     DEFAULT_LEAVE_WORKFLOW,
@@ -237,96 +238,120 @@ async def submit_workflow_leave(body: WorkflowLeaveIn, user: dict = Depends(curr
     if days <= 0:
         raise HTTPException(400, "Selected dates contain no working days")
 
-    # Prevent duplicate or overlapping leave requests
-    active_statuses = ["pending", "pending_hod", "pending_hr", "pending_principal", "approved"]
-    overlapping = await db.leaves.find(
-        {
+    # Acquire atomic per-user leave submission lock (multi-worker safe via unique _id)
+    lock_id = f"leave_submit:{oid}:{user['id']}"
+    lock_token = new_id()
+    lock_now = now_utc()
+    lock_exp = lock_now + timedelta(seconds=15)
+    try:
+        await db.leave_submit_locks.insert_one({
+            "_id": lock_id,
+            "token": lock_token,
             "org_id": oid,
             "user_id": user["id"],
-            "status": {"$in": active_statuses},
-            "from_date": {"$lte": body.to_date},
-            "to_date": {"$gte": body.from_date},
-        },
-        NO_ID,
-    ).to_list(50)
-    for ex in overlapping:
-        if body.short_leave and ex.get("short_leave") and ex.get("start_time") and ex.get("end_time"):
-            # Two short leaves on the same day are allowed only if their time windows do not overlap
-            if body.start_time < ex["end_time"] and body.end_time > ex["start_time"]:
-                raise HTTPException(
-                    400,
-                    f"Overlapping short leave already exists for {ex['start_time']}–{ex['end_time']} on {body.from_date}",
-                )
-        else:
-            raise HTTPException(400, "You already have a leave request covering these dates")
+            "expires_at": lock_exp,
+        })
+    except DuplicateKeyError:
+        takeover = await db.leave_submit_locks.update_one(
+            {"_id": lock_id, "expires_at": {"$lte": lock_now}},
+            {"$set": {"token": lock_token, "expires_at": lock_exp}},
+        )
+        if takeover.modified_count == 0:
+            raise HTTPException(409, "A leave request is already being submitted. Please wait a moment and try again.")
 
-    if body.leave_type not in ("lwp", "on_duty", "academic"):
-        bal = float((user.get("leave_balance") or {}).get(body.leave_type, 0))
-        pend_rows = await db.leaves.find(
+    try:
+        # Prevent duplicate or overlapping leave requests
+        active_statuses = ["pending", "pending_hod", "pending_hr", "pending_principal", "approved"]
+        overlapping = await db.leaves.find(
             {
                 "org_id": oid,
                 "user_id": user["id"],
-                "leave_type": body.leave_type,
-                "status": {"$in": ["pending", "pending_hod", "pending_hr", "pending_principal"]},
+                "status": {"$in": active_statuses},
+                "from_date": {"$lte": body.to_date},
+                "to_date": {"$gte": body.from_date},
             },
-            {"_id": 0, "days": 1},
-        ).to_list(100)
-        pending_days = sum(float(p.get("days") or 0) for p in pend_rows)
-        available = round(bal - pending_days, 2)
-        if days > available:
-            raise HTTPException(400, f"Only {max(0.0, available):g} {body.leave_type} day(s) available")
+            NO_ID,
+        ).to_list(50)
+        for ex in overlapping:
+            if body.short_leave and ex.get("short_leave") and ex.get("start_time") and ex.get("end_time"):
+                # Two short leaves on the same day are allowed only if their time windows do not overlap
+                if body.start_time < ex["end_time"] and body.end_time > ex["start_time"]:
+                    raise HTTPException(
+                        400,
+                        f"Overlapping short leave already exists for {ex['start_time']}–{ex['end_time']} on {body.from_date}",
+                    )
+            else:
+                raise HTTPException(400, "You already have a leave request covering these dates")
 
-    wf = await _org_leave_workflow(oid)
-    first_stage = wf[0]
-    init_status = STAGE_STATUS_MAP.get(first_stage, "pending_hod")
-    leave_id = new_id()
-    if body.attachment_url:
-        from storage import claim_internal_file_reference
-        await claim_internal_file_reference(db, oid, body.attachment_url, ref_kind="leave_attachment", ref_id=leave_id, require_db_record=False)
-    now_iso = now_utc().isoformat()
+        if body.leave_type not in ("lwp", "on_duty", "academic"):
+            bal = float((user.get("leave_balance") or {}).get(body.leave_type, 0))
+            pend_rows = await db.leaves.find(
+                {
+                    "org_id": oid,
+                    "user_id": user["id"],
+                    "leave_type": body.leave_type,
+                    "status": {"$in": ["pending", "pending_hod", "pending_hr", "pending_principal"]},
+                },
+                {"_id": 0, "days": 1},
+            ).to_list(100)
+            pending_days = sum(float(p.get("days") or 0) for p in pend_rows)
+            available = round(bal - pending_days, 2)
+            if days > available:
+                raise HTTPException(400, f"Only {max(0.0, available):g} {body.leave_type} day(s) available")
 
-    doc = {
-        "id": leave_id,
-        "org_id": oid,
-        "user_id": user["id"],
-        "department": user.get("department", "General"),
-        "leave_type": body.leave_type,
-        "from_date": body.from_date,
-        "to_date": body.to_date,
-        "half_day": body.half_day,
-        "short_leave": body.short_leave,
-        "start_time": body.start_time if body.short_leave else None,
-        "end_time": body.end_time if body.short_leave else None,
-        "short_hours": short_hours,
-        "days": days,
-        "reason": body.reason.strip(),
-        "attachment_url": body.attachment_url,
-        "workflow": wf,
-        "current_stage": first_stage,
-        "status": init_status,
-        "status_label": STAGE_LABEL_MAP.get(init_status, init_status),
-        "balance_deducted": False,
-        "approval_history": [
-            {
-                "stage": "submitted",
-                "action": "submitted",
-                "actor_id": user["id"],
-                "actor_name": user["name"],
-                "actor_role": user["role"],
-                "remarks": body.reason.strip(),
-                "at": now_iso,
-            }
-        ],
-        "comment": "",
-        "created_at": now_iso,
-    }
-    try:
-        await db.leaves.insert_one(dict(doc))
-    except Exception:
+        wf = await _org_leave_workflow(oid)
+        first_stage = wf[0]
+        init_status = STAGE_STATUS_MAP.get(first_stage, "pending_hod")
+        leave_id = new_id()
         if body.attachment_url:
-            from storage import release_internal_file_reference
-            await release_internal_file_reference(db, oid, body.attachment_url, ref_kind="leave_attachment", ref_id=leave_id)
-        raise
+            from storage import claim_internal_file_reference
+            await claim_internal_file_reference(db, oid, body.attachment_url, ref_kind="leave_attachment", ref_id=leave_id, require_db_record=False)
+        now_iso = now_utc().isoformat()
+
+        doc = {
+            "id": leave_id,
+            "org_id": oid,
+            "user_id": user["id"],
+            "department": user.get("department", "General"),
+            "leave_type": body.leave_type,
+            "from_date": body.from_date,
+            "to_date": body.to_date,
+            "half_day": body.half_day,
+            "short_leave": body.short_leave,
+            "start_time": body.start_time if body.short_leave else None,
+            "end_time": body.end_time if body.short_leave else None,
+            "short_hours": short_hours,
+            "days": days,
+            "reason": body.reason.strip(),
+            "attachment_url": body.attachment_url,
+            "workflow": wf,
+            "current_stage": first_stage,
+            "status": init_status,
+            "status_label": STAGE_LABEL_MAP.get(init_status, init_status),
+            "balance_deducted": False,
+            "approval_history": [
+                {
+                    "stage": "submitted",
+                    "action": "submitted",
+                    "actor_id": user["id"],
+                    "actor_name": user["name"],
+                    "actor_role": user["role"],
+                    "remarks": body.reason.strip(),
+                    "at": now_iso,
+                }
+            ],
+            "comment": "",
+            "created_at": now_iso,
+        }
+        try:
+            await db.leaves.insert_one(dict(doc))
+        except Exception:
+            if body.attachment_url:
+                from storage import release_internal_file_reference
+                await release_internal_file_reference(db, oid, body.attachment_url, ref_kind="leave_attachment", ref_id=leave_id)
+            raise
+    finally:
+        await db.leave_submit_locks.delete_one({"_id": lock_id, "token": lock_token})
     await _notify_stage_approvers(
         oid,
         first_stage,
