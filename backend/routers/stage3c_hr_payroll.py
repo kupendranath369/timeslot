@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 from pymongo.errors import DuplicateKeyError
 
 from core import (
+    MIN_PASSWORD_LEN,
     NO_ID,
     current_user,
     db,
@@ -49,7 +50,7 @@ class EmployeeOnboardIn(BaseModel):
     name: str = Field(..., min_length=2, max_length=120)
     email: str = Field(..., min_length=5, max_length=160)
     employee_code: str = Field(..., min_length=2, max_length=40)
-    password: str = Field(..., min_length=12, max_length=128)
+    password: str = Field(..., min_length=MIN_PASSWORD_LEN, max_length=128)
     department: str = "General"
     designation: str = "Associate"
     role: Literal["employee", "hod", "manager", "hr_admin", "org_admin", "principal"] = "employee"

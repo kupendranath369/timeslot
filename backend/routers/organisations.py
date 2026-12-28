@@ -7,6 +7,7 @@ from pydantic import BaseModel, EmailStr, Field
 from core import (
     DEFAULT_ATTENDANCE_METHODS,
     DEFAULT_ATTENDANCE_POLICY,
+    MIN_PASSWORD_LEN,
     NO_ID,
     ORG_CATEGORIES,
     current_user,
@@ -53,7 +54,7 @@ class OrgRegisterIn(BaseModel):
     admin_name: str = Field(..., min_length=2, max_length=100)
     admin_email: EmailStr
     admin_phone: str = Field(default="", max_length=30)
-    admin_password: str = Field(..., min_length=12, max_length=72)
+    admin_password: str = Field(..., min_length=MIN_PASSWORD_LEN, max_length=72)
 
 
 class OrgUpdateIn(BaseModel):
@@ -76,7 +77,7 @@ class JoinByCodeIn(BaseModel):
     name: str = Field(..., min_length=2, max_length=100)
     email: EmailStr
     phone: str = Field(default="", max_length=30)
-    password: str = Field(..., min_length=12, max_length=72)
+    password: str = Field(..., min_length=MIN_PASSWORD_LEN, max_length=72)
     department: str = Field(default="General", max_length=80)
     designation: str = Field(default="Staff", max_length=80)
 

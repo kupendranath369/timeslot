@@ -226,7 +226,7 @@ export default function ResetPasswordScreen() {
                     onFocus={() => setFocusedField("newPassword")}
                     onBlur={() => setFocusedField((f) => (f === "newPassword" ? null : f))}
                     secureTextEntry={!showNewPw}
-                    placeholder="At least 12 characters"
+                    placeholder={`At least ${MIN_PASSWORD_LENGTH} characters`}
                     placeholderTextColor={colors.muted}
                     autoCapitalize="none"
                     autoCorrect={false}

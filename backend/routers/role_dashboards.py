@@ -180,6 +180,9 @@ async def submit_workflow_leave(body: WorkflowLeaveIn, user: dict = Depends(curr
     if (body.half_day or body.short_leave) and fd != td:
         raise HTTPException(400, "Half-day or short leave must be for a single date")
 
+    from services.attendance_service import get_org_attendance_bundle, is_weekly_off_date
+    _, _, _, org_pol = await get_org_attendance_bundle(oid, user.get("office_id"))
+
     short_hours: Optional[float] = None
     if body.short_leave:
         if not body.start_time or not body.end_time:
@@ -188,18 +191,43 @@ async def submit_workflow_leave(body: WorkflowLeaveIn, user: dict = Depends(curr
         eh, em = (int(x) for x in body.end_time.split(":"))
         if not (0 <= sh <= 23 and 0 <= sm <= 59 and 0 <= eh <= 23 and 0 <= em <= 59):
             raise HTTPException(400, "Invalid time value (use 00:00–23:59)")
-        diff_min = (eh * 60 + em) - (sh * 60 + sm)
+        start_min = sh * 60 + sm
+        end_min = eh * 60 + em
+        diff_min = end_min - start_min
         if diff_min <= 0:
             raise HTTPException(400, "End time must be after start time")
-        if diff_min < 30 or diff_min > 240:
-            raise HTTPException(400, "Short leave duration must be between 30 minutes and 4 hours")
+        min_short_min = int((org_pol or {}).get("short_leave_min_minutes") or 30)
+        max_short_min = int((org_pol or {}).get("short_leave_max_minutes") or 240)
+        if diff_min < min_short_min or diff_min > max_short_min:
+            max_hrs_lbl = f"{max_short_min // 60} hours" if max_short_min % 60 == 0 else f"{max_short_min} minutes"
+            raise HTTPException(400, f"Short leave duration must be between {min_short_min} minutes and {max_hrs_lbl}")
+        # Validate against assigned shift / org working hours (for standard daytime shifts)
+        org_shift = None
+        if user.get("shift_id"):
+            org_shift = await db.shifts.find_one({"org_id": oid, "id": user.get("shift_id")}, NO_ID)
+        if not org_shift:
+            org_shift = await db.shifts.find_one({"org_id": oid, "is_default": True}, NO_ID)
+        if not org_shift:
+            org_shift = await db.settings.find_one({"org_id": oid}, NO_ID)
+        shift_start_s = str((org_shift or {}).get("shift_start") or "")
+        shift_end_s = str((org_shift or {}).get("shift_end") or "")
+        if len(shift_start_s) == 5 and len(shift_end_s) == 5 and ":" in shift_start_s and ":" in shift_end_s:
+            try:
+                wsh, wsm = (int(x) for x in shift_start_s.split(":"))
+                weh, wem = (int(x) for x in shift_end_s.split(":"))
+                ws_min, we_min = wsh * 60 + wsm, weh * 60 + wem
+                if we_min > ws_min and (start_min < ws_min or end_min > we_min):
+                    raise HTTPException(
+                        400,
+                        f"Short leave must be within assigned working hours ({shift_start_s}–{shift_end_s})",
+                    )
+            except ValueError:
+                pass
         short_hours = round(diff_min / 60.0, 2)
         days = round(short_hours / 8.0, 2)
     elif body.half_day:
         days = 0.5
     else:
-        from services.attendance_service import get_org_attendance_bundle, is_weekly_off_date
-        _, _, _, org_pol = await get_org_attendance_bundle(oid, user.get("office_id"))
         days = 0.0
         cur = fd
         while cur <= td:
@@ -209,10 +237,44 @@ async def submit_workflow_leave(body: WorkflowLeaveIn, user: dict = Depends(curr
     if days <= 0:
         raise HTTPException(400, "Selected dates contain no working days")
 
+    # Prevent duplicate or overlapping leave requests
+    active_statuses = ["pending", "pending_hod", "pending_hr", "pending_principal", "approved"]
+    overlapping = await db.leaves.find(
+        {
+            "org_id": oid,
+            "user_id": user["id"],
+            "status": {"$in": active_statuses},
+            "from_date": {"$lte": body.to_date},
+            "to_date": {"$gte": body.from_date},
+        },
+        NO_ID,
+    ).to_list(50)
+    for ex in overlapping:
+        if body.short_leave and ex.get("short_leave") and ex.get("start_time") and ex.get("end_time"):
+            # Two short leaves on the same day are allowed only if their time windows do not overlap
+            if body.start_time < ex["end_time"] and body.end_time > ex["start_time"]:
+                raise HTTPException(
+                    400,
+                    f"Overlapping short leave already exists for {ex['start_time']}–{ex['end_time']} on {body.from_date}",
+                )
+        else:
+            raise HTTPException(400, "You already have a leave request covering these dates")
+
     if body.leave_type not in ("lwp", "on_duty", "academic"):
-        bal = (user.get("leave_balance") or {}).get(body.leave_type, 0)
-        if days > bal:
-            raise HTTPException(400, f"Only {bal} {body.leave_type} day(s) available")
+        bal = float((user.get("leave_balance") or {}).get(body.leave_type, 0))
+        pend_rows = await db.leaves.find(
+            {
+                "org_id": oid,
+                "user_id": user["id"],
+                "leave_type": body.leave_type,
+                "status": {"$in": ["pending", "pending_hod", "pending_hr", "pending_principal"]},
+            },
+            {"_id": 0, "days": 1},
+        ).to_list(100)
+        pending_days = sum(float(p.get("days") or 0) for p in pend_rows)
+        available = round(bal - pending_days, 2)
+        if days > available:
+            raise HTTPException(400, f"Only {max(0.0, available):g} {body.leave_type} day(s) available")
 
     wf = await _org_leave_workflow(oid)
     first_stage = wf[0]

@@ -453,10 +453,14 @@ async def current_user(request: Request) -> dict:
     return user
 
 
+MIN_PASSWORD_LEN = 10
+MAX_PASSWORD_LEN = 128
+
+
 def validate_new_password(password: str) -> None:
-    """Enforce standardised strong password policy for new passwords (Stage 4B.1)."""
-    if not password or len(password) < 12 or len(password) > 128:
-        raise HTTPException(400, "Password must be between 12 and 128 characters.")
+    """Enforce standardised strong password policy for new passwords."""
+    if not password or len(password) < MIN_PASSWORD_LEN or len(password) > MAX_PASSWORD_LEN:
+        raise HTTPException(400, f"Password must be between {MIN_PASSWORD_LEN} and {MAX_PASSWORD_LEN} characters.")
     if not any(c.isupper() for c in password) or not any(c.islower() for c in password) or not any(c.isdigit() for c in password):
         raise HTTPException(400, "Password must include at least one uppercase letter, one lowercase letter, and one number.")
 

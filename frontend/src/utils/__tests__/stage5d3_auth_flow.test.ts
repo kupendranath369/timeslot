@@ -42,7 +42,7 @@ function runTests(): void {
   // 1. Constants & anti-enumeration messages
   assert.equal(OTP_EXPIRY_SECONDS, 600);
   assert.equal(OTP_RESEND_COOLDOWN_SECONDS, 60);
-  assert.equal(MIN_PASSWORD_LENGTH, 12);
+  assert.equal(MIN_PASSWORD_LENGTH, 10);
   assert.ok(REGISTER_CONFIRMATION_MESSAGE.includes("If your details match an eligible employee account"));
   assert.ok(FORGOT_PASSWORD_CONFIRMATION_MESSAGE.includes("If an eligible account matches your details"));
   passed++;
@@ -80,10 +80,15 @@ function runTests(): void {
   assert.equal(partial.nextIndex, 4);
   passed++;
 
-  // 4. Password validation (min 12 chars + match)
+  // 4. Password validation (min 10 chars + match)
   const shortPw = validatePasswordPair("Short123!", "Short123!");
   assert.equal(shortPw.valid, false);
-  assert.ok(shortPw.passwordError?.includes("12 characters"));
+  assert.ok(shortPw.passwordError?.includes("10 characters"));
+
+  const exact10Pw = validatePasswordPair("ValidPw10!", "ValidPw10!");
+  assert.equal(exact10Pw.valid, true);
+  assert.equal(exact10Pw.passwordError, null);
+  assert.equal(exact10Pw.confirmError, null);
 
   const mismatchPw = validatePasswordPair("ValidPassword123!", "DifferentPassword!");
   assert.equal(mismatchPw.valid, false);

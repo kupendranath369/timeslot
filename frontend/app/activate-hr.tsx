@@ -10,6 +10,7 @@ import { AquaWave, ClockInLogo } from "@/src/components/BrandMark";
 import { Button, Card, T } from "@/src/components/ui";
 import { font, radius, spacing, useTheme } from "@/src/theme";
 import { useToast } from "@/src/toast";
+import { MIN_PASSWORD_LENGTH } from "@/src/utils/auth-flow";
 
 export default function ActivateHrAdmin() {
   const { token } = useLocalSearchParams<{ token?: string }>();
@@ -30,7 +31,7 @@ export default function ActivateHrAdmin() {
   const [submitError, setSubmitError] = useState("");
   const [busy, setBusy] = useState(false);
 
-  const pwValid = password.length >= 12;
+  const pwValid = password.length >= MIN_PASSWORD_LENGTH;
   const confirmValid = pwValid && confirmPassword === password;
 
   useEffect(() => {
@@ -53,8 +54,8 @@ export default function ActivateHrAdmin() {
 
   async function handleActivate() {
     setSubmitError("");
-    if (password.length < 12) {
-      setSubmitError("Password must be at least 12 characters long.");
+    if (password.length < MIN_PASSWORD_LENGTH) {
+      setSubmitError(`Password must be at least ${MIN_PASSWORD_LENGTH} characters long.`);
       return;
     }
     if (password !== confirmPassword) {
@@ -171,7 +172,7 @@ export default function ActivateHrAdmin() {
 
             <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
               <T variant="caption" color="muted">
-                At least 12 characters
+                At least {MIN_PASSWORD_LENGTH} characters
               </T>
               <Pressable onPress={() => setShowPw((v) => !v)} style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
                 <Ionicons name={showPw ? "eye-off-outline" : "eye-outline"} size={16} color={colors.brandPrimary} />

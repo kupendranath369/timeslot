@@ -656,7 +656,7 @@ export default function RegisterEmployeeScreen() {
                     onFocus={() => setFocusedField("password")}
                     onBlur={() => setFocusedField((f) => (f === "password" ? null : f))}
                     secureTextEntry={!showPassword}
-                    placeholder="At least 12 characters"
+                    placeholder={`At least ${MIN_PASSWORD_LENGTH} characters`}
                     placeholderTextColor={colors.muted}
                     autoCapitalize="none"
                     autoCorrect={false}

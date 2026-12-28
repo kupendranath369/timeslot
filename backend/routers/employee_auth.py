@@ -38,6 +38,7 @@ from pymongo.errors import (
 from core import (
     IS_PROD,
     IST,
+    MIN_PASSWORD_LEN,
     NO_ID,
     current_user,
     db,
@@ -75,7 +76,7 @@ OTP_EXPIRY_MINUTES = 10
 TOKEN_EXPIRY_MINUTES = 15  # Password reset link validity (15 min)
 OTP_RESEND_COOLDOWN_SECONDS = 60
 OTP_MAX_ATTEMPTS = 5
-MIN_PASSWORD_LEN = 12
+# Password minimum length is centralized in core.MIN_PASSWORD_LEN (10 characters)
 _UNSAFE_PLACEHOLDER_SENDERS = frozenset({"noreply@clockin.app", "no-reply@clockin.app", "example@example.com"})
 _EPHEMERAL_DEV_OTP_SECRET: bytes = secrets.token_bytes(32)
 _SIMPLE_EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$")

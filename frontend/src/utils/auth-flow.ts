@@ -9,7 +9,7 @@
 export const OTP_LENGTH = 6;
 export const OTP_EXPIRY_SECONDS = 600; // 10 minutes (authoritative backend TTL)
 export const OTP_RESEND_COOLDOWN_SECONDS = 60; // 60 seconds (authoritative backend cooldown)
-export const MIN_PASSWORD_LENGTH = 12;
+export const MIN_PASSWORD_LENGTH = 10;
 
 export const REGISTER_CONFIRMATION_MESSAGE =
   "If your details match an eligible employee account, a verification code will be sent to your registered institutional email.";

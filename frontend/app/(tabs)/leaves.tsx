@@ -1,5 +1,6 @@
 import { Ionicons } from "@react-native-vector-icons/ionicons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import dayjs from "dayjs";
 import { useState } from "react";
 import {
   Pressable,
@@ -35,6 +36,29 @@ import { useDashboard } from "@/src/hooks";
 
 type Filter = "all" | "pending" | "approved" | "rejected" | "cancelled";
 const ANNUAL = { casual: 12, sick: 10, earned: 18 };
+const PENDING_LEAVE_STATUSES = new Set(["pending", "pending_hod", "pending_hr", "pending_principal"]);
+
+function isPendingLeaveStatus(status: unknown): boolean {
+  return PENDING_LEAVE_STATUSES.has(String(status ?? "").toLowerCase());
+}
+
+function fmtTime12h(hhmm?: string | null): string {
+  if (!hhmm || !/^\d{2}:\d{2}$/.test(hhmm)) return hhmm || "";
+  const [h, m] = hhmm.split(":").map(Number);
+  const period = h >= 12 ? "PM" : "AM";
+  const h12 = h % 12 === 0 ? 12 : h % 12;
+  return `${h12}:${String(m).padStart(2, "0")} ${period}`;
+}
+
+function fmtShortDuration(hours?: number | null): string {
+  if (!hours || hours <= 0) return "";
+  const totalMin = Math.round(hours * 60);
+  const h = Math.floor(totalMin / 60);
+  const m = totalMin % 60;
+  if (h > 0 && m > 0) return `${h} hr ${m} min`;
+  if (h > 0) return `${h} hr${h === 1 ? "" : "s"}`;
+  return `${m} min`;
+}
 
 export default function Leaves() {
   const { user } = useAuth();
@@ -70,15 +94,26 @@ export default function Leaves() {
       }),
     onSuccess: (_res, vars) => {
       qc.invalidateQueries({ queryKey: ["workflow-pending-leaves"] });
+      qc.invalidateQueries({ queryKey: ["wf-leaves-pending"] });
+      qc.invalidateQueries({ queryKey: ["approvals"] });
       qc.invalidateQueries({ queryKey: ["leaves"] });
       qc.invalidateQueries({ queryKey: ["dashboard"] });
+      qc.invalidateQueries({ queryKey: ["hod-dash"] });
+      qc.invalidateQueries({ queryKey: ["hr-dash"] });
+      qc.invalidateQueries({ queryKey: ["principal-dash"] });
       toast(vars.action === "approve" ? "Leave request approved" : "Leave request rejected");
     },
     onError: (e: any) => toast(e?.message ?? "Could not update leave request", "error"),
   });
   const pendingApprovals = pendingApprovalsQ.data ?? [];
-  const items = (q.data?.items ?? []).filter(
-    (l: any) => filter === "all" || l.status === filter,
+  const allItems = q.data?.items ?? [];
+  const pendingCount = allItems.filter((l: any) => isPendingLeaveStatus(l.status)).length;
+  const items = allItems.filter((l: any) =>
+    filter === "all"
+      ? true
+      : filter === "pending"
+        ? isPendingLeaveStatus(l.status)
+        : String(l.status ?? "").toLowerCase() === filter,
   );
   const bal = q.data?.balance ?? {};
 
@@ -103,9 +138,11 @@ export default function Leaves() {
         }}
         refreshControl={
           <RefreshControl
-            refreshing={q.isRefetching}
+            refreshing={q.isRefetching || pendingApprovalsQ.isRefetching}
             onRefresh={() => {
               q.refetch();
+              if (canApprove) pendingApprovalsQ.refetch();
+              dash.refetch();
             }}
             tintColor={colors.brandSecondary}
           />
@@ -246,8 +283,8 @@ export default function Leaves() {
               value={filter}
               onChange={setFilter}
               options={[
-                { key: "all", label: "All" },
-                { key: "pending", label: "Pending" },
+                { key: "all", label: `All (${allItems.length})` },
+                { key: "pending", label: pendingCount > 0 ? `Pending (${pendingCount})` : "Pending" },
                 { key: "approved", label: "Approved" },
                 { key: "rejected", label: "Rejected" },
                 { key: "cancelled", label: "Cancelled" },
@@ -257,57 +294,76 @@ export default function Leaves() {
             {items.length === 0 ? (
               <EmptyState
                 icon="airplane-outline"
-                title="No leave requests yet"
-                subtitle="Apply for a leave to see it here."
+                title={filter === "pending" ? "No pending leave requests" : "No leave requests yet"}
+                subtitle={filter === "pending" ? "Submitted leave requests awaiting approval will appear here." : "Apply for a leave to see it here."}
                 testID="leaves-empty"
               />
             ) : (
               <View style={{ gap: spacing.sm }}>
-                {items.map((l: any) => (
-                  <Card
-                    key={l.id}
-                    style={{ gap: 6 }}
-                    testID={`leave-item-${l.id}`}
-                  >
-                    <View style={styles.between}>
-                      <T variant="h3">
-                        {leaveTypeLabel[l.leave_type]} leave · {l.short_leave && l.short_hours ? `${l.short_hours}h` : `${l.days}d`}
-                      </T>
-                      <StatusBadge
-                        status={l.status}
-                        testID={`leave-status-${l.id}`}
-                      />
-                    </View>
-                    <T variant="caption">
-                      {l.from_date === l.to_date
-                        ? fmtShort(l.from_date)
-                        : `${fmtShort(l.from_date)} → ${fmtShort(l.to_date)}`}
-                      {l.short_leave && l.start_time && l.end_time
-                        ? ` · Short leave (${l.start_time} – ${l.end_time})`
-                        : l.half_day
-                          ? " · Half day"
-                          : ""}
-                    </T>
-                    <T variant="body" color="onSurfaceTertiary">
-                      {l.reason}
-                    </T>
-                    {!!l.comment && (
-                      <View style={styles.comment}>
-                        <Ionicons
-                          name="chatbubble-ellipses-outline"
-                          size={14}
-                          color={colors.muted}
-                        />
-                        <T variant="caption" style={{ flex: 1 }}>
-                          {l.comment}
+                {items.map((l: any) => {
+                  const pending = isPendingLeaveStatus(l.status);
+                  const typeName = leaveTypeLabel[l.leave_type] ?? (l.leave_type ? String(l.leave_type).replace(/_/g, " ") : "Leave");
+                  const durationText = l.short_leave && l.short_hours
+                    ? fmtShortDuration(l.short_hours)
+                    : `${l.days} day${l.days === 1 ? "" : "s"}`;
+                  const appliedAtText = l.created_at ? dayjs(l.created_at).format("DD MMM YYYY, hh:mm A") : "";
+                  return (
+                    <Card
+                      key={l.id}
+                      style={{ gap: 6 }}
+                      testID={`leave-item-${l.id}`}
+                    >
+                      <View style={styles.between}>
+                        <T variant="h3" style={{ flex: 1 }}>
+                          {typeName} · {durationText}
                         </T>
+                        <StatusBadge
+                          status={l.status}
+                          label={l.status_label}
+                          testID={`leave-status-${l.id}`}
+                        />
                       </View>
-                    )}
-                    {l.status === "pending" && (
-                      <CancelRequestButton kind="leave" id={l.id} />
-                    )}
-                  </Card>
-                ))}
+                      <T variant="caption" color="onSurface">
+                        {l.from_date === l.to_date
+                          ? fmtShort(l.from_date)
+                          : `${fmtShort(l.from_date)} → ${fmtShort(l.to_date)}`}
+                        {l.short_leave && l.start_time && l.end_time
+                          ? ` · ${fmtTime12h(l.start_time)} – ${fmtTime12h(l.end_time)}`
+                          : l.half_day
+                            ? " · Half day"
+                            : ""}
+                      </T>
+                      {pending && !!l.current_approver_name && (
+                        <T variant="caption" color="muted" testID={`leave-approver-${l.id}`}>
+                          Approver: {l.current_approver_name}
+                        </T>
+                      )}
+                      <T variant="body" color="onSurfaceTertiary">
+                        {l.reason}
+                      </T>
+                      {!!appliedAtText && (
+                        <T variant="caption" color="muted" style={{ fontSize: 11 }}>
+                          Applied {appliedAtText}
+                        </T>
+                      )}
+                      {!!l.comment && (
+                        <View style={styles.comment}>
+                          <Ionicons
+                            name="chatbubble-ellipses-outline"
+                            size={14}
+                            color={colors.muted}
+                          />
+                          <T variant="caption" style={{ flex: 1 }}>
+                            {l.comment}
+                          </T>
+                        </View>
+                      )}
+                      {pending && (
+                        <CancelRequestButton kind="leave" id={l.id} />
+                      )}
+                    </Card>
+                  );
+                })}
               </View>
             )}
           </>

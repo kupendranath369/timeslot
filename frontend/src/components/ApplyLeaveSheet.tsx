@@ -3,13 +3,23 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import dayjs from "dayjs";
 import { useState } from "react";
 import { Modal, Pressable, ScrollView, StyleSheet, View } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { api } from "@/src/api";
 import { useAuth } from "@/src/auth";
 import { DateField } from "@/src/components/calendar";
 import { Button, ChipRow, Field, Segmented, Sheet, T } from "@/src/components/ui";
+import { useDashboard } from "@/src/hooks";
+import { font, radius, spacing, useTheme } from "@/src/theme";
 import { useToast } from "@/src/toast";
-import { radius, spacing, useTheme } from "@/src/theme";
+import {
+  composeTime24h,
+  formatTime12h,
+  minutesToTime24,
+  parseTimeToMinutes,
+  splitTime12h,
+  validateShortLeaveRange,
+} from "@/src/utils/short-leave";
 
 type LeaveType =
   | "casual"
@@ -39,6 +49,8 @@ const DEFAULT_LEAVE_LABELS: Record<LeaveType, string> = {
   academic: "Academic Leave",
 };
 const UNLIMITED_LEAVE_TYPES = new Set<string>(["lwp", "on_duty", "academic"]);
+const HOURS_12 = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+const MINUTES_STEP = [0, 15, 30, 45];
 
 function nextWorkday() {
   let d = dayjs().add(1, "day");
@@ -46,82 +58,39 @@ function nextWorkday() {
   return d.format("YYYY-MM-DD");
 }
 
-function parseMinutes(hhmm: string): number | null {
-  if (!/^\d{2}:\d{2}$/.test(hhmm)) return null;
-  const [h, m] = hhmm.split(":").map(Number);
-  if (h < 0 || h > 23 || m < 0 || m > 59) return null;
-  return h * 60 + m;
-}
-
-const ALL_TIME_SLOTS: { value: string; label: string }[] = Array.from({ length: 48 }, (_, i) => {
-  const h = Math.floor(i / 2);
-  const m = (i % 2) * 30;
-  const value = `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
-  const period = h >= 12 ? "PM" : "AM";
-  const h12 = h % 12 === 0 ? 12 : h % 12;
-  const label = `${String(h12).padStart(2, "0")}:${String(m).padStart(2, "0")} ${period}`;
-  return { value, label };
-});
-
-function formatTime12h(hhmm: string): string {
-  const mins = parseMinutes(hhmm);
-  if (mins === null) return hhmm;
-  const h = Math.floor(mins / 60);
-  const m = mins % 60;
-  const period = h >= 12 ? "PM" : "AM";
-  const h12 = h % 12 === 0 ? 12 : h % 12;
-  return `${String(h12).padStart(2, "0")}:${String(m).padStart(2, "0")} ${period}`;
-}
-
-const TIME_CHART_GROUPS: { title: string; icon: "sunny-outline" | "partly-sunny-outline" | "moon-outline"; slots: { value: string; label: string }[] }[] = [
-  {
-    title: "Morning (06:00 AM – 11:30 AM)",
-    icon: "sunny-outline",
-    slots: ALL_TIME_SLOTS.filter((s) => {
-      const m = parseMinutes(s.value) ?? 0;
-      return m >= 360 && m < 720;
-    }),
-  },
-  {
-    title: "Afternoon (12:00 PM – 05:30 PM)",
-    icon: "partly-sunny-outline",
-    slots: ALL_TIME_SLOTS.filter((s) => {
-      const m = parseMinutes(s.value) ?? 0;
-      return m >= 720 && m < 1080;
-    }),
-  },
-  {
-    title: "Evening & Night (06:00 PM – 05:30 AM)",
-    icon: "moon-outline",
-    slots: [
-      ...ALL_TIME_SLOTS.filter((s) => (parseMinutes(s.value) ?? 0) >= 1080),
-      ...ALL_TIME_SLOTS.filter((s) => (parseMinutes(s.value) ?? 0) < 360),
-    ],
-  },
-];
-
-function addHours(hhmm: string, hrs: number): string {
-  const mins = parseMinutes(hhmm);
+function addMinutes(hhmm: string, delta: number): string {
+  const mins = parseTimeToMinutes(hhmm);
   if (mins === null) return "11:00";
-  const total = Math.min(23 * 60 + 59, mins + Math.round(hrs * 60));
-  const h = Math.floor(total / 60);
-  const m = total % 60;
-  return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
+  return minutesToTime24(mins + delta);
 }
 
 export function ApplyLeaveSheet({ visible, onClose, balance }: { visible: boolean; onClose: () => void; balance: Record<string, number> }) {
   const { colors } = useTheme();
+  const insets = useSafeAreaInsets();
   const toast = useToast();
   const qc = useQueryClient();
   const { user } = useAuth();
+  const dash = useDashboard();
+
+  const shiftStart: string | null = dash.data?.settings?.shift_start ?? null;
+  const shiftEnd: string | null = dash.data?.settings?.shift_end ?? null;
+  const orgPolicy = dash.data?.organisation?.attendance_policy ?? {};
+  const minShortMin = typeof orgPolicy.short_leave_min_minutes === "number" ? orgPolicy.short_leave_min_minutes : 30;
+  const maxShortMin = typeof orgPolicy.short_leave_max_minutes === "number" ? orgPolicy.short_leave_max_minutes : 240;
+
   const [type, setType] = useState<LeaveType>("casual");
   const [mode, setMode] = useState<DurationMode>("full_day");
   const [from, setFrom] = useState(nextWorkday());
   const [to, setTo] = useState(nextWorkday());
   const [startTime, setStartTime] = useState("10:00");
   const [endTime, setEndTime] = useState("11:00");
-  const [timeChartOpen, setTimeChartOpen] = useState(false);
-  const [timePickerTarget, setTimePickerTarget] = useState<"start" | "end">("start");
+
+  // Compact Short Leave Timings modal state (draft values committed on "Confirm Time")
+  const [timingModalOpen, setTimingModalOpen] = useState(false);
+  const [draftStart, setDraftStart] = useState("10:00");
+  const [draftEnd, setDraftEnd] = useState("11:00");
+  const [activeField, setActiveField] = useState<"start" | "end">("start");
+
   const [reason, setReason] = useState("");
   const [error, setError] = useState("");
 
@@ -136,8 +105,10 @@ export function ApplyLeaveSheet({ visible, onClose, balance }: { visible: boolea
       setTo(nextWorkday());
       setStartTime("10:00");
       setEndTime("11:00");
-      setTimeChartOpen(false);
-      setTimePickerTarget("start");
+      setDraftStart("10:00");
+      setDraftEnd("11:00");
+      setTimingModalOpen(false);
+      setActiveField("start");
     }
   }
 
@@ -146,20 +117,46 @@ export function ApplyLeaveSheet({ visible, onClose, balance }: { visible: boolea
   const half = mode === "half_day";
   const isShort = mode === "short_leave";
 
-  // Short leave duration calculation (HH:MM to HH:MM)
-  const startMin = parseMinutes(startTime);
-  const endMin = parseMinutes(endTime);
-  const diffMin = startMin !== null && endMin !== null ? endMin - startMin : -1;
-  const shortHours = isShort && diffMin >= 30 && diffMin <= 240 ? Math.round((diffMin / 60) * 100) / 100 : 0;
-  const shortTimeError = isShort
-    ? diffMin <= 0
-      ? "End time must be after start time"
-      : diffMin < 30
-        ? "Minimum short leave is 30 minutes"
-        : diffMin > 240
-          ? "Maximum short leave is 4 hours (use Half day or Full day for longer)"
-          : ""
-    : "";
+  const policyBounds = {
+    minMinutes: minShortMin,
+    maxMinutes: maxShortMin,
+    shiftStart,
+    shiftEnd,
+  };
+
+  const confirmedShort = validateShortLeaveRange(startTime, endTime, policyBounds);
+  const draftShort = validateShortLeaveRange(draftStart, draftEnd, policyBounds);
+
+  const openTimingModal = (target: "start" | "end") => {
+    setDraftStart(startTime);
+    setDraftEnd(endTime);
+    setActiveField(target);
+    setTimingModalOpen(true);
+  };
+
+  const handleConfirmTime = () => {
+    if (!draftShort.valid) return;
+    setStartTime(draftStart);
+    setEndTime(draftEnd);
+    setTimingModalOpen(false);
+  };
+
+  const activeDraftValue = activeField === "start" ? draftStart : draftEnd;
+  const activeParts = splitTime12h(activeDraftValue);
+
+  const updateActiveTime = (nextHour12: number, nextMinute: number, nextPeriod: "AM" | "PM") => {
+    const next24 = composeTime24h(nextHour12, nextMinute, nextPeriod);
+    if (activeField === "start") {
+      setDraftStart(next24);
+      const sMin = parseTimeToMinutes(next24);
+      const eMin = parseTimeToMinutes(draftEnd);
+      if (sMin !== null && (eMin === null || eMin <= sMin)) {
+        setDraftEnd(addMinutes(next24, 60));
+      }
+    } else {
+      setDraftEnd(next24);
+    }
+  };
 
   const policiesQ = useQuery({
     queryKey: ["hr-leave-policies"],
@@ -193,7 +190,7 @@ export function ApplyLeaveSheet({ visible, onClose, balance }: { visible: boolea
     enabled: visible && !!user && !isShort,
   });
 
-  const days = isShort ? (shortHours > 0 ? Math.round((shortHours / 8) * 100) / 100 : 0) : (preview.data?.days ?? 0);
+  const days = isShort ? (confirmedShort.valid ? Math.round((confirmedShort.shortHours / 8) * 100) / 100 : 0) : (preview.data?.days ?? 0);
   const available = balance?.[type] ?? policiesQ.data?.[type]?.annual_allocation ?? 0;
   const over = !UNLIMITED_LEAVE_TYPES.has(type) && days > available;
 
@@ -211,9 +208,19 @@ export function ApplyLeaveSheet({ visible, onClose, balance }: { visible: boolea
         },
       }),
     onSuccess: () => {
-      toast(isShort ? `Short leave (${startTime}–${endTime}) submitted` : "Leave request submitted into approval workflow");
+      toast(
+        isShort
+          ? `Short leave (${formatTime12h(startTime)} – ${formatTime12h(endTime)}) submitted`
+          : "Leave request submitted into approval workflow",
+      );
       qc.invalidateQueries({ queryKey: ["leaves"] });
+      qc.invalidateQueries({ queryKey: ["workflow-pending-leaves"] });
+      qc.invalidateQueries({ queryKey: ["wf-leaves-pending"] });
+      qc.invalidateQueries({ queryKey: ["approvals"] });
       qc.invalidateQueries({ queryKey: ["dashboard"] });
+      qc.invalidateQueries({ queryKey: ["hod-dash"] });
+      qc.invalidateQueries({ queryKey: ["hr-dash"] });
+      qc.invalidateQueries({ queryKey: ["principal-dash"] });
       qc.invalidateQueries({ queryKey: ["notifications"] });
       onClose();
     },
@@ -221,12 +228,14 @@ export function ApplyLeaveSheet({ visible, onClose, balance }: { visible: boolea
   });
 
   const submitLabel = isShort
-    ? shortHours > 0
-      ? `Apply Short Leave (${shortHours} hr${shortHours === 1 ? "" : "s"})`
+    ? confirmedShort.valid
+      ? `Apply Short Leave (${confirmedShort.buttonDurationLabel})`
       : "Apply Short Leave"
     : days
       ? `Apply for ${days} day${days === 1 ? "" : "s"}`
       : "Apply";
+
+  const formattedSelectedDate = dayjs(from).isValid() ? dayjs(from).format("ddd, DD MMM YYYY") : from;
 
   return (
     <Sheet
@@ -239,7 +248,7 @@ export function ApplyLeaveSheet({ visible, onClose, balance }: { visible: boolea
           testID="apply-leave-submit-button"
           title={submitLabel}
           icon="paper-plane"
-          disabled={over || !days || !!shortTimeError || reason.trim().length < 3}
+          disabled={over || !days || (isShort && !confirmedShort.valid) || reason.trim().length < 3}
           loading={m.isPending}
           onPress={() => m.mutate()}
         />
@@ -271,236 +280,305 @@ export function ApplyLeaveSheet({ visible, onClose, balance }: { visible: boolea
           <View style={styles.timeTriggerRow}>
             <Pressable
               testID="short-leave-start-time"
-              onPress={() => {
-                setTimePickerTarget("start");
-                setTimeChartOpen(true);
-              }}
-              style={[styles.timeTriggerCard, { backgroundColor: colors.surfaceSecondary, borderColor: colors.border }]}
+              accessibilityRole="button"
+              accessibilityLabel={`From Time ${formatTime12h(startTime)}`}
+              onPress={() => openTimingModal("start")}
+              style={({ pressed }) => [
+                styles.timeTriggerCard,
+                {
+                  backgroundColor: "#FFFFFF",
+                  borderColor: pressed ? "#2563EB" : colors.border,
+                },
+              ]}
             >
-              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-                <T variant="caption" color="muted">
-                  From Time
+              <T variant="caption" color="muted" style={styles.fieldEyebrow}>
+                FROM TIME
+              </T>
+              <View style={styles.timeValueRow}>
+                <Ionicons name="time-outline" size={18} color="#2563EB" />
+                <T variant="h3" style={{ color: "#0F172A", fontFamily: font.semibold }}>
+                  {formatTime12h(startTime)}
                 </T>
-                <Ionicons name="time-outline" size={14} color={colors.brandPrimary} />
               </View>
-              <T variant="h3" color="brandPrimary">
-                {formatTime12h(startTime)}
-              </T>
-              <T variant="caption" color="muted" style={{ fontSize: 10 }}>
-                Tap to pick
-              </T>
             </Pressable>
-
-            <View style={styles.timeArrowWrap}>
-              <Ionicons name="arrow-forward" size={16} color={colors.muted} />
-            </View>
 
             <Pressable
               testID="short-leave-end-time"
-              onPress={() => {
-                setTimePickerTarget("end");
-                setTimeChartOpen(true);
-              }}
-              style={[styles.timeTriggerCard, { backgroundColor: colors.surfaceSecondary, borderColor: colors.border }]}
+              accessibilityRole="button"
+              accessibilityLabel={`To Time ${formatTime12h(endTime)}`}
+              onPress={() => openTimingModal("end")}
+              style={({ pressed }) => [
+                styles.timeTriggerCard,
+                {
+                  backgroundColor: "#FFFFFF",
+                  borderColor: pressed ? "#2563EB" : colors.border,
+                },
+              ]}
             >
-              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-                <T variant="caption" color="muted">
-                  To Time
+              <T variant="caption" color="muted" style={styles.fieldEyebrow}>
+                TO TIME
+              </T>
+              <View style={styles.timeValueRow}>
+                <Ionicons name="time-outline" size={18} color="#2563EB" />
+                <T variant="h3" style={{ color: "#0F172A", fontFamily: font.semibold }}>
+                  {formatTime12h(endTime)}
                 </T>
-                <Ionicons name="time-outline" size={14} color={colors.brandPrimary} />
               </View>
-              <T variant="h3" color="brandPrimary">
-                {formatTime12h(endTime)}
-              </T>
-              <T variant="caption" color="muted" style={{ fontSize: 10 }}>
-                Tap to pick
-              </T>
             </Pressable>
           </View>
 
-          <View style={styles.presetRow}>
-            {[
-              { hrs: 1, label: "1 hr" },
-              { hrs: 2, label: "2 hrs" },
-              { hrs: 3, label: "3 hrs" },
-              { hrs: 4, label: "4 hrs (Half day)" },
-            ].map((p) => {
-              const activePreset = diffMin === p.hrs * 60;
-              return (
-                <Pressable
-                  key={p.hrs}
-                  onPress={() => setEndTime(addHours(startTime, p.hrs))}
-                  style={[
-                    styles.presetPill,
-                    {
-                      backgroundColor: activePreset ? colors.brandPrimary : colors.surfaceSecondary,
-                      borderColor: activePreset ? colors.brandPrimary : colors.border,
-                    },
-                  ]}
-                >
-                  <T variant="caption" color={activePreset ? "#FFFFFF" : "onSurface"}>
-                    {p.label}
-                  </T>
-                </Pressable>
-              );
-            })}
-          </View>
-          {!!shortTimeError && (
+          {!confirmedShort.valid && !!confirmedShort.error && (
             <T variant="caption" color="error" testID="short-leave-time-error">
-              {shortTimeError}
+              {confirmedShort.error}
             </T>
           )}
 
+          {/* Compact Short Leave Timings Modal */}
           <Modal
-            visible={timeChartOpen}
+            visible={timingModalOpen}
             transparent
             animationType="fade"
-            onRequestClose={() => setTimeChartOpen(false)}
+            onRequestClose={() => setTimingModalOpen(false)}
           >
-            <View style={styles.floatingBackdrop}>
-              <Pressable style={StyleSheet.absoluteFill} onPress={() => setTimeChartOpen(false)} />
-              <View style={[styles.floatingCard, { backgroundColor: colors.surface, borderColor: colors.border }]} testID="short-leave-time-chart-modal">
-                <View style={[styles.floatingHeader, { borderBottomColor: colors.divider }]}>
-                  <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                    <Ionicons name="time" size={18} color={colors.brandPrimary} />
-                    <T variant="h3">Select Short Leave Timings</T>
+            <View style={[styles.modalBackdrop, { paddingBottom: Math.max(spacing.md, insets.bottom) }]}>
+              <Pressable style={StyleSheet.absoluteFill} onPress={() => setTimingModalOpen(false)} />
+              <View
+                style={[styles.modalCard, { backgroundColor: "#FFFFFF", borderColor: colors.border }]}
+                testID="short-leave-timings-modal"
+              >
+                {/* Header */}
+                <View style={[styles.modalHeader, { borderBottomColor: colors.divider }]}>
+                  <T variant="h3" style={{ color: "#0F172A", fontFamily: font.semibold }}>
+                    Short Leave Timings
+                  </T>
+                  <Pressable
+                    onPress={() => setTimingModalOpen(false)}
+                    hitSlop={10}
+                    accessibilityRole="button"
+                    accessibilityLabel="Close Short Leave Timings"
+                    style={styles.closeBtn}
+                  >
+                    <Ionicons name="close" size={20} color="#64748B" />
+                  </Pressable>
+                </View>
+
+                <View style={styles.modalBody}>
+                  {/* Selected Date Row */}
+                  <View style={styles.datePill}>
+                    <Ionicons name="calendar-outline" size={16} color="#2563EB" />
+                    <T variant="bodyMedium" style={{ color: "#0F172A", fontFamily: font.medium }}>
+                      {formattedSelectedDate}
+                    </T>
                   </View>
-                  <Pressable onPress={() => setTimeChartOpen(false)} hitSlop={8} style={styles.closeBtn}>
-                    <Ionicons name="close" size={20} color={colors.muted} />
-                  </Pressable>
-                </View>
 
-                <View style={[styles.targetBar, { backgroundColor: colors.surfaceSecondary, borderColor: colors.border }]}>
-                  <Pressable
-                    onPress={() => setTimePickerTarget("start")}
-                    style={[
-                      styles.targetTab,
-                      timePickerTarget === "start" && { backgroundColor: colors.brandPrimary },
-                    ]}
-                  >
-                    <T variant="caption" color={timePickerTarget === "start" ? "#FFFFFF" : "muted"} style={{ fontSize: 10 }}>
-                      FROM
-                    </T>
-                    <T variant="bodyMedium" color={timePickerTarget === "start" ? "#FFFFFF" : "onSurface"}>
-                      {formatTime12h(startTime)}
-                    </T>
-                  </Pressable>
-
-                  <Ionicons name="arrow-forward" size={16} color={colors.muted} />
-
-                  <Pressable
-                    onPress={() => setTimePickerTarget("end")}
-                    style={[
-                      styles.targetTab,
-                      timePickerTarget === "end" && { backgroundColor: colors.brandPrimary },
-                    ]}
-                  >
-                    <T variant="caption" color={timePickerTarget === "end" ? "#FFFFFF" : "muted"} style={{ fontSize: 10 }}>
-                      TO
-                    </T>
-                    <T variant="bodyMedium" color={timePickerTarget === "end" ? "#FFFFFF" : "onSurface"}>
-                      {formatTime12h(endTime)}
-                    </T>
-                  </Pressable>
-                </View>
-
-                <T variant="caption" color="muted" style={{ paddingHorizontal: spacing.md, paddingTop: spacing.xs }}>
-                  {timePickerTarget === "start"
-                    ? "Step 1: Tap a start time on the chart"
-                    : "Step 2: Tap an end time (30 min – 4 hrs after start)"}
-                </T>
-
-                <ScrollView
-                  style={styles.floatingScroll}
-                  contentContainerStyle={styles.floatingScrollContent}
-                  showsVerticalScrollIndicator
-                >
-                  {TIME_CHART_GROUPS.map((group) => (
-                    <View key={group.title} style={{ gap: 6 }}>
-                      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                        <Ionicons name={group.icon} size={14} color={colors.brandPrimary} />
-                        <T variant="caption" color="muted" style={{ fontWeight: "600" }}>
-                          {group.title}
+                  {/* Two Side-by-Side Time Fields */}
+                  <View style={styles.timeTriggerRow}>
+                    <Pressable
+                      testID="modal-from-time-field"
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: activeField === "start" }}
+                      onPress={() => setActiveField("start")}
+                      style={[
+                        styles.modalTimeField,
+                        {
+                          borderColor: activeField === "start" ? "#2563EB" : "#E2E8F0",
+                          backgroundColor: activeField === "start" ? "#EFF6FF" : "#F8FAFC",
+                        },
+                      ]}
+                    >
+                      <T variant="caption" style={[styles.fieldEyebrow, { color: activeField === "start" ? "#2563EB" : "#64748B" }]}>
+                        FROM TIME
+                      </T>
+                      <View style={styles.timeValueRow}>
+                        <Ionicons name="time-outline" size={17} color="#2563EB" />
+                        <T variant="bodyMedium" style={{ color: "#0F172A", fontFamily: font.semibold }}>
+                          {formatTime12h(draftStart)}
                         </T>
                       </View>
-                      <View style={styles.chartGrid}>
-                        {group.slots.map((slot) => {
-                          const slotMin = parseMinutes(slot.value) ?? 0;
-                          const isStart = startTime === slot.value;
-                          const isEnd = endTime === slot.value;
-                          const inRange =
-                            startMin !== null &&
-                            endMin !== null &&
-                            endMin > startMin &&
-                            slotMin > startMin &&
-                            slotMin < endMin;
-                          const disabled =
-                            timePickerTarget === "end" &&
-                            startMin !== null &&
-                            (slotMin <= startMin || slotMin - startMin > 240);
+                    </Pressable>
 
+                    <Pressable
+                      testID="modal-to-time-field"
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: activeField === "end" }}
+                      onPress={() => setActiveField("end")}
+                      style={[
+                        styles.modalTimeField,
+                        {
+                          borderColor: activeField === "end" ? "#2563EB" : "#E2E8F0",
+                          backgroundColor: activeField === "end" ? "#EFF6FF" : "#F8FAFC",
+                        },
+                      ]}
+                    >
+                      <T variant="caption" style={[styles.fieldEyebrow, { color: activeField === "end" ? "#2563EB" : "#64748B" }]}>
+                        TO TIME
+                      </T>
+                      <View style={styles.timeValueRow}>
+                        <Ionicons name="time-outline" size={17} color="#2563EB" />
+                        <T variant="bodyMedium" style={{ color: "#0F172A", fontFamily: font.semibold }}>
+                          {formatTime12h(draftEnd)}
+                        </T>
+                      </View>
+                    </Pressable>
+                  </View>
+
+                  {/* Compact Wheel-Style Time Selector */}
+                  <View style={styles.wheelBox} testID="short-leave-wheel-picker">
+                    {/* Hour column */}
+                    <View style={styles.wheelCol}>
+                      <T variant="caption" style={styles.wheelColLabel}>
+                        HR
+                      </T>
+                      <ScrollView style={styles.wheelScroll} showsVerticalScrollIndicator={false} nestedScrollEnabled>
+                        {HOURS_12.map((h) => {
+                          const selected = activeParts.hour12 === h;
                           return (
                             <Pressable
-                              key={`chart-${slot.value}`}
-                              disabled={disabled}
-                              onPress={() => {
-                                if (timePickerTarget === "start") {
-                                  setStartTime(slot.value);
-                                  const sMin = parseMinutes(slot.value);
-                                  const eMin = parseMinutes(endTime);
-                                  if (sMin !== null && (eMin === null || eMin <= sMin || eMin - sMin > 240)) {
-                                    setEndTime(addHours(slot.value, 1));
-                                  }
-                                  setTimePickerTarget("end");
-                                } else {
-                                  setEndTime(slot.value);
-                                }
-                              }}
+                              key={`hr-${h}`}
+                              testID={`wheel-hour-${h}`}
+                              onPress={() => updateActiveTime(h, activeParts.minute, activeParts.period)}
                               style={[
-                                styles.chartCell,
-                                {
-                                  backgroundColor:
-                                    isStart || isEnd
-                                      ? colors.brandPrimary
-                                      : inRange
-                                        ? colors.brandTertiary
-                                        : colors.surfaceSecondary,
-                                  borderColor:
-                                    isStart || isEnd || inRange ? colors.brandPrimary : colors.border,
-                                  opacity: disabled ? 0.3 : 1,
-                                },
+                                styles.wheelItem,
+                                selected && styles.wheelItemSelected,
                               ]}
                             >
                               <T
-                                variant="caption"
-                                color={isStart || isEnd ? "#FFFFFF" : inRange ? "onBrandTertiary" : "onSurface"}
-                                style={{ fontSize: 11, fontWeight: isStart || isEnd ? "700" : "500" }}
+                                variant="bodyMedium"
+                                style={{
+                                  color: selected ? "#FFFFFF" : "#0F172A",
+                                  fontFamily: selected ? font.semibold : font.regular,
+                                }}
                               >
-                                {slot.label}
+                                {String(h).padStart(2, "0")}
+                              </T>
+                            </Pressable>
+                          );
+                        })}
+                      </ScrollView>
+                    </View>
+
+                    <T variant="h3" style={{ color: "#64748B", marginTop: 18 }}>:</T>
+
+                    {/* Minute column */}
+                    <View style={styles.wheelCol}>
+                      <T variant="caption" style={styles.wheelColLabel}>
+                        MIN
+                      </T>
+                      <View style={styles.wheelMinuteList}>
+                        {MINUTES_STEP.map((min) => {
+                          const selected = activeParts.minute === min;
+                          return (
+                            <Pressable
+                              key={`min-${min}`}
+                              testID={`wheel-min-${min}`}
+                              onPress={() => updateActiveTime(activeParts.hour12, min, activeParts.period)}
+                              style={[
+                                styles.wheelItem,
+                                selected && styles.wheelItemSelected,
+                              ]}
+                            >
+                              <T
+                                variant="bodyMedium"
+                                style={{
+                                  color: selected ? "#FFFFFF" : "#0F172A",
+                                  fontFamily: selected ? font.semibold : font.regular,
+                                }}
+                              >
+                                {String(min).padStart(2, "0")}
                               </T>
                             </Pressable>
                           );
                         })}
                       </View>
                     </View>
-                  ))}
-                </ScrollView>
 
-                <View style={[styles.floatingFooter, { borderTopColor: colors.divider }]}>
-                  <View style={{ flex: 1 }}>
-                    <T variant="bodyMedium" color={shortTimeError ? "error" : "onSurface"}>
-                      {shortHours > 0
-                        ? `${formatTime12h(startTime)} – ${formatTime12h(endTime)} (${shortHours} hr${shortHours === 1 ? "" : "s"})`
-                        : shortTimeError || "Select valid range"}
+                    {/* AM / PM column */}
+                    <View style={styles.wheelCol}>
+                      <T variant="caption" style={styles.wheelColLabel}>
+                        AM / PM
+                      </T>
+                      <View style={styles.wheelPeriodList}>
+                        {(["AM", "PM"] as const).map((p) => {
+                          const selected = activeParts.period === p;
+                          return (
+                            <Pressable
+                              key={p}
+                              testID={`wheel-period-${p}`}
+                              onPress={() => updateActiveTime(activeParts.hour12, activeParts.minute, p)}
+                              style={[
+                                styles.wheelItem,
+                                styles.wheelPeriodItem,
+                                selected && styles.wheelItemSelected,
+                              ]}
+                            >
+                              <T
+                                variant="bodyMedium"
+                                style={{
+                                  color: selected ? "#FFFFFF" : "#0F172A",
+                                  fontFamily: selected ? font.semibold : font.regular,
+                                }}
+                              >
+                                {p}
+                              </T>
+                            </Pressable>
+                          );
+                        })}
+                      </View>
+                    </View>
+                  </View>
+
+                  {/* Total Duration Card */}
+                  <View
+                    style={[
+                      styles.durationSummary,
+                      {
+                        backgroundColor: draftShort.valid ? "#F8FAFC" : "#FEF2F2",
+                        borderColor: draftShort.valid ? "#E2E8F0" : "#FECACA",
+                      },
+                    ]}
+                    testID="modal-total-duration"
+                  >
+                    <T variant="caption" style={{ color: "#64748B", fontFamily: font.medium }}>
+                      Total Duration
+                    </T>
+                    <T
+                      variant="h3"
+                      style={{
+                        color: draftShort.valid ? "#0F172A" : "#EF4444",
+                        fontFamily: font.semibold,
+                      }}
+                    >
+                      {draftShort.durationLabel}
                     </T>
                   </View>
-                  <Button
-                    small
-                    title="Done"
-                    icon="checkmark"
-                    disabled={!!shortTimeError}
-                    onPress={() => setTimeChartOpen(false)}
-                  />
+
+                  {!draftShort.valid && !!draftShort.error && (
+                    <T variant="caption" style={{ color: "#EF4444" }} testID="modal-time-error">
+                      {draftShort.error}
+                    </T>
+                  )}
+                </View>
+
+                {/* Bottom Actions */}
+                <View style={[styles.modalFooter, { borderTopColor: colors.divider }]}>
+                  <View style={{ flex: 1 }}>
+                    <Button
+                      small
+                      variant="secondary"
+                      title="Cancel"
+                      onPress={() => setTimingModalOpen(false)}
+                      testID="short-leave-cancel-time"
+                    />
+                  </View>
+                  <View style={{ flex: 1 }}>
+                    <Button
+                      small
+                      title="Confirm Time"
+                      disabled={!draftShort.valid}
+                      onPress={handleConfirmTime}
+                      testID="short-leave-confirm-time"
+                    />
+                  </View>
                 </View>
               </View>
             </View>
@@ -508,15 +586,18 @@ export function ApplyLeaveSheet({ visible, onClose, balance }: { visible: boolea
         </View>
       )}
 
-      <View style={[styles.summary, { backgroundColor: over || shortTimeError ? colors.errorSoft : colors.brandTertiary }]} testID="leave-day-count">
-        <T variant="h2" color={over || shortTimeError ? "error" : "onBrandTertiary"}>
+      <View
+        style={[styles.summary, { backgroundColor: over || (isShort && !confirmedShort.valid) ? colors.errorSoft : colors.brandTertiary }]}
+        testID="leave-day-count"
+      >
+        <T variant="h2" color={over || (isShort && !confirmedShort.valid) ? "error" : "onBrandTertiary"}>
           {isShort
-            ? shortHours > 0
-              ? `${shortHours} hr${shortHours === 1 ? "" : "s"} (${startTime} – ${endTime})`
-              : "Select time range"
+            ? confirmedShort.valid
+              ? `${confirmedShort.durationLabel} (${formatTime12h(startTime)} – ${formatTime12h(endTime)})`
+              : "Select valid timing"
             : `${days} day${days === 1 ? "" : "s"}`}
         </T>
-        <T variant="caption" color={over || shortTimeError ? "error" : "onBrandTertiary"}>
+        <T variant="caption" color={over || (isShort && !confirmedShort.valid) ? "error" : "onBrandTertiary"}>
           {over
             ? `Exceeds balance · only ${available} ${type} day(s) available`
             : isShort
@@ -536,75 +617,109 @@ export function ApplyLeaveSheet({ visible, onClose, balance }: { visible: boolea
 }
 
 const styles = StyleSheet.create({
-  timeTriggerRow: { flexDirection: "row", alignItems: "center", gap: spacing.xs },
-  timeTriggerCard: { flex: 1, padding: spacing.sm + 2, borderRadius: radius.md, borderWidth: 1, gap: 2 },
-  timeArrowWrap: { paddingHorizontal: 2, alignItems: "center", justifyContent: "center" },
-  presetRow: { flexDirection: "row", flexWrap: "wrap", gap: spacing.xs },
-  presetPill: { paddingHorizontal: spacing.sm + 2, paddingVertical: 6, borderRadius: radius.pill, borderWidth: 1 },
-  floatingBackdrop: {
+  timeTriggerRow: { flexDirection: "row", alignItems: "stretch", gap: spacing.sm },
+  timeTriggerCard: {
     flex: 1,
-    backgroundColor: "rgba(0,0,0,0.5)",
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.sm + 4,
+    borderRadius: radius.md,
+    borderWidth: 1,
+    gap: 4,
+    minHeight: 62,
+    justifyContent: "center",
+  },
+  fieldEyebrow: { fontSize: 10, fontWeight: "700", letterSpacing: 0.6 },
+  timeValueRow: { flexDirection: "row", alignItems: "center", gap: 6 },
+  modalBackdrop: {
+    flex: 1,
+    backgroundColor: "rgba(15,23,42,0.48)",
     justifyContent: "center",
     alignItems: "center",
     padding: spacing.md,
   },
-  floatingCard: {
+  modalCard: {
     width: "100%",
-    maxWidth: 440,
-    maxHeight: "82%",
-    borderRadius: radius.lg,
+    maxWidth: 380,
+    borderRadius: 20,
     borderWidth: 1,
     overflow: "hidden",
-    shadowColor: "#000",
-    shadowOffset: { width: 0, height: 10 },
-    shadowOpacity: 0.25,
-    shadowRadius: 20,
+    shadowColor: "#0F172A",
+    shadowOffset: { width: 0, height: 12 },
+    shadowOpacity: 0.18,
+    shadowRadius: 24,
     elevation: 12,
   },
-  floatingHeader: {
+  modalHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingHorizontal: spacing.lg,
+    paddingVertical: spacing.md,
+    borderBottomWidth: 1,
+  },
+  closeBtn: { padding: 4 },
+  modalBody: { padding: spacing.lg, gap: spacing.md },
+  datePill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    backgroundColor: "#F8FAFC",
+    borderColor: "#E2E8F0",
+    borderWidth: 1,
+    borderRadius: radius.md,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.sm + 2,
+  },
+  modalTimeField: {
+    flex: 1,
+    borderRadius: radius.md,
+    borderWidth: 1.5,
+    paddingHorizontal: spacing.sm + 4,
+    paddingVertical: spacing.sm + 2,
+    gap: 4,
+    minHeight: 60,
+    justifyContent: "center",
+  },
+  wheelBox: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    justifyContent: "space-between",
+    gap: spacing.xs,
+    backgroundColor: "#F8FAFC",
+    borderColor: "#E2E8F0",
+    borderWidth: 1,
+    borderRadius: radius.md,
+    padding: spacing.sm + 2,
+  },
+  wheelCol: { flex: 1, alignItems: "center", gap: 4 },
+  wheelColLabel: { fontSize: 10, fontWeight: "700", color: "#64748B", letterSpacing: 0.5 },
+  wheelScroll: { maxHeight: 144, width: "100%" },
+  wheelMinuteList: { width: "100%", gap: 4 },
+  wheelPeriodList: { width: "100%", gap: 6, paddingTop: 18 },
+  wheelItem: {
+    height: 34,
+    borderRadius: radius.sm,
+    alignItems: "center",
+    justifyContent: "center",
+    marginVertical: 1,
+  },
+  wheelPeriodItem: { height: 42 },
+  wheelItemSelected: { backgroundColor: "#2563EB" },
+  durationSummary: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
     paddingHorizontal: spacing.md,
-    paddingVertical: spacing.sm + 2,
-    borderBottomWidth: 1,
-  },
-  closeBtn: { padding: 4 },
-  targetBar: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: spacing.xs,
-    marginHorizontal: spacing.md,
-    marginTop: spacing.sm,
-    padding: 4,
+    paddingVertical: spacing.sm + 4,
     borderRadius: radius.md,
     borderWidth: 1,
   },
-  targetTab: {
-    flex: 1,
-    alignItems: "center",
-    paddingVertical: 6,
-    paddingHorizontal: spacing.sm,
-    borderRadius: radius.sm,
-  },
-  floatingScroll: { flexGrow: 0 },
-  floatingScrollContent: { padding: spacing.md, gap: spacing.md },
-  chartGrid: { flexDirection: "row", flexWrap: "wrap", gap: 6 },
-  chartCell: {
-    paddingHorizontal: 8,
-    paddingVertical: 8,
-    borderRadius: radius.sm,
-    borderWidth: 1,
-    minWidth: 78,
-    flexGrow: 1,
-    alignItems: "center",
-  },
-  floatingFooter: {
+  modalFooter: {
     flexDirection: "row",
     alignItems: "center",
     gap: spacing.sm,
-    paddingHorizontal: spacing.md,
-    paddingVertical: spacing.sm + 2,
+    paddingHorizontal: spacing.lg,
+    paddingVertical: spacing.md,
     borderTopWidth: 1,
   },
   summary: { padding: spacing.lg, borderRadius: radius.md, gap: 2 },
