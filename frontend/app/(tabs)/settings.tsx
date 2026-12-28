@@ -16,11 +16,32 @@ import { storage } from "@/src/utils/storage";
 const RATING_KEY = "clockin_app_rating";
 
 export default function AppSettingsScreen() {
-  const { logout } = useAuth();
+  const { user, logout } = useAuth();
   const { colors, scheme } = useTheme();
   const pref = useThemePreference();
   const insets = useSafeAreaInsets();
   const toast = useToast();
+
+  const isHrAdmin = user?.role === "hr_admin" || user?.role === "org_admin";
+  const isHodOrPrincipal = user?.role === "hod" || user?.role === "principal";
+
+  const quickLinks: { label: string; icon: string; route: string; bg: string; tint: string }[] = [
+    { label: "My Profile", icon: "person-outline", route: "/profile", bg: colors.infoPanel, tint: colors.brandPrimary },
+    { label: "Payslips", icon: "document-text-outline", route: "/(tabs)/pay", bg: colors.mintPanel, tint: colors.success },
+    { label: "Holidays", icon: "sunny-outline", route: "/(tabs)/events", bg: colors.amberPanel, tint: colors.warning },
+    { label: "Announcements", icon: "megaphone-outline", route: "/(tabs)/announcements", bg: colors.lavenderPanel, tint: colors.purple },
+    { label: "Performance", icon: "trending-up-outline", route: "/(tabs)/performance", bg: colors.attendancePanel, tint: colors.brandPrimary },
+    { label: "Workplace", icon: "briefcase-outline", route: "/workplace", bg: colors.infoPanel, tint: colors.brandPrimary },
+    ...(isHodOrPrincipal
+      ? [{ label: user?.role === "principal" ? "Principal Dashboard" : "Department Dashboard", icon: "people-outline", route: "/(tabs)/department", bg: colors.mintPanel, tint: colors.success }]
+      : []),
+    ...(isHodOrPrincipal || isHrAdmin
+      ? [{ label: "Approvals", icon: "checkmark-done-outline", route: "/(tabs)/workflow-approvals", bg: colors.amberPanel, tint: colors.warning }]
+      : []),
+    ...(isHrAdmin
+      ? [{ label: "HR Admin Portal", icon: "business-outline", route: "/org-admin", bg: colors.lavenderPanel, tint: colors.purple }]
+      : []),
+  ];
 
   const [rating, setRating] = useState(0);
   const [feedback, setFeedback] = useState("");
@@ -47,7 +68,7 @@ export default function AppSettingsScreen() {
   return (
     <View style={{ flex: 1, backgroundColor: colors.surface }} testID="app-settings-screen">
       <AuthenticatedHeader
-        title="App Settings"
+        title="More & Settings"
         right={<NotificationBell />}
       />
 
@@ -61,6 +82,37 @@ export default function AppSettingsScreen() {
           alignSelf: "center",
         }}
       >
+        {/* Quick Navigation Hub */}
+        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: spacing.sm }} testID="more-hub-grid">
+          {quickLinks.map((item) => (
+            <Pressable
+              key={item.route}
+              onPress={() => router.push(item.route as any)}
+              style={({ pressed }) => ({
+                flexBasis: "47%",
+                flexGrow: 1,
+                minWidth: 140,
+                minHeight: 68,
+                padding: spacing.md,
+                borderRadius: 14,
+                borderWidth: 1,
+                borderColor: colors.border,
+                backgroundColor: item.bg,
+                flexDirection: "row",
+                alignItems: "center",
+                gap: spacing.sm,
+                opacity: pressed ? 0.78 : 1,
+              })}
+            >
+              <View style={[styles.iconBox, { backgroundColor: colors.surfaceSecondary }]}>
+                <Ionicons name={item.icon as any} size={18} color={item.tint} />
+              </View>
+              <T variant="bodyMedium" color="onSurface" numberOfLines={2} style={{ flex: 1 }}>
+                {item.label}
+              </T>
+            </Pressable>
+          ))}
+        </View>
         {/* Theme Selector (Light / Dark / System) */}
         <Card style={{ gap: spacing.md, borderWidth: 1, borderColor: colors.border }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: spacing.sm }}>
