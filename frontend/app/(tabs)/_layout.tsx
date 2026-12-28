@@ -163,29 +163,34 @@ export default function TabsLayout() {
             }}
           />
 
-          {/* 3. PROFILE (3-tab bottom bar matching 01-Punch.png; navigates to /profile) */}
+          {/* 3. LEAVE */}
           <Tabs.Screen
-            name="settings"
-            listeners={{
-              tabPress: (e) => {
-                e.preventDefault();
-                router.push("/profile");
-              },
-            }}
+            name="leaves"
             options={{
-              title: "Profile",
-              tabBarButtonTestID: "tab-profile",
+              title: "Leave",
+              tabBarButtonTestID: "tab-leaves",
               tabBarIcon: ({ color, focused }) => (
-                <Ionicons name={focused ? "person" : "person-outline"} size={22} color={color} />
+                <Ionicons name={focused ? "briefcase" : "briefcase-outline"} size={22} color={color} />
               ),
             }}
           />
 
-          {/* Hidden tab routes: 100% navigable via Quick Actions, Sidebar, Header, and Role Dashboards */}
+          {/* 4. MORE (Profile, Payslips, Holidays, Announcements, Role Dashboards, Settings) */}
+          <Tabs.Screen
+            name="settings"
+            options={{
+              title: "More",
+              tabBarButtonTestID: "tab-more",
+              tabBarIcon: ({ color, focused }) => (
+                <Ionicons name={focused ? "grid" : "grid-outline"} size={22} color={color} />
+              ),
+            }}
+          />
+
+          {/* Hidden tab routes: 100% navigable via Quick Actions, Sidebar, Header, More Hub, and Role Dashboards */}
           <Tabs.Screen name="announcements" options={{ tabBarButton: () => null, tabBarItemStyle: { display: "none" } }} />
           <Tabs.Screen name="events" options={{ tabBarButton: () => null, tabBarItemStyle: { display: "none" } }} />
           <Tabs.Screen name="performance" options={{ tabBarButton: () => null, tabBarItemStyle: { display: "none" } }} />
-          <Tabs.Screen name="leaves" options={{ tabBarButton: () => null, tabBarItemStyle: { display: "none" } }} />
           <Tabs.Screen name="pay" options={{ tabBarButton: () => null, tabBarItemStyle: { display: "none" } }} />
           <Tabs.Screen name="department" options={{ tabBarButton: () => null, tabBarItemStyle: { display: "none" } }} />
           <Tabs.Screen name="workflow-approvals" options={{ tabBarButton: () => null, tabBarItemStyle: { display: "none" } }} />
