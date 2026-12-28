@@ -251,4 +251,11 @@ export const font = {
   semibold: "Geist-SemiBold",
   bold: "Geist-Bold",
 };
+
+export const serifFont = Platform.select({
+  web: '"Times New Roman", Times, Georgia, serif',
+  ios: "Times New Roman",
+  android: "serif",
+  default: "serif",
+}) as string;
 export const THEME_KEY = "theme_pref";

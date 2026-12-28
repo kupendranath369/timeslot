@@ -9,7 +9,7 @@ import { ClockInLogo } from "@/src/components/BrandMark";
 import { OrgLogoMark } from "@/src/components/OrgBrandingHeader";
 import { OfflineBanner } from "@/src/components/OfflineBanner";
 import { TopNotificationBar } from "@/src/components/TopNotificationBar";
-import { font, radius, spacing, useBreakpoint, useTheme } from "@/src/theme";
+import { font, radius, serifFont, spacing, useBreakpoint, useTheme } from "@/src/theme";
 
 type NavItem = { label: string; route: string; icon: string; activeIcon: string };
 
@@ -126,17 +126,17 @@ export default function TabsLayout() {
           screenOptions={{
             headerShown: false,
             tabBarActiveTintColor: active,
-            tabBarInactiveTintColor: colors.muted,
+            tabBarInactiveTintColor: colors.onSurface,
             tabBarStyle: isDesktop
               ? { display: "none" }
               : {
-                  backgroundColor: colors.surfaceSecondary,
+                  backgroundColor: "#FFFFFF",
                   borderTopColor: colors.border,
                   borderTopWidth: 1,
                   ...(Platform.OS === "web" ? { height: 66, paddingTop: 6, paddingBottom: 8 } : {}),
                 },
             tabBarItemStyle: { alignSelf: "center" },
-            tabBarLabelStyle: { fontFamily: font.semibold, fontSize: 11 },
+            tabBarLabelStyle: { fontFamily: serifFont, fontSize: 13, fontWeight: "600" },
           }}
         >
           {/* 1. HOME */}
@@ -163,19 +163,7 @@ export default function TabsLayout() {
             }}
           />
 
-          {/* 3. LEAVE */}
-          <Tabs.Screen
-            name="leaves"
-            options={{
-              title: "Leave",
-              tabBarButtonTestID: "tab-leaves",
-              tabBarIcon: ({ color, focused }) => (
-                <Ionicons name={focused ? "briefcase" : "briefcase-outline"} size={22} color={color} />
-              ),
-            }}
-          />
-
-          {/* 4. MORE (Profile, Payslips, Holidays, Announcements, Role Dashboards, Settings) */}
+          {/* 3. MORE (Profile, Payslips, Holidays, Announcements, Role Dashboards, Settings) */}
           <Tabs.Screen
             name="settings"
             options={{
@@ -187,7 +175,8 @@ export default function TabsLayout() {
             }}
           />
 
-          {/* Hidden tab routes: 100% navigable via Quick Actions, Sidebar, Header, More Hub, and Role Dashboards */}
+          {/* Hidden tab routes: 100% navigable via Quick Actions (including Leaves), Sidebar, Header, More Hub, and Role Dashboards */}
+          <Tabs.Screen name="leaves" options={{ tabBarButton: () => null, tabBarItemStyle: { display: "none" } }} />
           <Tabs.Screen name="announcements" options={{ tabBarButton: () => null, tabBarItemStyle: { display: "none" } }} />
           <Tabs.Screen name="events" options={{ tabBarButton: () => null, tabBarItemStyle: { display: "none" } }} />
           <Tabs.Screen name="performance" options={{ tabBarButton: () => null, tabBarItemStyle: { display: "none" } }} />

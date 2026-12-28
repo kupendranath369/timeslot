@@ -4,11 +4,12 @@ import { useState } from "react";
 import { Pressable, StyleSheet, Text, TextInput, View } from "react-native";
 
 import { T } from "@/src/components/ui";
-import { font, radius, spacing, useTheme } from "@/src/theme";
+import { font, radius, serifFont, spacing, useTheme } from "@/src/theme";
 
 const WEEK = ["M", "T", "W", "T", "F", "S", "S"];
+const WEEK_SHORT = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
-export type DayStyle = { bg?: string; fg?: string; border?: string };
+export type DayStyle = { bg?: string; fg?: string; border?: string; dot?: string };
 
 export function MonthGrid({
   month,
@@ -17,6 +18,7 @@ export function MonthGrid({
   selected,
   testID,
   isDisabled,
+  serif = false,
 }: {
   month: string; // YYYY-MM
   dayStyle?: (d: string) => DayStyle | undefined;
@@ -24,6 +26,7 @@ export function MonthGrid({
   selected?: string;
   testID: string;
   isDisabled?: (d: string) => boolean;
+  serif?: boolean;
 }) {
   const { colors } = useTheme();
   const first = dayjs(`${month}-01`);
@@ -32,14 +35,22 @@ export function MonthGrid({
   const cells: (string | null)[] = [...Array(lead).fill(null), ...Array.from({ length: count }, (_, i) => first.date(i + 1).format("YYYY-MM-DD"))];
   while (cells.length % 7) cells.push(null);
   const today = dayjs().format("YYYY-MM-DD");
+  const weekLabels = serif ? WEEK_SHORT : WEEK;
   return (
     <View testID={testID}>
       <View style={styles.row}>
-        {WEEK.map((w, i) => (
+        {weekLabels.map((w, i) => (
           <View key={i} style={styles.cell}>
-            <T variant="caption" style={{ fontFamily: font.semibold }}>
+            <Text
+              style={{
+                fontFamily: serif ? serifFont : font.semibold,
+                fontSize: serif ? 13 : 12,
+                fontWeight: "600",
+                color: colors.muted,
+              }}
+            >
               {w}
-            </T>
+            </Text>
           </View>
         ))}
       </View>
@@ -58,11 +69,37 @@ export function MonthGrid({
                   onPress={() => onSelect?.(d)}
                   style={[
                     styles.day,
-                    { backgroundColor: sel ? colors.brandPrimary : st?.bg ?? "transparent", borderColor: d === today && !sel ? colors.onSurface : st?.border ?? "transparent", opacity: disabled ? 0.3 : 1 },
+                    serif && { width: 36, height: 36, borderRadius: 18, aspectRatio: undefined },
+                    {
+                      backgroundColor: sel ? colors.brandPrimary : st?.bg ?? "transparent",
+                      borderColor: d === today && !sel ? colors.brandPrimary : st?.border ?? "transparent",
+                      opacity: disabled ? 0.3 : 1,
+                    },
                   ]}
                 >
-                  <Text style={[styles.dayText, { color: sel ? colors.onBrandPrimary : st?.fg ?? colors.onSurface }]}>{Number(d.slice(8))}</Text>
+                  <Text
+                    style={[
+                      styles.dayText,
+                      serif && { fontFamily: serifFont, fontSize: 15, fontWeight: sel ? "700" : "500" },
+                      { color: sel ? "#FFFFFF" : st?.fg ?? colors.onSurface },
+                    ]}
+                  >
+                    {Number(d.slice(8))}
+                  </Text>
                 </Pressable>
+                {st?.dot ? (
+                  <View
+                    style={{
+                      width: 6,
+                      height: 6,
+                      borderRadius: 3,
+                      marginTop: 2,
+                      backgroundColor: sel ? colors.brandPrimary : st.dot,
+                    }}
+                  />
+                ) : (
+                  serif && <View style={{ width: 6, height: 6, marginTop: 2 }} />
+                )}
               </View>
             );
           })}
@@ -72,19 +109,45 @@ export function MonthGrid({
   );
 }
 
-export function MonthNav({ month, onChange, testID }: { month: string; onChange: (m: string) => void; testID: string }) {
+export function MonthNav({
+  month,
+  onChange,
+  testID,
+  serif = false,
+}: {
+  month: string;
+  onChange: (m: string) => void;
+  testID: string;
+  serif?: boolean;
+}) {
   const { colors } = useTheme();
   const m = dayjs(`${month}-01`);
   return (
-    <View style={[styles.nav, { backgroundColor: colors.infoPanel, borderRadius: radius.md, borderWidth: 1, borderColor: colors.border, paddingHorizontal: spacing.sm, paddingVertical: 6 }]}>
+    <View
+      style={[
+        styles.nav,
+        serif
+          ? { paddingHorizontal: spacing.xs, paddingVertical: 4 }
+          : { backgroundColor: colors.infoPanel, borderRadius: radius.md, borderWidth: 1, borderColor: colors.border, paddingHorizontal: spacing.sm, paddingVertical: 6 },
+      ]}
+    >
       <Pressable testID={`${testID}-prev`} hitSlop={10} onPress={() => onChange(m.subtract(1, "month").format("YYYY-MM"))} style={styles.navBtn}>
-        <Ionicons name="chevron-back" size={18} color={colors.brandPrimary} />
+        <Ionicons name="chevron-back" size={20} color={colors.brandPrimary} />
       </Pressable>
-      <T variant="h3" testID={`${testID}-label`}>
-        {m.format("MMMM YYYY")}
-      </T>
+      {serif ? (
+        <Text
+          testID={`${testID}-label`}
+          style={{ fontFamily: serifFont, fontSize: 22, fontWeight: "700", color: colors.onSurface }}
+        >
+          {m.format("MMMM YYYY")}
+        </Text>
+      ) : (
+        <T variant="h3" testID={`${testID}-label`}>
+          {m.format("MMMM YYYY")}
+        </T>
+      )}
       <Pressable testID={`${testID}-next`} hitSlop={10} onPress={() => onChange(m.add(1, "month").format("YYYY-MM"))} style={styles.navBtn}>
-        <Ionicons name="chevron-forward" size={18} color={colors.brandPrimary} />
+        <Ionicons name="chevron-forward" size={20} color={colors.brandPrimary} />
       </Pressable>
     </View>
   );
