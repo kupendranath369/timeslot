@@ -12,6 +12,7 @@ import { StackHeader } from "@/src/components/StackHeader";
 import { Avatar, Button, Card, Field, T } from "@/src/components/ui";
 import { radius, spacing, useTheme } from "@/src/theme";
 import { useToast } from "@/src/toast";
+import { optimizeProfilePhotoWeb, pickImageFileWeb } from "@/src/utils/image-optimize";
 import { uploadForm } from "@/src/utils/upload";
 
 type IconName = ComponentProps<typeof Ionicons>["name"];
@@ -205,48 +206,70 @@ export default function Profile() {
   });
 
   const pickAndUploadPhoto = async () => {
+    if (photoBusy) return;
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | null = null;
     try {
-      const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
-      if (!perm.granted) {
-        toast("Please allow photo library access to upload your profile picture", "error");
-        return;
-      }
-      const picked = await ImagePicker.launchImageLibraryAsync({
-        mediaTypes: ["images"],
-        allowsEditing: true,
-        aspect: [1, 1],
-        quality: 0.75,
-      });
-      if (picked.canceled || !picked.assets?.length) return;
-      const asset = picked.assets[0];
-      const nativeFile = (asset as any).file as Blob | undefined;
-      const mime = (asset.mimeType || nativeFile?.type || "").toLowerCase().split(";")[0].trim();
-      const allowedMimes = ["image/jpeg", "image/jpg", "image/png", "image/webp"];
-      if (mime && !allowedMimes.includes(mime)) {
-        toast("Please upload a JPG, PNG, or WebP image.", "error");
-        return;
-      }
-      const sizeBytes = asset.fileSize ?? nativeFile?.size ?? 0;
-      if (sizeBytes > 3 * 1024 * 1024) {
-        toast("Profile photo is too large (maximum 3 MB).", "error");
-        return;
+      let uploadUri = "";
+      let uploadName = "avatar.jpg";
+      let uploadMime = "image/jpeg";
+      let uploadBlob: Blob | null = null;
+
+      if (Platform.OS === "web") {
+        // Trigger direct synchronous <input type="file"> within user gesture (Android Chrome & iOS Safari safe)
+        const pickedFile = await pickImageFileWeb();
+        if (!pickedFile) return;
+
+        setPhotoBusy(true);
+        const optimized = await optimizeProfilePhotoWeb(pickedFile, pickedFile.name);
+        uploadBlob = optimized.blob;
+        uploadName = optimized.fileName;
+        uploadMime = optimized.mimeType;
+        uploadUri = "";
+      } else {
+        const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
+        if (!perm.granted) {
+          toast("Please allow photo library access to upload your profile picture", "error");
+          return;
+        }
+        const picked = await ImagePicker.launchImageLibraryAsync({
+          mediaTypes: ["images"],
+          allowsEditing: true,
+          aspect: [1, 1],
+          quality: 0.75,
+        });
+        if (picked.canceled || !picked.assets?.length) return;
+        const asset = picked.assets[0];
+        const mime = (asset.mimeType || "").toLowerCase().split(";")[0].trim();
+        const allowedMimes = ["image/jpeg", "image/jpg", "image/png", "image/webp"];
+        if (mime && !allowedMimes.includes(mime)) {
+          toast("Please upload a JPG, PNG, or WebP image.", "error");
+          return;
+        }
+        if ((asset.fileSize ?? 0) > 3 * 1024 * 1024) {
+          toast("Profile photo is too large (maximum 3 MB).", "error");
+          return;
+        }
+        setPhotoBusy(true);
+        const ext = mime === "image/png" ? "png" : mime === "image/webp" ? "webp" : "jpg";
+        uploadUri = asset.uri;
+        uploadName = asset.fileName || `avatar.${ext}`;
+        uploadMime = mime || "image/jpeg";
       }
 
-      setPhotoBusy(true);
-      timer = setTimeout(() => controller.abort(), 30_000);
-      const ext = mime === "image/png" ? "png" : mime === "image/webp" ? "webp" : "jpg";
-      const fileName = asset.fileName || (nativeFile as any)?.name || `avatar.${ext}`;
+      if (Platform.OS === "web" && typeof navigator !== "undefined" && navigator.onLine === false) {
+        throw new Error("You appear to be offline. Please check your mobile data or Wi-Fi and try again.");
+      }
 
+      timer = setTimeout(() => controller.abort(), 45_000);
       const res = await uploadForm(`${API_BASE}/me/photo`, {
         headers: authHeaders(),
         files: {
           file: {
-            uri: asset.uri,
-            name: fileName,
-            mimeType: mime || "image/jpeg",
-            file: nativeFile ?? null,
+            uri: uploadUri,
+            name: uploadName,
+            mimeType: uploadMime,
+            file: uploadBlob,
           },
         },
         signal: controller.signal,
@@ -270,9 +293,9 @@ export default function Profile() {
       toast("Profile photo updated");
     } catch (e: any) {
       if (e?.name === "AbortError") {
-        toast("Photo upload timed out. Please check your connection and try again.", "error");
+        toast("Photo upload timed out on a slow connection. Please try again.", "error");
       } else if (typeof e?.message === "string" && /failed to fetch|network request failed/i.test(e.message)) {
-        toast("Unable to reach the server to upload your photo. Please check your connection and try again.", "error");
+        toast("Network error while uploading photo. Please check your connection and try again.", "error");
       } else {
         toast(e?.message ?? "Could not upload photo", "error");
       }
@@ -351,12 +374,18 @@ export default function Profile() {
               <T variant="caption" color="muted" testID="profile-emp-code" numberOfLines={1}>
                 {pUser?.employee_code}{pUser?.department ? ` · ${pUser.department}` : ""}
               </T>
-              {!!currentPhoto && (
-                <Pressable onPress={removePhoto} disabled={photoBusy} testID="remove-photo-button" style={{ alignSelf: "flex-start", marginTop: 2 }}>
-                  <T variant="caption" color="error">
-                    Remove photo
-                  </T>
-                </Pressable>
+              {photoBusy ? (
+                <T variant="caption" color="brandPrimary" testID="profile-photo-uploading" style={{ marginTop: 2 }}>
+                  Optimising &amp; uploading photo...
+                </T>
+              ) : (
+                !!currentPhoto && (
+                  <Pressable onPress={removePhoto} disabled={photoBusy} testID="remove-photo-button" style={{ alignSelf: "flex-start", marginTop: 2 }}>
+                    <T variant="caption" color="error">
+                      Remove photo
+                    </T>
+                  </Pressable>
+                )
               )}
             </View>
           </View>
