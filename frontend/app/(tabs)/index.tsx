@@ -16,6 +16,7 @@ import { RegularizeSheet } from "@/src/components/RegularizeSheet";
 import { Avatar, Button, Card, ErrorCard, Field, Skeleton, StatusBadge, T } from "@/src/components/ui";
 import { fmtShort, greeting, roleLabel } from "@/src/format";
 import { useDashboard } from "@/src/hooks";
+import { formatTime12h } from "@/src/utils/short-leave";
 import { usesNativeTabs } from "@/src/navigation";
 import { font, radius, serifFont, spacing, useBreakpoint, useTheme } from "@/src/theme";
 import { useToast } from "@/src/toast";
@@ -413,34 +414,139 @@ export default function Home() {
             {/* General Shift Assigned Schedule Modal */}
             <Modal visible={shiftModalOpen} transparent animationType="fade" onRequestClose={() => setShiftModalOpen(false)}>
               <View style={styles.modalBackdrop}>
-                <Card style={[styles.modalCard, { backgroundColor: colors.surfaceSecondary, borderColor: colors.border }]}>
-                  <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-                    <Text style={[styles.serifSectionTitle, { color: colors.onSurface }]}>
-                      {schedQ.data?.days?.[0]?.shift_name ?? d?.shift?.name ?? "General Shift"}
-                    </Text>
-                    <Pressable onPress={() => setShiftModalOpen(false)} hitSlop={8}>
-                      <Ionicons name="close" size={22} color={colors.muted} />
-                    </Pressable>
-                  </View>
-                  <Text style={{ fontFamily: serifFont, fontSize: 16, color: colors.onSurface }}>
-                    Working Hours: {d?.settings?.shift_start ?? "09:00"} – {d?.settings?.shift_end ?? "17:00"}
-                  </Text>
-                  <Text style={{ fontFamily: serifFont, fontSize: 15, color: colors.muted }}>
-                    Grace Period: {d?.settings?.grace_minutes ?? 15} minutes
-                  </Text>
-                  {(schedQ.data?.days ?? []).length > 0 && (
-                    <View style={{ gap: 6, marginTop: 4 }}>
-                      {(schedQ.data.days as any[]).slice(0, 7).map((day: any) => (
-                        <View key={day.date} style={{ flexDirection: "row", justifyContent: "space-between", paddingVertical: 5, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.divider }}>
-                          <Text style={{ fontFamily: serifFont, fontSize: 14, color: colors.onSurface }}>{dayjs(day.date).format("ddd, DD MMM")}</Text>
-                          <Text style={{ fontFamily: serifFont, fontSize: 14, color: colors.brandPrimary, fontWeight: "600" }}>
-                            {day.shift_start ?? d?.settings?.shift_start ?? "09:00"} – {day.shift_end ?? d?.settings?.shift_end ?? "17:00"}
+                <Card
+                  testID="general-shift-modal-card"
+                  style={[styles.modalCard, { backgroundColor: "#FFFFFF", borderColor: colors.border, borderRadius: 20 }]}
+                >
+                  {(() => {
+                    const shiftObj = d?.shift ?? schedQ.data?.shift ?? {};
+                    const todaySched = (schedQ.data?.days ?? []).find((x: any) => x.date === todayIso) ?? (schedQ.data?.days ?? [])[0];
+                    const shiftName = todaySched?.shift_name ?? shiftObj.name ?? "General Shift";
+                    const startRaw = todaySched?.shift_start ?? shiftObj.start_time ?? d?.settings?.shift_start ?? "09:00";
+                    const endRaw = todaySched?.shift_end ?? shiftObj.end_time ?? d?.settings?.shift_end ?? "17:00";
+                    const grace = shiftObj.grace_minutes ?? d?.settings?.grace_minutes;
+                    const weeklyOffs: string[] = Array.isArray(shiftObj.weekly_off) && shiftObj.weekly_off.length
+                      ? shiftObj.weekly_off
+                      : Array.isArray(d?.settings?.weekly_off) && d.settings.weekly_off.length
+                        ? d.settings.weekly_off
+                        : ["Sunday"];
+                    const breakLabel =
+                      shiftObj.break_start && shiftObj.break_end
+                        ? `${formatTime12h(shiftObj.break_start)} – ${formatTime12h(shiftObj.break_end)}`
+                        : typeof shiftObj.break_minutes === "number" && shiftObj.break_minutes > 0
+                          ? `${shiftObj.break_minutes} minutes`
+                          : null;
+                    const upcomingDays: any[] = schedQ.data?.days ?? [];
+                    return (
+                      <>
+                        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+                          <Text style={[styles.serifSectionTitle, { color: colors.onSurface }]}>
+                            Assigned Shift
                           </Text>
+                          <Pressable onPress={() => setShiftModalOpen(false)} hitSlop={8}>
+                            <Ionicons name="close" size={22} color={colors.muted} />
+                          </Pressable>
                         </View>
-                      ))}
-                    </View>
-                  )}
-                  <Button title="Close" variant="secondary" onPress={() => setShiftModalOpen(false)} />
+
+                        {/* Light Aqua Today's Shift Card */}
+                        <View
+                          testID="general-shift-today-card"
+                          style={{
+                            backgroundColor: "#DDF8F5",
+                            borderColor: "#B8E4DC",
+                            borderWidth: 1,
+                            borderRadius: 16,
+                            padding: spacing.md,
+                            gap: 8,
+                          }}
+                        >
+                          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+                            <Text style={{ fontFamily: serifFont, fontSize: 18, fontWeight: "700", color: colors.onSurface }}>
+                              {shiftName}
+                            </Text>
+                            {shiftObj.is_overnight && (
+                              <View style={{ backgroundColor: "#EDE9FE", paddingHorizontal: 8, paddingVertical: 2, borderRadius: 999 }}>
+                                <Text style={{ fontFamily: serifFont, fontSize: 11, fontWeight: "700", color: "#6D28D9" }}>
+                                  Overnight
+                                </Text>
+                              </View>
+                            )}
+                          </View>
+
+                          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                            <Ionicons name="time-outline" size={18} color="#0F766E" />
+                            <Text style={{ fontFamily: serifFont, fontSize: 17, fontWeight: "700", color: colors.brandPrimary }}>
+                              {formatTime12h(startRaw)} – {formatTime12h(endRaw)}
+                            </Text>
+                          </View>
+
+                          <View style={{ height: 1, backgroundColor: "#B8E4DC" }} />
+
+                          <View style={{ gap: 4 }}>
+                            <Text style={{ fontFamily: serifFont, fontSize: 14, color: colors.onSurface }}>
+                              Weekly Off: {weeklyOffs.join(", ")}
+                            </Text>
+                            {typeof grace === "number" && (
+                              <Text style={{ fontFamily: serifFont, fontSize: 14, color: colors.muted }}>
+                                Grace Period: {grace} minutes
+                              </Text>
+                            )}
+                            {!!breakLabel && (
+                              <Text style={{ fontFamily: serifFont, fontSize: 14, color: colors.muted }}>
+                                Break Timings: {breakLabel}
+                              </Text>
+                            )}
+                          </View>
+                        </View>
+
+                        {/* Date-wise Upcoming Schedule */}
+                        <View style={{ gap: 6 }}>
+                          <Text style={{ fontFamily: serifFont, fontSize: 16, fontWeight: "700", color: colors.onSurface }}>
+                            Upcoming Schedule
+                          </Text>
+                          {upcomingDays.length > 0 ? (
+                            <View style={{ gap: 2 }}>
+                              {upcomingDays.slice(0, 7).map((day: any) => (
+                                <View
+                                  key={day.date}
+                                  style={{
+                                    flexDirection: "row",
+                                    justifyContent: "space-between",
+                                    alignItems: "center",
+                                    paddingVertical: 7,
+                                    borderBottomWidth: StyleSheet.hairlineWidth,
+                                    borderBottomColor: colors.divider,
+                                  }}
+                                >
+                                  <View>
+                                    <Text style={{ fontFamily: serifFont, fontSize: 14, fontWeight: "600", color: colors.onSurface }}>
+                                      {dayjs(day.date).format("ddd, DD MMM")}
+                                    </Text>
+                                    {!!day.shift_name && day.shift_name !== shiftName && (
+                                      <Text style={{ fontFamily: serifFont, fontSize: 12, color: colors.muted }}>
+                                        {day.shift_name}
+                                      </Text>
+                                    )}
+                                  </View>
+                                  <Text style={{ fontFamily: serifFont, fontSize: 14, color: colors.brandPrimary, fontWeight: "700" }}>
+                                    {day.is_weekly_off
+                                      ? "Weekly Off"
+                                      : `${formatTime12h(day.shift_start ?? startRaw)} – ${formatTime12h(day.shift_end ?? endRaw)}`}
+                                  </Text>
+                                </View>
+                              ))}
+                            </View>
+                          ) : (
+                            <Text style={{ fontFamily: serifFont, fontSize: 14, color: colors.muted }}>
+                              Your standard shift schedule applies for all working days.
+                            </Text>
+                          )}
+                        </View>
+
+                        <Button title="Close" variant="secondary" onPress={() => setShiftModalOpen(false)} />
+                      </>
+                    );
+                  })()}
                 </Card>
               </View>
             </Modal>

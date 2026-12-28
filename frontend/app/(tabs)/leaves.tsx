@@ -31,7 +31,7 @@ import {
 import { fmtShort, leaveTypeLabel } from "@/src/format";
 import { useDashboard } from "@/src/hooks";
 import { usesNativeTabs } from "@/src/navigation";
-import { font, radius, serifFont, spacing, useTheme } from "@/src/theme";
+import { font, serifFont, spacing, useTheme } from "@/src/theme";
 import { useToast } from "@/src/toast";
 
 type Filter = "all" | "pending" | "approved" | "rejected" | "cancelled";
