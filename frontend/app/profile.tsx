@@ -1,16 +1,18 @@
 import { Ionicons } from "@react-native-vector-icons/ionicons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import * as ImagePicker from "expo-image-picker";
-import { router } from "expo-router";
+import { router, useLocalSearchParams } from "expo-router";
 import { ComponentProps, createElement, useState } from "react";
-import { Platform, Pressable, ScrollView, StyleSheet, View } from "react-native";
+import { Platform, Pressable, ScrollView, StyleSheet, Text, useWindowDimensions, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
+import Svg, { Circle, Path } from "react-native-svg";
 
 import { api, API_BASE, authHeaders, clearResourceTokenCache } from "@/src/api";
 import { useAuth } from "@/src/auth";
-import { StackHeader } from "@/src/components/StackHeader";
-import { Avatar, Button, Card, Field, T } from "@/src/components/ui";
-import { radius, spacing, useTheme } from "@/src/theme";
+import { NotificationBell } from "@/src/components/NotificationsSheet";
+import { AuthenticatedHeader } from "@/src/components/OrgBrandingHeader";
+import { Avatar, Button, Field, T } from "@/src/components/ui";
+import { radius, serifFont, spacing, useTheme } from "@/src/theme";
 import { useToast } from "@/src/toast";
 import { optimizeProfilePhotoWeb, pickImageFileWeb } from "@/src/utils/image-optimize";
 import { uploadForm } from "@/src/utils/upload";
@@ -95,20 +97,42 @@ function OptionChips({
   );
 }
 
-function InfoRow({ icon, label, value }: { icon: IconName; label: string; value: string }) {
-  const { colors } = useTheme();
+function ProfileBannerArtwork() {
   return (
-    <View style={styles.infoRow}>
-      <View style={[styles.rowIcon, { backgroundColor: colors.surfaceTertiary }]}>
-        <Ionicons name={icon} size={16} color={colors.brandPrimary} />
+    <Svg width={56} height={56} viewBox="0 0 56 56" fill="none" style={{ opacity: 0.7 }}>
+      <Circle cx={34} cy={22} r={18} fill="#C6F0E8" />
+      <Path d="M10 46C14 36 22 32 32 32C42 32 48 36 52 46" stroke="#0F766E" strokeWidth={1.4} strokeLinecap="round" />
+      <Circle cx={32} cy={20} r={7} stroke="#0F766E" strokeWidth={1.4} />
+    </Svg>
+  );
+}
+
+function InfoRow({
+  icon,
+  label,
+  value,
+  last = false,
+}: {
+  icon: IconName;
+  label: string;
+  value: string;
+  last?: boolean;
+}) {
+  return (
+    <View
+      style={[
+        styles.infoRow,
+        !last && { borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: "#E2E8F0" },
+      ]}
+    >
+      <View style={styles.rowIcon}>
+        <Ionicons name={icon} size={17} color="#2563EB" />
       </View>
-      <View style={{ flex: 1 }}>
-        <T variant="caption" color="muted">
-          {label}
-        </T>
-        <T variant="bodyMedium" numberOfLines={2}>
+      <View style={{ flex: 1, gap: 2 }}>
+        <Text style={{ fontFamily: serifFont, fontSize: 12, color: "#64748B" }}>{label}</Text>
+        <Text style={{ fontFamily: serifFont, fontSize: 15, fontWeight: "700", color: "#0F172A" }} numberOfLines={2}>
           {value || "—"}
-        </T>
+        </Text>
       </View>
     </View>
   );
@@ -117,11 +141,22 @@ function InfoRow({ icon, label, value }: { icon: IconName; label: string; value:
 export default function Profile() {
   const { user, logout, refreshUser } = useAuth();
   const { colors } = useTheme();
+  const { width } = useWindowDimensions();
   const insets = useSafeAreaInsets();
   const toast = useToast();
   const qc = useQueryClient();
+  const params = useLocalSearchParams<{ tab?: string }>();
 
-  const [activeTab, setActiveTab] = useState<ProfileTab>("personal");
+  const [activeTab, setActiveTab] = useState<ProfileTab>(() =>
+    params.tab === "official" ? "official" : "personal",
+  );
+  const [prevParamTab, setPrevParamTab] = useState(params.tab);
+  if (params.tab !== prevParamTab) {
+    setPrevParamTab(params.tab);
+    if (params.tab === "official" || params.tab === "personal") {
+      setActiveTab(params.tab);
+    }
+  }
   const [editing, setEditing] = useState(false);
   const [photoBusy, setPhotoBusy] = useState(false);
   const [localPhoto, setLocalPhoto] = useState<string | null>(null);
@@ -336,73 +371,86 @@ export default function Profile() {
     pUser?.residential_address ||
     "—";
 
+  const showMobileBottomBar = width < 900;
+
   return (
-    <View style={{ flex: 1, backgroundColor: colors.surface }} testID="profile-screen">
-      <StackHeader title="Profile" />
+    <View style={{ flex: 1, backgroundColor: "#F8FAFC" }} testID="profile-screen">
+      <AuthenticatedHeader
+        title={activeTab === "official" ? "Official Profile" : "Personal Profile"}
+        showBack
+        right={
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+            <NotificationBell />
+            <Avatar name={pUser?.name} email={pUser?.email} photoUrl={currentPhoto} size={36} />
+          </View>
+        }
+      />
       <ScrollView
         contentContainerStyle={[
           styles.scrollContent,
-          { paddingBottom: insets.bottom + spacing.xl },
+          { paddingBottom: insets.bottom + (showMobileBottomBar ? 88 : spacing.xl) },
         ]}
       >
-        {/* Top Header Card: Photograph, Full Name, Designation */}
-        <Card style={styles.headerCard}>
+        {/* Light Aqua Illustrated Header Banner: Photograph, Full Name, Designation */}
+        <View style={styles.aquaBanner} testID="profile-aqua-banner">
           <View style={styles.headerTop}>
             <Pressable onPress={pickAndUploadPhoto} disabled={photoBusy} testID="profile-photo-upload-btn">
               <Avatar
                 name={pUser?.name}
                 email={pUser?.email}
                 photoUrl={currentPhoto}
-                size={84}
+                size={80}
               />
-              <View
-                style={[
-                  styles.cameraBadge,
-                  { backgroundColor: colors.brandPrimary, borderColor: colors.surfaceSecondary },
-                ]}
-              >
-                <Ionicons name="camera" size={14} color="#FFFFFF" />
+              <View style={styles.cameraBadge}>
+                <Ionicons name="camera-outline" size={14} color="#FFFFFF" />
               </View>
             </Pressable>
             <View style={{ flex: 1, gap: 3 }}>
-              <T variant="h2" testID="profile-name" numberOfLines={2}>
+              <Text
+                testID="profile-name"
+                numberOfLines={2}
+                style={{ fontFamily: serifFont, fontSize: 22, fontWeight: "700", color: "#0F172A" }}
+              >
                 {displayFullName || pUser?.name}
-              </T>
-              <T variant="body" color="muted" testID="profile-designation" numberOfLines={1}>
+              </Text>
+              <Text
+                testID="profile-designation"
+                numberOfLines={1}
+                style={{ fontFamily: serifFont, fontSize: 15, color: "#475569" }}
+              >
                 {pUser?.designation || "Employee"}
-              </T>
-              <T variant="caption" color="muted" testID="profile-emp-code" numberOfLines={1}>
+              </Text>
+              <Text
+                testID="profile-emp-code"
+                numberOfLines={1}
+                style={{ fontFamily: serifFont, fontSize: 13, color: "#64748B" }}
+              >
                 {pUser?.employee_code}{pUser?.department ? ` · ${pUser.department}` : ""}
-              </T>
+              </Text>
               {photoBusy ? (
-                <T variant="caption" color="brandPrimary" testID="profile-photo-uploading" style={{ marginTop: 2 }}>
+                <Text testID="profile-photo-uploading" style={{ fontFamily: serifFont, fontSize: 12, color: "#2563EB", marginTop: 2 }}>
                   Optimising &amp; uploading photo...
-                </T>
+                </Text>
               ) : (
                 !!currentPhoto && (
                   <Pressable onPress={removePhoto} disabled={photoBusy} testID="remove-photo-button" style={{ alignSelf: "flex-start", marginTop: 2 }}>
-                    <T variant="caption" color="error">
+                    <Text style={{ fontFamily: serifFont, fontSize: 12, color: "#DC2626" }}>
                       Remove photo
-                    </T>
+                    </Text>
                   </Pressable>
                 )
               )}
             </View>
+            <ProfileBannerArtwork />
           </View>
-        </Card>
+        </View>
 
-        {/* Two Horizontal Tabs */}
-        <View
-          style={[
-            styles.tabBar,
-            { backgroundColor: colors.surfaceSecondary, borderColor: colors.border },
-          ]}
-          testID="profile-tab-bar"
-        >
+        {/* Two Horizontal Tabs (White Card + Royal Blue Active) */}
+        <View style={styles.tabBar} testID="profile-tab-bar">
           {(
             [
-              ["personal", "Personal Information", "person-outline"],
-              ["official", "Official Information", "briefcase-outline"],
+              ["personal", "Personal Profile", "person-outline"],
+              ["official", "Official Profile", "briefcase-outline"],
             ] as [ProfileTab, string, IconName][]
           ).map(([key, label, icon]) => {
             const active = activeTab === key;
@@ -416,22 +464,25 @@ export default function Profile() {
                 testID={`profile-tab-${key}`}
                 style={[
                   styles.tabBtn,
-                  active && { backgroundColor: colors.brandPrimary },
+                  active && { backgroundColor: "#2563EB" },
                 ]}
               >
                 <Ionicons
                   name={icon}
                   size={16}
-                  color={active ? "#FFFFFF" : colors.muted}
+                  color={active ? "#FFFFFF" : "#2563EB"}
                 />
-                <T
-                  variant="bodyMedium"
-                  color={active ? "#FFFFFF" : "onSurface"}
-                  style={{ fontSize: 13 }}
+                <Text
+                  style={{
+                    fontFamily: serifFont,
+                    fontSize: 14,
+                    fontWeight: "700",
+                    color: active ? "#FFFFFF" : "#0F172A",
+                  }}
                   numberOfLines={1}
                 >
                   {label}
-                </T>
+                </Text>
               </Pressable>
             );
           })}
@@ -440,10 +491,10 @@ export default function Profile() {
         {/* TAB 1: PERSONAL INFORMATION */}
         {activeTab === "personal" && (
           <View style={{ gap: spacing.md }} testID="personal-info-tab">
-            {/* Personal Details Card */}
-            <Card style={{ gap: spacing.md }}>
+            {/* Personal Details White Card */}
+            <View style={styles.whiteCard}>
               <View style={styles.sectionHeader}>
-                <T variant="bodyMedium">Personal Details</T>
+                <Text style={styles.cardHeading}>Personal Details</Text>
                 {!editing ? (
                   <Button
                     small
@@ -465,7 +516,7 @@ export default function Profile() {
                     <Button
                       small
                       icon="checkmark-outline"
-                      title="Save Changes"
+                      title="Save"
                       loading={saveProfile.isPending}
                       onPress={() => saveProfile.mutate()}
                       testID="save-profile-button"
@@ -475,12 +526,12 @@ export default function Profile() {
               </View>
 
               {!editing ? (
-                <View style={styles.gridRows}>
+                <View>
                   <InfoRow icon="ribbon-outline" label="Prefix" value={pUser?.prefix || "—"} />
                   <InfoRow icon="person-outline" label="Full Name" value={pUser?.name || "—"} />
                   <InfoRow icon="male-female-outline" label="Gender" value={pUser?.gender || "—"} />
                   <InfoRow icon="calendar-outline" label="Date of Birth" value={fmtDDMMYYYY(pUser?.date_of_birth)} />
-                  <InfoRow icon="water-outline" label="Blood Group" value={normalizeBloodGroup(pUser?.blood_group) || "—"} />
+                  <InfoRow icon="water-outline" label="Blood Group" value={normalizeBloodGroup(pUser?.blood_group) || "—"} last />
                 </View>
               ) : (
                 <View style={{ gap: spacing.md }}>
@@ -547,19 +598,19 @@ export default function Profile() {
                   />
                 </View>
               )}
-            </Card>
+            </View>
 
-            {/* Emergency Contact Card */}
-            <Card style={{ gap: spacing.md }}>
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                <Ionicons name="medkit-outline" size={16} color={colors.brandPrimary} />
-                <T variant="bodyMedium">Emergency Contact</T>
+            {/* Emergency Contact White Card */}
+            <View style={styles.whiteCard}>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                <Ionicons name="medkit-outline" size={18} color="#2563EB" />
+                <Text style={styles.cardHeading}>Emergency Contact</Text>
               </View>
               {!editing ? (
-                <View style={styles.gridRows}>
+                <View>
                   <InfoRow icon="person-circle-outline" label="Contact Name" value={pUser?.emergency_contact?.name || "—"} />
                   <InfoRow icon="people-outline" label="Relationship" value={pUser?.emergency_contact?.relation || "—"} />
-                  <InfoRow icon="call-outline" label="Mobile Number" value={pUser?.emergency_contact?.phone || "—"} />
+                  <InfoRow icon="call-outline" label="Mobile Number" value={pUser?.emergency_contact?.phone || "—"} last />
                 </View>
               ) : (
                 <View style={{ gap: spacing.sm }}>
@@ -587,23 +638,23 @@ export default function Profile() {
                   />
                 </View>
               )}
-            </Card>
+            </View>
 
-            {/* Current Residential Address Card */}
-            <Card style={{ gap: spacing.md }}>
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                <Ionicons name="home-outline" size={16} color={colors.brandPrimary} />
-                <T variant="bodyMedium">Current Residential Address</T>
+            {/* Current Residential Address White Card */}
+            <View style={styles.whiteCard}>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                <Ionicons name="home-outline" size={18} color="#2563EB" />
+                <Text style={styles.cardHeading}>Current Residential Address</Text>
               </View>
               {!editing ? (
-                <View style={styles.gridRows}>
-                  <InfoRow icon="location-outline" label="Address" value={formattedAddress} />
+                <View>
+                  <InfoRow icon="location-outline" label="Address" value={formattedAddress} last={!addr.house_flat && !addr.street_locality && !addr.city_town_village && !addr.district && !addr.state && !addr.pin_code} />
                   {!!addr.house_flat && <InfoRow icon="business-outline" label="House / Flat Number" value={addr.house_flat} />}
                   {!!addr.street_locality && <InfoRow icon="map-outline" label="Street / Locality" value={addr.street_locality} />}
                   {!!addr.city_town_village && <InfoRow icon="navigate-outline" label="City / Town / Village" value={addr.city_town_village} />}
                   {!!addr.district && <InfoRow icon="compass-outline" label="District" value={addr.district} />}
                   {!!addr.state && <InfoRow icon="flag-outline" label="State" value={addr.state} />}
-                  {!!addr.pin_code && <InfoRow icon="pin-outline" label="PIN Code" value={addr.pin_code} />}
+                  {!!addr.pin_code && <InfoRow icon="pin-outline" label="PIN Code" value={addr.pin_code} last />}
                 </View>
               ) : (
                 <View style={{ gap: spacing.sm }}>
@@ -652,7 +703,7 @@ export default function Profile() {
                   />
                 </View>
               )}
-            </Card>
+            </View>
 
             {editing && (
               <Button
@@ -668,40 +719,63 @@ export default function Profile() {
 
         {/* TAB 2: OFFICIAL INFORMATION (Strictly Read-Only for Employees) */}
         {activeTab === "official" && (
-          <Card style={{ gap: spacing.md }} testID="official-info-tab">
+          <View style={styles.whiteCard} testID="official-info-tab">
             <View style={styles.sectionHeader}>
-              <T variant="bodyMedium">Official Information</T>
-              <View style={[styles.readonlyBadge, { backgroundColor: colors.surfaceTertiary }]}>
-                <Ionicons name="lock-closed-outline" size={12} color={colors.muted} />
-                <T variant="caption" color="muted">
+              <Text style={styles.cardHeading}>Official Details</Text>
+              <View style={styles.readonlyBadge}>
+                <Ionicons name="lock-closed-outline" size={12} color="#2563EB" />
+                <Text style={{ fontFamily: serifFont, fontSize: 12, color: "#475569" }}>
                   Managed by HR
-                </T>
+                </Text>
               </View>
             </View>
-            <View style={styles.gridRows}>
+            <View>
               <InfoRow icon="business-outline" label="Organisation Name" value={org?.name || "—"} />
-              <InfoRow icon="mail-outline" label="Employee Email ID" value={pUser?.email || "—"} />
+              <InfoRow icon="mail-outline" label="Institutional Email" value={pUser?.email || "—"} />
               <InfoRow icon="id-card-outline" label="Employee ID" value={pUser?.employee_code || "—"} />
               <InfoRow icon="layers-outline" label="Department" value={pUser?.department || "—"} />
               <InfoRow icon="briefcase-outline" label="Designation" value={pUser?.designation || "—"} />
               <InfoRow icon="calendar-outline" label="Joining Date" value={fmtDDMMYYYY(pUser?.joining_date)} />
-              <InfoRow icon="time-outline" label="Employment Type" value={pUser?.employment_type || "Full-time"} />
+              <InfoRow icon="time-outline" label="Employment Type" value={pUser?.employment_type || "Full-time"} last />
             </View>
-          </Card>
+          </View>
         )}
 
-        <Button
+        {/* Blue Outlined Sign Out Button */}
+        <Pressable
           testID="logout-button"
-          variant="danger"
-          icon="log-out-outline"
-          title="Sign out"
+          accessibilityRole="button"
           onPress={async () => {
             await logout();
             toast("Signed out", "info");
             router.replace("/login");
           }}
-        />
+          style={({ pressed }) => [styles.signOutBtn, { opacity: pressed ? 0.8 : 1 }]}
+        >
+          <Ionicons name="log-out-outline" size={20} color="#2563EB" />
+          <Text style={{ fontFamily: serifFont, fontSize: 16, fontWeight: "700", color: "#2563EB" }}>
+            Sign Out
+          </Text>
+        </Pressable>
       </ScrollView>
+
+      {/* Mobile Bottom Navigation (Home | Attendance | More — More highlighted) */}
+      {showMobileBottomBar && (
+        <View style={[styles.bottomBar, { paddingBottom: Math.max(insets.bottom, 8) }]} testID="profile-bottom-nav">
+          <Pressable style={styles.bottomTab} onPress={() => router.replace("/(tabs)/" as any)}>
+            <Ionicons name="home-outline" size={22} color="#0F172A" />
+            <Text style={styles.bottomTabText}>Home</Text>
+          </Pressable>
+          <Pressable style={styles.bottomTab} onPress={() => router.replace("/(tabs)/attendance" as any)}>
+            <Ionicons name="calendar-outline" size={22} color="#0F172A" />
+            <Text style={styles.bottomTabText}>Attendance</Text>
+          </Pressable>
+          <Pressable style={styles.bottomTab} onPress={() => router.replace("/(tabs)/settings" as any)}>
+            <Ionicons name="grid" size={22} color="#2563EB" />
+            <Text style={[styles.bottomTabText, { color: "#2563EB" }]}>More</Text>
+          </Pressable>
+        </View>
+      )}
     </View>
   );
 }
@@ -710,11 +784,15 @@ const styles = StyleSheet.create({
   scrollContent: {
     padding: spacing.lg,
     gap: spacing.md,
-    maxWidth: 680,
+    maxWidth: 720,
     width: "100%",
     alignSelf: "center",
   },
-  headerCard: {
+  aquaBanner: {
+    backgroundColor: "#DDF8F5",
+    borderColor: "#C5ECE5",
+    borderWidth: 1,
+    borderRadius: 18,
     padding: spacing.md,
   },
   headerTop: {
@@ -730,14 +808,18 @@ const styles = StyleSheet.create({
     height: 28,
     borderRadius: 14,
     borderWidth: 2,
+    borderColor: "#FFFFFF",
+    backgroundColor: "#2563EB",
     alignItems: "center",
     justifyContent: "center",
   },
   tabBar: {
     flexDirection: "row",
     padding: 4,
-    borderRadius: radius.lg,
+    borderRadius: 14,
     borderWidth: 1,
+    borderColor: "#E2E8F0",
+    backgroundColor: "#FFFFFF",
     gap: 4,
   },
   tabBtn: {
@@ -748,26 +830,40 @@ const styles = StyleSheet.create({
     gap: 6,
     paddingVertical: 10,
     paddingHorizontal: 10,
-    borderRadius: radius.md,
+    borderRadius: 10,
+  },
+  whiteCard: {
+    backgroundColor: "#FFFFFF",
+    borderColor: "#E2E8F0",
+    borderWidth: 1,
+    borderRadius: 16,
+    padding: spacing.md,
+    gap: spacing.sm,
+  },
+  cardHeading: {
+    fontFamily: serifFont,
+    fontSize: 18,
+    fontWeight: "700",
+    color: "#0F172A",
   },
   sectionHeader: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
     gap: spacing.sm,
-  },
-  gridRows: {
-    gap: spacing.sm,
+    paddingBottom: 4,
   },
   infoRow: {
     flexDirection: "row",
     alignItems: "center",
-    gap: spacing.sm,
+    gap: spacing.sm + 2,
+    paddingVertical: 10,
   },
   rowIcon: {
     width: 34,
     height: 34,
     borderRadius: 10,
+    backgroundColor: "#EFF6FF",
     alignItems: "center",
     justifyContent: "center",
   },
@@ -786,8 +882,43 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     gap: 4,
-    paddingHorizontal: 8,
+    paddingHorizontal: 10,
     paddingVertical: 4,
     borderRadius: radius.pill,
+    backgroundColor: "#EFF6FF",
+  },
+  signOutBtn: {
+    minHeight: 50,
+    borderRadius: 14,
+    borderWidth: 1.5,
+    borderColor: "#2563EB",
+    backgroundColor: "#FFFFFF",
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 8,
+  },
+  bottomBar: {
+    position: "absolute",
+    left: 0,
+    right: 0,
+    bottom: 0,
+    flexDirection: "row",
+    backgroundColor: "#FFFFFF",
+    borderTopWidth: 1,
+    borderTopColor: "#E2E8F0",
+    paddingTop: 8,
+  },
+  bottomTab: {
+    flex: 1,
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 2,
+  },
+  bottomTabText: {
+    fontFamily: serifFont,
+    fontSize: 12,
+    fontWeight: "700",
+    color: "#0F172A",
   },
 });

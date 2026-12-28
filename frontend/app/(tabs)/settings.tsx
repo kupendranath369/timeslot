@@ -3,12 +3,13 @@ import { router } from "expo-router";
 import { useEffect, useState } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
+import Svg, { Circle, Path, Rect } from "react-native-svg";
 
 import { useAuth } from "@/src/auth";
 import { NotificationBell } from "@/src/components/NotificationsSheet";
 import { AuthenticatedHeader } from "@/src/components/OrgBrandingHeader";
 import { EmployeePrivacyCard } from "@/src/components/Stage4B3Panels";
-import { Button, Card, Field, Segmented } from "@/src/components/ui";
+import { Avatar, Button, Field, Segmented } from "@/src/components/ui";
 import { serifFont, setColorScheme, spacing, THEME_KEY, useTheme, useThemePreference } from "@/src/theme";
 import { useToast } from "@/src/toast";
 import { storage } from "@/src/utils/storage";
@@ -20,14 +21,46 @@ type MenuItem = {
   label: string;
   subtitle?: string;
   icon: string;
-  tint: string;
-  bg: string;
   onPress: () => void;
 };
 
+function MoreBannerIllustration() {
+  return (
+    <Svg width={78} height={58} viewBox="0 0 78 58" fill="none">
+      <Circle cx={44} cy={30} r={24} fill="#C6F0E8" />
+      <Rect x={14} y={24} width={48} height={24} rx={5} fill="#A7E3D7" stroke="#0F766E" strokeWidth={1.4} />
+      <Path d="M10 24L38 11L66 24H10Z" fill="#8CD7C8" stroke="#0F766E" strokeWidth={1.4} strokeLinejoin="round" />
+      <Rect x={33} y={33} width={10} height={15} rx={2} fill="#DDF8F5" stroke="#0F766E" strokeWidth={1.3} />
+      <Rect x={20} y={30} width={7} height={7} rx={1.5} fill="#DDF8F5" />
+      <Rect x={49} y={30} width={7} height={7} rx={1.5} fill="#DDF8F5" />
+    </Svg>
+  );
+}
+
+function HelpBannerIllustration() {
+  return (
+    <Svg width={60} height={50} viewBox="0 0 60 50" fill="none">
+      <Circle cx={30} cy={25} r={20} fill="#C6F0E8" />
+      <Circle cx={30} cy={25} r={13} fill="#A7E3D7" stroke="#0F766E" strokeWidth={1.5} />
+      <Path d="M26 21.5C26 19.3 27.8 18 30 18C32.2 18 34 19.3 34 21.3C34 23 32.7 23.8 31.3 24.7C30.4 25.3 30 26 30 27.2" stroke="#0F766E" strokeWidth={1.8} strokeLinecap="round" />
+      <Circle cx={30} cy={31.5} r={1.3} fill="#0F766E" />
+    </Svg>
+  );
+}
+
+function AboutBannerIllustration() {
+  return (
+    <Svg width={60} height={50} viewBox="0 0 60 50" fill="none">
+      <Circle cx={30} cy={25} r={20} fill="#C6F0E8" />
+      <Circle cx={30} cy={25} r={13} fill="#FFFFFF" stroke="#2563EB" strokeWidth={1.8} />
+      <Path d="M30 18V25.5L35 28.5" stroke="#2563EB" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" />
+    </Svg>
+  );
+}
+
 export default function AppSettingsScreen() {
   const { user, logout } = useAuth();
-  const { colors, scheme } = useTheme();
+  const { colors } = useTheme();
   const pref = useThemePreference();
   const insets = useSafeAreaInsets();
   const toast = useToast();
@@ -64,30 +97,24 @@ export default function AppSettingsScreen() {
   const personalItems: MenuItem[] = [
     {
       id: "personal-info",
-      label: "Personal Information",
-      subtitle: "Photo, contact & emergency details",
+      label: "Personal Profile",
+      subtitle: "Photo, personal details & emergency contact",
       icon: "person-outline",
-      tint: "#2563EB",
-      bg: "#DDF0FF",
-      onPress: () => router.push("/profile" as any),
+      onPress: () => router.push("/profile?tab=personal" as any),
     },
     {
       id: "official-info",
-      label: "Official Information",
+      label: "Official Profile",
       subtitle: "Employee ID, department & designation",
       icon: "id-card-outline",
-      tint: "#0F766E",
-      bg: "#DDF8F5",
-      onPress: () => router.push("/profile" as any),
+      onPress: () => router.push("/profile?tab=official" as any),
     },
     {
       id: "change-password",
       label: "Change Password",
       subtitle: "Update your account password",
       icon: "lock-closed-outline",
-      tint: "#7C3AED",
-      bg: "#E9E5FF",
-      onPress: () => router.push("/profile" as any),
+      onPress: () => router.push("/profile?tab=personal" as any),
     },
   ];
 
@@ -97,8 +124,6 @@ export default function AppSettingsScreen() {
       label: "Workplace Details",
       subtitle: "Assigned office & geofence location",
       icon: "briefcase-outline",
-      tint: "#2563EB",
-      bg: "#DDF0FF",
       onPress: () => router.push("/workplace" as any),
     },
     {
@@ -106,8 +131,6 @@ export default function AppSettingsScreen() {
       label: "Expense Claims",
       subtitle: "Submit & track reimbursements",
       icon: "receipt-outline",
-      tint: "#D97706",
-      bg: "#FFF3D6",
       onPress: () => router.push("/(tabs)/pay?seg=claims" as any),
     },
     {
@@ -115,8 +138,6 @@ export default function AppSettingsScreen() {
       label: "Employee Documents",
       subtitle: "Letters, certificates & HR records",
       icon: "folder-outline",
-      tint: "#059669",
-      bg: "#DDF8EF",
       onPress: () => router.push("/(tabs)/pay?seg=documents" as any),
     },
     ...(isHodOrPrincipal
@@ -126,8 +147,6 @@ export default function AppSettingsScreen() {
             label: user?.role === "principal" ? "Principal Dashboard" : "Department Dashboard",
             subtitle: "Team attendance & institutional insights",
             icon: "people-outline",
-            tint: "#0F766E",
-            bg: "#DDF8F5",
             onPress: () => router.push("/(tabs)/department" as any),
           },
         ]
@@ -139,8 +158,6 @@ export default function AppSettingsScreen() {
             label: "Approvals",
             subtitle: "Pending leave & regularisation queue",
             icon: "checkmark-done-outline",
-            tint: "#D97706",
-            bg: "#FFF3D6",
             onPress: () => router.push("/(tabs)/workflow-approvals" as any),
           },
         ]
@@ -152,8 +169,6 @@ export default function AppSettingsScreen() {
             label: "HR Admin Portal",
             subtitle: "Employees, payroll & organisation controls",
             icon: "business-outline",
-            tint: "#7C3AED",
-            bg: "#E9E5FF",
             onPress: () => router.push("/org-admin" as any),
           },
         ]
@@ -166,8 +181,6 @@ export default function AppSettingsScreen() {
       label: "Notifications",
       subtitle: "Alerts & approval updates",
       icon: "notifications-outline",
-      tint: "#2563EB",
-      bg: "#DDF0FF",
       onPress: () => router.push("/(tabs)/announcements" as any),
     },
     {
@@ -175,8 +188,6 @@ export default function AppSettingsScreen() {
       label: "Settings",
       subtitle: `Theme (${pref ?? "system"}) & app feedback`,
       icon: "settings-outline",
-      tint: "#0F766E",
-      bg: "#DDF8F5",
       onPress: () => setShowSettingsPanel((v) => !v),
     },
     {
@@ -184,8 +195,6 @@ export default function AppSettingsScreen() {
       label: "Help & Support",
       subtitle: "Attendance & account assistance",
       icon: "help-circle-outline",
-      tint: "#D97706",
-      bg: "#FFF3D6",
       onPress: () => setShowHelpPanel((v) => !v),
     },
     {
@@ -193,8 +202,6 @@ export default function AppSettingsScreen() {
       label: "Privacy Policy",
       subtitle: "Data protection & institutional privacy",
       icon: "shield-checkmark-outline",
-      tint: "#059669",
-      bg: "#DDF8EF",
       onPress: () => setShowPrivacyPanel((v) => !v),
     },
     {
@@ -202,16 +209,14 @@ export default function AppSettingsScreen() {
       label: "About Clock-In",
       subtitle: "Version v2.0.0",
       icon: "information-circle-outline",
-      tint: "#64748B",
-      bg: "#F1F5F9",
       onPress: () => setShowAboutPanel((v) => !v),
     },
   ];
 
   const renderGroup = (title: string, items: MenuItem[], testID: string) => (
     <View style={{ gap: spacing.xs }} testID={testID}>
-      <Text style={[styles.groupHeading, { color: colors.muted }]}>{title}</Text>
-      <Card style={{ padding: 0, borderRadius: 16, backgroundColor: "#FFFFFF", overflow: "hidden" }}>
+      <Text style={styles.groupHeading}>{title}</Text>
+      <View style={styles.whiteCard}>
         {items.map((item, idx) => (
           <Pressable
             key={item.id}
@@ -222,33 +227,43 @@ export default function AppSettingsScreen() {
               {
                 backgroundColor: pressed ? "#F8FAFC" : "#FFFFFF",
                 borderBottomWidth: idx === items.length - 1 ? 0 : StyleSheet.hairlineWidth,
-                borderBottomColor: colors.divider,
+                borderBottomColor: "#E2E8F0",
               },
             ]}
           >
-            <View style={[styles.iconBox, { backgroundColor: item.bg }]}>
-              <Ionicons name={item.icon as any} size={19} color={item.tint} />
+            <View style={styles.blueIconBox}>
+              <Ionicons name={item.icon as any} size={19} color="#2563EB" />
             </View>
             <View style={{ flex: 1, gap: 1 }}>
-              <Text style={{ fontFamily: serifFont, fontSize: 16, fontWeight: "700", color: colors.onSurface }}>
+              <Text style={{ fontFamily: serifFont, fontSize: 16, fontWeight: "700", color: "#0F172A" }}>
                 {item.label}
               </Text>
               {!!item.subtitle && (
-                <Text style={{ fontFamily: serifFont, fontSize: 13, color: colors.muted }}>
+                <Text style={{ fontFamily: serifFont, fontSize: 13, color: "#64748B" }}>
                   {item.subtitle}
                 </Text>
               )}
             </View>
-            <Ionicons name="chevron-forward" size={18} color={colors.muted} />
+            <Ionicons name="chevron-forward" size={18} color="#94A3B8" />
           </Pressable>
         ))}
-      </Card>
+      </View>
     </View>
   );
 
   return (
-    <View style={{ flex: 1, backgroundColor: colors.surface }} testID="app-settings-screen">
-      <AuthenticatedHeader title="More" right={<NotificationBell />} />
+    <View style={{ flex: 1, backgroundColor: "#F8FAFC" }} testID="app-settings-screen">
+      <AuthenticatedHeader
+        title="More"
+        right={
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+            <NotificationBell />
+            <Pressable onPress={() => router.push("/profile?tab=personal" as any)} hitSlop={6}>
+              <Avatar name={user?.name} email={user?.email} photoUrl={user?.profile_photo_url} size={36} />
+            </Pressable>
+          </View>
+        }
+      />
 
       <ScrollView
         contentContainerStyle={{
@@ -260,22 +275,35 @@ export default function AppSettingsScreen() {
           alignSelf: "center",
         }}
       >
+        {/* Light Aqua Illustrated Header Banner */}
+        <View style={styles.aquaBanner} testID="more-aqua-banner">
+          <View style={{ flex: 1, gap: 3 }}>
+            <Text style={{ fontFamily: serifFont, fontSize: 21, fontWeight: "700", color: "#0F172A" }}>
+              {user?.name || "Account & Services"}
+            </Text>
+            <Text style={{ fontFamily: serifFont, fontSize: 14, color: "#475569" }}>
+              {[user?.designation, user?.department].filter(Boolean).join(" · ") || "More & Settings"}
+            </Text>
+          </View>
+          <MoreBannerIllustration />
+        </View>
+
         {renderGroup("PERSONAL", personalItems, "more-group-personal")}
         {renderGroup("WORKPLACE", workplaceItems, "more-group-workplace")}
         {renderGroup("APPLICATION", applicationItems, "more-group-application")}
 
         {showSettingsPanel && (
-          <Card style={{ gap: spacing.md, borderRadius: 16, backgroundColor: "#FFFFFF" }} testID="more-settings-panel">
+          <View style={[styles.whiteCard, { padding: spacing.md, gap: spacing.md }]} testID="more-settings-panel">
             <View style={{ flexDirection: "row", alignItems: "center", gap: spacing.sm }}>
-              <View style={[styles.iconBox, { backgroundColor: "#DDF8F5" }]}>
-                <Ionicons name={scheme === "dark" ? "moon" : "sunny"} size={18} color="#0F766E" />
+              <View style={styles.blueIconBox}>
+                <Ionicons name="settings-outline" size={19} color="#2563EB" />
               </View>
               <View style={{ flex: 1 }}>
-                <Text style={{ fontFamily: serifFont, fontSize: 17, fontWeight: "700", color: colors.onSurface }}>
-                  App Theme &amp; Feedback
+                <Text style={{ fontFamily: serifFont, fontSize: 17, fontWeight: "700", color: "#0F172A" }}>
+                  Settings &amp; Feedback
                 </Text>
-                <Text style={{ fontFamily: serifFont, fontSize: 13, color: colors.muted }}>
-                  Choose Light, Dark, or follow your device setting
+                <Text style={{ fontFamily: serifFont, fontSize: 13, color: "#64748B" }}>
+                  Display preference and app rating
                 </Text>
               </View>
             </View>
@@ -304,7 +332,7 @@ export default function AppSettingsScreen() {
                   }}
                   hitSlop={6}
                 >
-                  <Ionicons name={star <= rating ? "star" : "star-outline"} size={30} color={star <= rating ? "#F59E0B" : colors.muted} />
+                  <Ionicons name={star <= rating ? "star" : "star-outline"} size={28} color={star <= rating ? "#2563EB" : colors.muted} />
                 </Pressable>
               ))}
             </View>
@@ -318,69 +346,141 @@ export default function AppSettingsScreen() {
             <Button
               small
               title={ratedSaved ? "Update Rating" : "Submit Rating"}
-              icon="heart-outline"
+              icon="checkmark-outline"
               disabled={rating === 0}
               onPress={submitRating}
               testID="submit-rating-button"
             />
-          </Card>
+          </View>
         )}
 
         {showHelpPanel && (
-          <Card style={{ gap: spacing.xs, borderRadius: 16, backgroundColor: "#DDF8F5", borderColor: "#B8E4DC" }}>
-            <Text style={{ fontFamily: serifFont, fontSize: 17, fontWeight: "700", color: colors.onSurface }}>
-              Help &amp; Support
-            </Text>
-            <Text style={{ fontFamily: serifFont, fontSize: 14, color: colors.onSurface, lineHeight: 21 }}>
-              For attendance corrections, leave policy questions, or account access assistance, please contact your institution&apos;s HR Administrator or Department Head.
-            </Text>
-          </Card>
+          <View style={[styles.whiteCard, { overflow: "hidden" }]} testID="help-support-panel">
+            <View style={[styles.aquaBanner, { borderRadius: 0, borderWidth: 0, borderBottomWidth: 1, borderBottomColor: "#E2E8F0" }]}>
+              <View style={{ flex: 1, gap: 2 }}>
+                <Text style={{ fontFamily: serifFont, fontSize: 18, fontWeight: "700", color: "#0F172A" }}>
+                  Help &amp; Support
+                </Text>
+                <Text style={{ fontFamily: serifFont, fontSize: 13, color: "#475569" }}>
+                  Institutional HR &amp; Attendance Support
+                </Text>
+              </View>
+              <HelpBannerIllustration />
+            </View>
+            <View style={{ padding: spacing.md, gap: spacing.sm }}>
+              <View style={styles.infoLine}>
+                <Ionicons name="time-outline" size={18} color="#2563EB" />
+                <Text style={{ fontFamily: serifFont, fontSize: 14, color: "#0F172A", flex: 1, lineHeight: 20 }}>
+                  For missed punches or attendance corrections, submit a Regularise request from the Home dashboard.
+                </Text>
+              </View>
+              <View style={styles.divider} />
+              <View style={styles.infoLine}>
+                <Ionicons name="calendar-outline" size={18} color="#2563EB" />
+                <Text style={{ fontFamily: serifFont, fontSize: 14, color: "#0F172A", flex: 1, lineHeight: 20 }}>
+                  For leave balance or policy queries, contact your institution&apos;s HR Administrator or Department Head.
+                </Text>
+              </View>
+              <View style={styles.divider} />
+              <View style={styles.infoLine}>
+                <Ionicons name="lock-closed-outline" size={18} color="#2563EB" />
+                <Text style={{ fontFamily: serifFont, fontSize: 14, color: "#0F172A", flex: 1, lineHeight: 20 }}>
+                  For password recovery or account activation issues, use Forgot Password on the login screen.
+                </Text>
+              </View>
+            </View>
+          </View>
         )}
 
         {showPrivacyPanel && <EmployeePrivacyCard />}
 
         {showAboutPanel && (
-          <Card style={{ gap: spacing.sm, borderRadius: 16, backgroundColor: "#FFFFFF" }}>
-            <Text style={{ fontFamily: serifFont, fontSize: 17, fontWeight: "700", color: colors.onSurface }}>
-              About Clock-In
-            </Text>
-            <View style={styles.aboutRow}>
-              <Text style={{ fontFamily: serifFont, fontSize: 14, color: colors.muted }}>Application</Text>
-              <Text style={{ fontFamily: serifFont, fontSize: 14, fontWeight: "700", color: colors.onSurface }}>
-                Clock-In HRMS &amp; Attendance
-              </Text>
+          <View style={[styles.whiteCard, { overflow: "hidden" }]} testID="about-clockin-panel">
+            <View style={[styles.aquaBanner, { borderRadius: 0, borderWidth: 0, borderBottomWidth: 1, borderBottomColor: "#E2E8F0" }]}>
+              <View style={{ flex: 1, gap: 2 }}>
+                <Text style={{ fontFamily: serifFont, fontSize: 18, fontWeight: "700", color: "#0F172A" }}>
+                  About Clock-In
+                </Text>
+                <Text style={{ fontFamily: serifFont, fontSize: 13, color: "#475569" }}>
+                  Institutional HRMS &amp; Attendance Suite
+                </Text>
+              </View>
+              <AboutBannerIllustration />
             </View>
-            <View style={styles.aboutRow}>
-              <Text style={{ fontFamily: serifFont, fontSize: 14, color: colors.muted }}>Version</Text>
-              <Text style={{ fontFamily: serifFont, fontSize: 14, fontWeight: "700", color: colors.onSurface }} testID="app-version-text">
-                v2.0.0 (Build 2026.12)
-              </Text>
+            <View style={{ padding: spacing.md }}>
+              <View style={styles.aboutRow}>
+                <Text style={{ fontFamily: serifFont, fontSize: 14, color: "#64748B" }}>Application</Text>
+                <Text style={{ fontFamily: serifFont, fontSize: 14, fontWeight: "700", color: "#0F172A" }}>
+                  Clock-In HRMS &amp; Attendance
+                </Text>
+              </View>
+              <View style={styles.divider} />
+              <View style={styles.aboutRow}>
+                <Text style={{ fontFamily: serifFont, fontSize: 14, color: "#64748B" }}>Version</Text>
+                <Text style={{ fontFamily: serifFont, fontSize: 14, fontWeight: "700", color: "#0F172A" }} testID="app-version-text">
+                  v2.0.0 (Build 2026.12)
+                </Text>
+              </View>
+              <View style={styles.divider} />
+              <View style={styles.aboutRow}>
+                <Text style={{ fontFamily: serifFont, fontSize: 14, color: "#64748B" }}>Platform</Text>
+                <Text style={{ fontFamily: serifFont, fontSize: 14, fontWeight: "700", color: "#0F172A" }}>
+                  Multi-Tenant Workforce Suite
+                </Text>
+              </View>
             </View>
-          </Card>
+          </View>
         )}
 
-        <Button
+        {/* Blue Outlined Sign Out Button */}
+        <Pressable
           testID="more-sign-out-button"
-          variant="danger"
-          title="Sign Out"
-          icon="log-out-outline"
+          accessibilityRole="button"
           onPress={async () => {
             await logout();
             router.replace("/login");
           }}
-        />
+          style={({ pressed }) => [
+            styles.signOutBtn,
+            { opacity: pressed ? 0.8 : 1 },
+          ]}
+        >
+          <Ionicons name="log-out-outline" size={20} color="#2563EB" />
+          <Text style={{ fontFamily: serifFont, fontSize: 16, fontWeight: "700", color: "#2563EB" }}>
+            Sign Out
+          </Text>
+        </Pressable>
       </ScrollView>
     </View>
   );
 }
 
 const styles = StyleSheet.create({
+  aquaBanner: {
+    backgroundColor: "#DDF8F5",
+    borderColor: "#C5ECE5",
+    borderWidth: 1,
+    borderRadius: 16,
+    paddingHorizontal: spacing.md,
+    paddingVertical: 14,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.md,
+  },
   groupHeading: {
     fontFamily: serifFont,
     fontSize: 13,
     fontWeight: "700",
     letterSpacing: 1,
+    color: "#64748B",
     paddingHorizontal: 4,
+  },
+  whiteCard: {
+    backgroundColor: "#FFFFFF",
+    borderColor: "#E2E8F0",
+    borderWidth: 1,
+    borderRadius: 16,
+    overflow: "hidden",
   },
   menuRow: {
     flexDirection: "row",
@@ -389,7 +489,35 @@ const styles = StyleSheet.create({
     paddingHorizontal: spacing.md,
     paddingVertical: 14,
   },
-  iconBox: { width: 38, height: 38, borderRadius: 12, alignItems: "center", justifyContent: "center" },
+  blueIconBox: {
+    width: 36,
+    height: 36,
+    borderRadius: 10,
+    backgroundColor: "#EFF6FF",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  infoLine: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    gap: 10,
+    paddingVertical: 4,
+  },
+  divider: {
+    height: StyleSheet.hairlineWidth,
+    backgroundColor: "#E2E8F0",
+  },
   starsRow: { flexDirection: "row", justifyContent: "center", gap: spacing.md, paddingVertical: spacing.xs },
-  aboutRow: { flexDirection: "row", justifyContent: "space-between", alignItems: "center", paddingVertical: 4 },
+  aboutRow: { flexDirection: "row", justifyContent: "space-between", alignItems: "center", paddingVertical: 10 },
+  signOutBtn: {
+    minHeight: 50,
+    borderRadius: 14,
+    borderWidth: 1.5,
+    borderColor: "#2563EB",
+    backgroundColor: "#FFFFFF",
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 8,
+  },
 });
