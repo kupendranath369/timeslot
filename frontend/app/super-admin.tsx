@@ -504,30 +504,16 @@ export default function SuperAdminPortal() {
               borderBottomColor: colors.divider,
               position: "relative",
               overflow: "hidden",
+              flexDirection: isDesktop ? "row" : "column",
+              alignItems: isDesktop ? "center" : "stretch",
+              gap: isDesktop ? spacing.md : spacing.sm,
             },
           ]}
         >
           <AquaWave />
-          <View style={{ flex: 1, gap: 4, zIndex: 2 }}>
-            {!isDesktop && <ClockInLogo size={30} wordmarkSize={18} />}
-            <T variant="title" color="onSurface" style={{ fontSize: isDesktop ? 28 : 22 }}>
-              {tabMeta[tab].title}
-            </T>
-            <T variant="caption" color="muted" style={{ fontSize: 13 }}>
-              {tabMeta[tab].subtitle}
-            </T>
-          </View>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: spacing.sm, zIndex: 2 }}>
-            {tab === "orgs" && (
-              <Button
-                testID="sa-add-org-btn"
-                title="Add Organisation"
-                icon="add-circle-outline"
-                small={!isDesktop}
-                onPress={openCreateModal}
-              />
-            )}
-            {!isDesktop && (
+          {!isDesktop && (
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", zIndex: 2 }}>
+              <ClockInLogo size={30} wordmarkSize={18} />
               <Pressable
                 testID="sa-sign-out"
                 onPress={async () => {
@@ -541,8 +527,27 @@ export default function SuperAdminPortal() {
                   Sign out
                 </T>
               </Pressable>
-            )}
+            </View>
+          )}
+          <View style={{ flex: isDesktop ? 1 : undefined, gap: 4, zIndex: 2 }}>
+            <T variant="title" color="onSurface" style={{ fontSize: isDesktop ? 28 : 22 }}>
+              {tabMeta[tab].title}
+            </T>
+            <T variant="caption" color="muted" style={{ fontSize: 13 }}>
+              {tabMeta[tab].subtitle}
+            </T>
           </View>
+          {tab === "orgs" && (
+            <View style={{ flexDirection: "row", alignItems: "center", zIndex: 2 }}>
+              <Button
+                testID="sa-add-org-btn"
+                title="Add Organisation"
+                icon="add-circle-outline"
+                small={!isDesktop}
+                onPress={openCreateModal}
+              />
+            </View>
+          )}
         </View>
 
         <ScrollView
