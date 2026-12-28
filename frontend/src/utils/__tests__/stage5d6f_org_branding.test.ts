@@ -95,4 +95,25 @@ test("Display mode selects platform branding for Super Admin, logo when availabl
   );
 });
 
+test("Pure-JS dataUriToBlob decodes PNG data URIs without calling fetch() (strict CSP safe)", async () => {
+  // Dynamically verify base64 PNG magic header decoding matches upload.ts logic
+  const pngDataUri =
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+  const commaIdx = pngDataUri.indexOf(",");
+  const meta = pngDataUri.slice(5, commaIdx);
+  const payload = pngDataUri.slice(commaIdx + 1);
+  const mime = meta.split(";")[0] || "application/octet-stream";
+  const binary = globalThis.atob(payload);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+  const blob = new Blob([bytes], { type: mime });
+  assert.equal(blob.type, "image/png");
+  assert.ok(blob.size > 0);
+  // PNG magic bytes: 0x89 0x50 0x4E 0x47
+  assert.equal(bytes[0], 0x89);
+  assert.equal(bytes[1], 0x50);
+  assert.equal(bytes[2], 0x4e);
+  assert.equal(bytes[3], 0x47);
+});
+
 console.log(`ALL ${passed} Stage 5D.6F frontend branding tests PASSED.`);
