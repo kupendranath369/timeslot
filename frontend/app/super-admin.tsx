@@ -11,9 +11,9 @@ import { useAuth } from "@/src/auth";
 import { AquaWave, ClockInLogo } from "@/src/components/BrandMark";
 import { OrgLogoMark } from "@/src/components/OrgBrandingHeader";
 import { formatIST, SuperAdminSystemHealthPanel } from "@/src/components/Stage4B3Panels";
-import { Button, Card, Field, Segmented, StatusBadge, T } from "@/src/components/ui";
+import { Avatar, Button, Card, Field, Segmented, StatusBadge, T } from "@/src/components/ui";
 import { fmtDate } from "@/src/format";
-import { font, radius, spacing, useTheme } from "@/src/theme";
+import { font, radius, spacing, useBreakpoint, useTheme } from "@/src/theme";
 import { useToast } from "@/src/toast";
 import { uploadForm } from "@/src/utils/upload";
 
@@ -54,6 +54,7 @@ const EMPTY_ORG_FORM: OrgFormState = {
 export default function SuperAdminPortal() {
   const { user, ready, logout } = useAuth();
   const { colors } = useTheme();
+  const { isDesktop } = useBreakpoint();
   const insets = useSafeAreaInsets();
   const qc = useQueryClient();
   const toast = useToast();
@@ -62,6 +63,8 @@ export default function SuperAdminPortal() {
   const [statusFilter, setStatusFilter] = useState<"all" | "active" | "pending" | "suspended">("all");
   const [typeFilter, setTypeFilter] = useState<"all" | OrgType>("all");
   const [search, setSearch] = useState("");
+  const [orgPage, setOrgPage] = useState(1);
+  const ORG_PAGE_SIZE = 10;
 
   // Register / Edit Organisation Modal
   const [formOpen, setFormOpen] = useState(false);
@@ -386,186 +389,397 @@ export default function SuperAdminPortal() {
   const ov = overview.data;
   const detailOrg = orgDetail.data?.organisation;
 
+  const sortedOrgs = [...(orgs.data ?? [])].sort((a: any, b: any) =>
+    String(b.created_at ?? "").localeCompare(String(a.created_at ?? "")),
+  );
+  const totalOrgPages = Math.max(1, Math.ceil(sortedOrgs.length / ORG_PAGE_SIZE));
+  const safePage = Math.min(orgPage, totalOrgPages);
+  const pagedOrgs = sortedOrgs.slice((safePage - 1) * ORG_PAGE_SIZE, safePage * ORG_PAGE_SIZE);
+
+  const saNavItems: { key: "orgs" | "health" | "tickets" | "audit"; label: string; icon: string; activeIcon: string }[] = [
+    { key: "orgs", label: "Organisations", icon: "business-outline", activeIcon: "business" },
+    { key: "health", label: "System Health", icon: "pulse-outline", activeIcon: "pulse" },
+    { key: "tickets", label: "Support Tickets", icon: "chatbox-ellipses-outline", activeIcon: "chatbox-ellipses" },
+    { key: "audit", label: "Audit Logs", icon: "shield-checkmark-outline", activeIcon: "shield-checkmark" },
+  ];
+
+  const tabMeta: Record<typeof tab, { title: string; subtitle: string }> = {
+    orgs: { title: "Organisations", subtitle: "Manage institutions and HR access" },
+    health: { title: "System Health", subtitle: "Platform uptime, database, backups & notices" },
+    tickets: { title: "Support Tickets", subtitle: "Track and resolve institutional support requests" },
+    audit: { title: "Audit Logs", subtitle: "Security and administrative event history" },
+  };
+
   return (
-    <View style={{ flex: 1, backgroundColor: colors.surface }} testID="super-admin-portal">
-      {/* Bright Aqua Crystal Platform Owner Header (matches 05-Dashboards.png) */}
-      <View style={[styles.header, { paddingTop: insets.top + spacing.md, backgroundColor: colors.surface, borderBottomWidth: 1, borderBottomColor: colors.divider, position: "relative", overflow: "hidden" }]}>
-        <AquaWave />
-        <View style={{ flex: 1, gap: 4, zIndex: 2 }}>
-          <ClockInLogo size={36} wordmarkSize={21} />
-          <T variant="title" color="onSurface" style={{ fontSize: 24 }}>
-            Super Admin
-          </T>
-        </View>
-        <Pressable
-          testID="sa-sign-out"
-          onPress={async () => {
-            await logout();
-            router.replace("/login");
-          }}
-          style={[styles.logoutBtn, { backgroundColor: colors.surfaceSecondary, borderWidth: 1, borderColor: colors.border, zIndex: 2 }]}
-        >
-          <Ionicons name="log-out-outline" size={16} color={colors.brandPrimary} />
-          <T variant="caption" color="brandPrimary" style={{ fontFamily: font.semibold }}>
-            Sign out
-          </T>
-        </Pressable>
-      </View>
-
-      <ScrollView
-        contentContainerStyle={{
-          padding: spacing.lg,
-          gap: spacing.lg,
-          paddingBottom: insets.bottom + spacing.xl,
-          maxWidth: 1120,
-          width: "100%",
-          alignSelf: "center",
-        }}
-        keyboardShouldPersistTaps="handled"
-        refreshControl={
-          <RefreshControl
-            refreshing={overview.isRefetching || orgs.isRefetching}
-            onRefresh={() => {
-              overview.refetch();
-              orgs.refetch();
-            }}
-          />
-        }
-      >
-        {/* Real Database-Driven Aqua Mint KPI Summary Strip */}
-        <View style={styles.kpiGrid} testID="sa-kpi-grid">
-          {[
-            { label: "Total Organisations", value: ov?.total_organisations ?? 0, icon: "business-outline", tint: colors.brandPrimary, bg: colors.attendancePanel },
-            { label: "Active Organisations", value: ov?.active_organisations ?? 0, icon: "checkmark-circle-outline", tint: colors.success, bg: colors.attendancePanel },
-            { label: "Suspended", value: ov?.suspended_organisations ?? 0, icon: "pause-circle-outline", tint: colors.error, bg: colors.surfaceSecondary },
-            { label: "Registered Employees", value: ov?.total_registered_employees ?? 0, icon: "people-outline", tint: colors.brandPrimary, bg: colors.infoPanel },
-            { label: "Pending HR Invites", value: ov?.pending_hr_invitations ?? 0, icon: "mail-unread-outline", tint: colors.brandPrimary, bg: colors.infoPanel },
-          ].map((k) => (
-            <Card key={k.label} style={[styles.kpiCard, { backgroundColor: k.bg }]}>
-              <Ionicons name={k.icon as any} size={20} color={k.tint} />
-              <T variant="display" style={{ marginTop: 4, color: colors.brandPrimary, fontSize: 28 }}>
-                {k.value}
-              </T>
-              <T variant="caption" color="onSurface" style={{ fontFamily: font.medium }}>
-                {k.label}
-              </T>
-            </Card>
-          ))}
-        </View>
-
-        {/* Recently Registered Organisations */}
-        {(ov?.recently_registered_organisations?.length ?? 0) > 0 && tab === "orgs" && (
-          <Card style={{ gap: spacing.sm }} testID="sa-recent-orgs">
-            <View style={styles.sectionHeader}>
-              <T variant="h3">Recently Registered Organisations</T>
-              <T variant="caption" color="muted">
-                Latest {ov.recently_registered_organisations.length}
-              </T>
-            </View>
-            {ov.recently_registered_organisations.map((ro: any) => (
-              <Pressable
-                key={ro.id}
-                onPress={() => setSelectedOrgId(ro.id)}
-                style={[styles.recentRow, { borderTopColor: colors.divider }]}
-              >
-                <View style={{ flex: 1 }}>
-                  <T variant="bodyMedium">{ro.name}</T>
-                  <T variant="caption" color="muted">
-                    {ro.org_type} · {ro.id}
-                    {ro.city ? ` · ${ro.city}` : ""} · {ro.employee_count}/{ro.max_employees} employees
-                  </T>
-                </View>
-                <StatusBadge status={ro.status} />
-                <Ionicons name="chevron-forward" size={16} color={colors.muted} />
-              </Pressable>
-            ))}
-          </Card>
-        )}
-
-        <Segmented
-          testID="super-admin-tabs"
-          value={tab}
-          onChange={setTab}
-          options={[
-            { key: "orgs", label: "Organisations" },
-            { key: "health", label: "Health" },
-            { key: "tickets", label: "Tickets" },
-            { key: "audit", label: "Audit Logs" },
+    <View style={{ flex: 1, flexDirection: isDesktop ? "row" : "column", backgroundColor: colors.surface }} testID="super-admin-portal">
+      {/* Desktop Left Sidebar */}
+      {isDesktop && (
+        <View
+          testID="sa-desktop-sidebar"
+          style={[
+            styles.saSidebar,
+            { backgroundColor: colors.surfaceSecondary, borderRightColor: colors.border },
           ]}
-        />
-
-        {tab === "orgs" ? (
-          <View style={{ gap: spacing.md }}>
-            {/* Action Header + Search */}
-            <View style={styles.orgToolbar}>
-              <View style={{ flex: 1, minWidth: 220 }}>
-                <Field
-                  testID="sa-org-search"
-                  label="Search Organisations"
-                  value={search}
-                  onChangeText={setSearch}
-                  placeholder="Name, Org ID, email, city, or contact..."
-                />
-              </View>
-              <View style={{ justifyContent: "flex-end" }}>
-                <Button
-                  testID="sa-add-org-btn"
-                  title="Add Organisation"
-                  icon="add-circle-outline"
-                  onPress={openCreateModal}
-                />
-              </View>
+        >
+          <View style={[styles.saSidebarBrand, { borderBottomColor: colors.divider }]}>
+            <ClockInLogo size={32} wordmarkSize={19} />
+            <View style={[styles.saRolePill, { backgroundColor: colors.infoPanel }]}>
+              <T variant="caption" color="brandPrimary" style={{ fontFamily: font.semibold, fontSize: 11 }}>
+                Super Admin
+              </T>
             </View>
+          </View>
 
-            {/* Status & Type Filters */}
-            <View style={styles.filterRow}>
-              {(["all", "active", "pending", "suspended"] as const).map((f) => (
+          <View style={{ flex: 1, padding: spacing.sm, gap: 4 }}>
+            {saNavItems.map((item) => {
+              const active = tab === item.key;
+              return (
                 <Pressable
-                  key={f}
-                  testID={`sa-filter-status-${f}`}
-                  onPress={() => setStatusFilter(f)}
-                  style={[
-                    styles.filterChip,
-                    { backgroundColor: statusFilter === f ? colors.brandPrimary : colors.surfaceSecondary },
-                  ]}
-                >
-                  <T variant="caption" color={statusFilter === f ? "#FFFFFF" : "onSurface"}>
-                    {f.toUpperCase()}
-                  </T>
-                </Pressable>
-              ))}
-            </View>
-
-            <View style={styles.filterRow}>
-              {(["all", ...ORG_TYPES] as const).map((t) => (
-                <Pressable
-                  key={t}
-                  onPress={() => setTypeFilter(t)}
-                  style={[
-                    styles.filterChip,
+                  key={item.key}
+                  testID={`sa-nav-${item.key}`}
+                  onPress={() => setTab(item.key)}
+                  style={({ pressed }) => [
+                    styles.saNavItem,
                     {
-                      backgroundColor: typeFilter === t ? colors.brandTertiary : colors.surfaceSecondary,
-                      borderColor: typeFilter === t ? colors.brandPrimary : colors.border,
-                      borderWidth: 1,
+                      backgroundColor: active ? colors.infoPanel : "transparent",
+                      opacity: pressed ? 0.78 : 1,
                     },
                   ]}
                 >
-                  <T variant="caption" color={typeFilter === t ? "brandPrimary" : "muted"}>
-                    {t === "all" ? "All Types" : t}
+                  <Ionicons
+                    name={(active ? item.activeIcon : item.icon) as any}
+                    size={20}
+                    color={active ? colors.brandPrimary : colors.muted}
+                  />
+                  <T
+                    variant="bodyMedium"
+                    color={active ? "brandPrimary" : "onSurface"}
+                    style={{ fontFamily: active ? font.semibold : font.medium, fontSize: 14 }}
+                  >
+                    {item.label}
                   </T>
                 </Pressable>
-              ))}
-            </View>
+              );
+            })}
+          </View>
 
-            {/* Organisation Cards */}
-            {(orgs.data ?? []).length === 0 ? (
-              <Card>
-                <T variant="body" color="muted">
-                  No organisations match the selected filters.
+          <View style={[styles.saSidebarFooter, { borderTopColor: colors.divider }]}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: spacing.sm }}>
+              <Avatar name={user.name} email={user.email} size={36} />
+              <View style={{ flex: 1, minWidth: 0 }}>
+                <T variant="caption" color="onSurface" numberOfLines={1} style={{ fontFamily: font.semibold }}>
+                  {user.name || "Super Admin"}
+                </T>
+                <T variant="caption" color="muted" numberOfLines={1} style={{ fontSize: 11 }}>
+                  {user.email}
+                </T>
+              </View>
+            </View>
+            <Pressable
+              testID="sa-sign-out"
+              onPress={async () => {
+                await logout();
+                router.replace("/login");
+              }}
+              style={[styles.logoutBtn, { backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border, justifyContent: "center" }]}
+            >
+              <Ionicons name="log-out-outline" size={16} color={colors.brandPrimary} />
+              <T variant="caption" color="brandPrimary" style={{ fontFamily: font.semibold }}>
+                Sign out
+              </T>
+            </Pressable>
+          </View>
+        </View>
+      )}
+
+      <View style={{ flex: 1 }}>
+        {/* Top Header with subtle Aqua Crystal wave */}
+        <View
+          style={[
+            styles.header,
+            {
+              paddingTop: isDesktop ? spacing.lg : insets.top + spacing.md,
+              backgroundColor: colors.surfaceSecondary,
+              borderBottomWidth: 1,
+              borderBottomColor: colors.divider,
+              position: "relative",
+              overflow: "hidden",
+            },
+          ]}
+        >
+          <AquaWave />
+          <View style={{ flex: 1, gap: 4, zIndex: 2 }}>
+            {!isDesktop && <ClockInLogo size={30} wordmarkSize={18} />}
+            <T variant="title" color="onSurface" style={{ fontSize: isDesktop ? 28 : 22 }}>
+              {tabMeta[tab].title}
+            </T>
+            <T variant="caption" color="muted" style={{ fontSize: 13 }}>
+              {tabMeta[tab].subtitle}
+            </T>
+          </View>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: spacing.sm, zIndex: 2 }}>
+            {tab === "orgs" && (
+              <Button
+                testID="sa-add-org-btn"
+                title="Add Organisation"
+                icon="add-circle-outline"
+                small={!isDesktop}
+                onPress={openCreateModal}
+              />
+            )}
+            {!isDesktop && (
+              <Pressable
+                testID="sa-sign-out"
+                onPress={async () => {
+                  await logout();
+                  router.replace("/login");
+                }}
+                style={[styles.logoutBtn, { backgroundColor: colors.surfaceSecondary, borderWidth: 1, borderColor: colors.border }]}
+              >
+                <Ionicons name="log-out-outline" size={16} color={colors.brandPrimary} />
+                <T variant="caption" color="brandPrimary" style={{ fontFamily: font.semibold }}>
+                  Sign out
+                </T>
+              </Pressable>
+            )}
+          </View>
+        </View>
+
+        <ScrollView
+          contentContainerStyle={{
+            padding: spacing.lg,
+            gap: spacing.lg,
+            paddingBottom: insets.bottom + spacing.xl,
+            maxWidth: 1200,
+            width: "100%",
+            alignSelf: "center",
+          }}
+          keyboardShouldPersistTaps="handled"
+          refreshControl={
+            <RefreshControl
+              refreshing={overview.isRefetching || orgs.isRefetching}
+              onRefresh={() => {
+                overview.refetch();
+                orgs.refetch();
+              }}
+            />
+          }
+        >
+          {/* Five Dynamic Pastel KPI Statistics Cards */}
+          <View style={styles.kpiGrid} testID="sa-kpi-grid">
+            {[
+              { label: "Total Organisations", value: ov?.total_organisations ?? 0, icon: "business-outline", tint: colors.brandPrimary, bg: colors.infoPanel },
+              { label: "Active Organisations", value: ov?.active_organisations ?? 0, icon: "checkmark-circle-outline", tint: colors.success, bg: colors.mintPanel },
+              { label: "Suspended Organisations", value: ov?.suspended_organisations ?? 0, icon: "pause-circle-outline", tint: colors.warning, bg: colors.amberPanel },
+              { label: "Registered Employees", value: ov?.total_registered_employees ?? 0, icon: "people-outline", tint: colors.brandPrimary, bg: colors.attendancePanel },
+              { label: "Pending HR Invitations", value: ov?.pending_hr_invitations ?? 0, icon: "mail-unread-outline", tint: colors.purple, bg: colors.lavenderPanel },
+            ].map((k) => (
+              <Card key={k.label} style={[styles.kpiCard, { backgroundColor: k.bg, borderColor: colors.border }]}>
+                <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+                  <View style={[styles.kpiIconWrap, { backgroundColor: colors.surfaceSecondary }]}>
+                    <Ionicons name={k.icon as any} size={18} color={k.tint} />
+                  </View>
+                </View>
+                <T variant="display" style={{ marginTop: 8, color: colors.onSurface, fontSize: 30 }}>
+                  {k.value}
+                </T>
+                <T variant="caption" color="muted" style={{ fontFamily: font.medium }}>
+                  {k.label}
                 </T>
               </Card>
-            ) : (
-              (orgs.data ?? []).map((o) => (
+            ))}
+          </View>
+
+          {!isDesktop && (
+            <Segmented
+              testID="super-admin-tabs"
+              value={tab}
+              onChange={setTab}
+              options={[
+                { key: "orgs", label: "Organisations" },
+                { key: "health", label: "Health" },
+                { key: "tickets", label: "Tickets" },
+                { key: "audit", label: "Audit Logs" },
+              ]}
+            />
+          )}
+
+          {tab === "orgs" ? (
+            <View style={{ gap: spacing.md }}>
+              {/* Consolidated Search + Status & Type Filters */}
+              <Card style={{ gap: spacing.sm }}>
+                <View style={styles.orgToolbar}>
+                  <View style={{ flex: 1, minWidth: 220 }}>
+                    <Field
+                      testID="sa-org-search"
+                      label="Search Organisations"
+                      value={search}
+                      onChangeText={(v) => {
+                        setSearch(v);
+                        setOrgPage(1);
+                      }}
+                      placeholder="Name, Org ID, email, city, or contact..."
+                    />
+                  </View>
+                </View>
+
+                <View style={styles.filterRow}>
+                  {(["all", "active", "pending", "suspended"] as const).map((f) => (
+                    <Pressable
+                      key={f}
+                      testID={`sa-filter-status-${f}`}
+                      onPress={() => {
+                        setStatusFilter(f);
+                        setOrgPage(1);
+                      }}
+                      style={[
+                        styles.filterChip,
+                        {
+                          backgroundColor: statusFilter === f ? colors.brandPrimary : colors.surface,
+                          borderColor: statusFilter === f ? colors.brandPrimary : colors.border,
+                          borderWidth: 1,
+                        },
+                      ]}
+                    >
+                      <T variant="caption" color={statusFilter === f ? "#FFFFFF" : "onSurface"} style={{ fontFamily: font.medium }}>
+                        {f === "all" ? "All Statuses" : f.charAt(0).toUpperCase() + f.slice(1)}
+                      </T>
+                    </Pressable>
+                  ))}
+                </View>
+
+                <View style={styles.filterRow}>
+                  {(["all", ...ORG_TYPES] as const).map((t) => (
+                    <Pressable
+                      key={t}
+                      onPress={() => {
+                        setTypeFilter(t);
+                        setOrgPage(1);
+                      }}
+                      style={[
+                        styles.filterChip,
+                        {
+                          backgroundColor: typeFilter === t ? colors.infoPanel : colors.surface,
+                          borderColor: typeFilter === t ? colors.brandPrimary : colors.border,
+                          borderWidth: 1,
+                        },
+                      ]}
+                    >
+                      <T variant="caption" color={typeFilter === t ? "brandPrimary" : "muted"} style={{ fontFamily: font.medium }}>
+                        {t === "all" ? "All Types" : t}
+                      </T>
+                    </Pressable>
+                  ))}
+                </View>
+              </Card>
+
+              {/* Consolidated Organisation Management Table (Desktop) / Cards (Mobile) */}
+              {pagedOrgs.length === 0 ? (
+                <Card>
+                  <T variant="body" color="muted">
+                    No organisations match the selected filters.
+                  </T>
+                </Card>
+              ) : isDesktop ? (
+                <Card style={{ padding: 0, overflow: "hidden" }} testID="sa-org-table">
+                  <View style={[styles.tableHeaderRow, { backgroundColor: colors.surface, borderBottomColor: colors.border }]}>
+                    <T variant="label" color="muted" style={{ flex: 2.4 }}>ORGANISATION</T>
+                    <T variant="label" color="muted" style={{ flex: 1 }}>TYPE</T>
+                    <T variant="label" color="muted" style={{ flex: 1.1 }}>EMPLOYEES</T>
+                    <T variant="label" color="muted" style={{ flex: 0.9 }}>STATUS</T>
+                    <T variant="label" color="muted" style={{ flex: 1.8, textAlign: "right" }}>ACTIONS</T>
+                  </View>
+                  {pagedOrgs.map((o: any, idx: number) => (
+                    <View
+                      key={o.id}
+                      testID={`sa-org-card-${o.id}`}
+                      style={[
+                        styles.tableRow,
+                        idx < pagedOrgs.length - 1 && { borderBottomWidth: 1, borderBottomColor: colors.divider },
+                      ]}
+                    >
+                      <View style={{ flex: 2.4, flexDirection: "row", alignItems: "center", gap: spacing.sm, minWidth: 0 }}>
+                        {o.logo_url ? (
+                          <View style={styles.orgLogo}>
+                            <OrgLogoMark
+                              overrideOrgId={o.id}
+                              overrideOrgName={o.name}
+                              overrideLogoUrl={o.logo_url}
+                              maxWidth={40}
+                              maxHeight={40}
+                              testID={`sa-org-logo-${o.id}`}
+                            />
+                          </View>
+                        ) : (
+                          <View style={[styles.orgLogoFallback, { backgroundColor: colors.infoPanel }]}>
+                            <T variant="bodyMedium" color="brandPrimary" style={{ fontFamily: font.bold }}>
+                              {(o.name || "O").slice(0, 2).toUpperCase()}
+                            </T>
+                          </View>
+                        )}
+                        <View style={{ flex: 1, minWidth: 0 }}>
+                          <T variant="bodyMedium" numberOfLines={1} style={{ fontFamily: font.semibold }}>
+                            {o.name}
+                          </T>
+                          <T variant="caption" color="muted" numberOfLines={1}>
+                            {o.id} · Code: {o.joining_code}
+                          </T>
+                        </View>
+                      </View>
+                      <View style={{ flex: 1 }}>
+                        <T variant="body" color="onSurface" numberOfLines={1}>{o.org_type || "Institution"}</T>
+                      </View>
+                      <View style={{ flex: 1.1 }}>
+                        <T variant="bodyMedium" color="onSurface">
+                          {o.employee_count ?? 0} / {o.max_employees ?? 100}
+                        </T>
+                        {o.pending_hr_invitations > 0 && (
+                          <T variant="caption" color="brandPrimary" style={{ fontSize: 11 }}>
+                            {o.pending_hr_invitations} pending HR
+                          </T>
+                        )}
+                      </View>
+                      <View style={{ flex: 0.9, alignItems: "flex-start" }}>
+                        <StatusBadge status={o.status} />
+                      </View>
+                      <View style={{ flex: 1.8, flexDirection: "row", justifyContent: "flex-end", gap: 6, flexWrap: "wrap" }}>
+                        <Button
+                          testID={`sa-org-view-${o.id}`}
+                          title="Manage"
+                          small
+                          icon="settings-outline"
+                          onPress={() => setSelectedOrgId(o.id)}
+                        />
+                        <Button
+                          testID={`sa-org-edit-${o.id}`}
+                          title="Edit"
+                          small
+                          variant="secondary"
+                          onPress={() => openEditModal(o)}
+                        />
+                        {o.status !== "active" ? (
+                          <Button
+                            testID={`sa-org-activate-${o.id}`}
+                            title={o.status === "suspended" ? "Reactivate" : "Activate"}
+                            small
+                            variant="ghost"
+                            onPress={() => updateOrgStatus.mutate({ id: o.id, status: "active" })}
+                          />
+                        ) : (
+                          <Button
+                            testID={`sa-org-suspend-${o.id}`}
+                            title="Suspend"
+                            small
+                            variant="ghost"
+                            onPress={() => updateOrgStatus.mutate({ id: o.id, status: "suspended" })}
+                          />
+                        )}
+                      </View>
+                    </View>
+                  ))}
+                </Card>
+              ) : (
+                pagedOrgs.map((o: any) => (
                   <Card key={o.id} style={{ gap: spacing.sm }} testID={`sa-org-card-${o.id}`}>
                     <View style={styles.orgTop}>
                       {o.logo_url ? (
@@ -580,7 +794,7 @@ export default function SuperAdminPortal() {
                           />
                         </View>
                       ) : (
-                        <View style={[styles.orgLogoFallback, { backgroundColor: colors.brandTertiary }]}>
+                        <View style={[styles.orgLogoFallback, { backgroundColor: colors.infoPanel }]}>
                           <T variant="h3" color="brandPrimary">
                             {(o.name || "O").slice(0, 2).toUpperCase()}
                           </T>
@@ -592,14 +806,8 @@ export default function SuperAdminPortal() {
                           {o.org_type} · ID: {o.id} · Code: {o.joining_code}
                         </T>
                         <T variant="caption" color="muted">
-                          {o.official_email}
-                          {o.contact_person ? ` · ${o.contact_person}` : ""}
-                          {o.mobile_number ? ` · ${o.mobile_number}` : ""}
-                        </T>
-                        <T variant="caption" color="muted">
-                          {[o.city, o.state].filter(Boolean).join(", ") || "Location not set"} ·{" "}
                           {o.employee_count ?? 0} / {o.max_employees ?? 100} employees
-                          {o.pending_hr_invitations > 0 ? ` · ${o.pending_hr_invitations} pending HR invite(s)` : ""}
+                          {o.pending_hr_invitations > 0 ? ` · ${o.pending_hr_invitations} pending HR` : ""}
                         </T>
                       </View>
                       <StatusBadge status={o.status} />
@@ -608,9 +816,9 @@ export default function SuperAdminPortal() {
                     <View style={styles.actions}>
                       <Button
                         testID={`sa-org-view-${o.id}`}
-                        title="View & Onboard HR"
+                        title="Manage"
                         small
-                        icon="eye-outline"
+                        icon="settings-outline"
                         onPress={() => setSelectedOrgId(o.id)}
                       />
                       <Button
@@ -643,9 +851,21 @@ export default function SuperAdminPortal() {
                     </View>
                   </Card>
                 ))
-            )}
-          </View>
-        ) : tab === "health" ? (
+              )}
+
+              {totalOrgPages > 1 && (
+                <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingTop: spacing.xs }}>
+                  <T variant="caption" color="muted">
+                    Showing {(safePage - 1) * ORG_PAGE_SIZE + 1}–{Math.min(safePage * ORG_PAGE_SIZE, sortedOrgs.length)} of {sortedOrgs.length} organisations
+                  </T>
+                  <View style={{ flexDirection: "row", gap: spacing.xs }}>
+                    <Button small variant="secondary" title="Previous" disabled={safePage <= 1} onPress={() => setOrgPage((p) => Math.max(1, p - 1))} />
+                    <Button small variant="secondary" title="Next" disabled={safePage >= totalOrgPages} onPress={() => setOrgPage((p) => Math.min(totalOrgPages, p + 1))} />
+                  </View>
+                </View>
+              )}
+            </View>
+          ) : tab === "health" ? (
           <View style={{ gap: spacing.md }}>
             <SuperAdminSystemHealthPanel />
             <Card style={{ gap: spacing.sm }}>
@@ -734,7 +954,8 @@ export default function SuperAdminPortal() {
             ))}
           </View>
         )}
-      </ScrollView>
+        </ScrollView>
+      </View>
 
       {/* Register / Edit Organisation Modal */}
       <Modal visible={formOpen} transparent animationType="fade" onRequestClose={() => setFormOpen(false)}>
@@ -1279,5 +1500,57 @@ const styles = StyleSheet.create({
     gap: spacing.sm,
     paddingTop: spacing.sm,
     borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  saSidebar: {
+    width: 248,
+    borderRightWidth: 1,
+    height: "100%",
+  },
+  saSidebarBrand: {
+    paddingHorizontal: spacing.lg,
+    paddingVertical: spacing.lg,
+    borderBottomWidth: 1,
+    gap: spacing.xs,
+  },
+  saRolePill: {
+    alignSelf: "flex-start",
+    paddingHorizontal: 10,
+    paddingVertical: 3,
+    borderRadius: radius.pill,
+  },
+  saNavItem: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.md,
+    paddingHorizontal: spacing.md,
+    minHeight: 44,
+    borderRadius: radius.md,
+  },
+  saSidebarFooter: {
+    padding: spacing.md,
+    borderTopWidth: 1,
+    gap: spacing.sm,
+  },
+  kpiIconWrap: {
+    width: 34,
+    height: 34,
+    borderRadius: radius.md,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  tableHeaderRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.sm,
+    borderBottomWidth: 1,
+    gap: spacing.sm,
+  },
+  tableRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.md,
+    gap: spacing.sm,
   },
 });
