@@ -207,7 +207,24 @@ export function ApplyLeaveSheet({
     enabled: visible && !!user && !isShort,
   });
 
-  const days = isShort ? (confirmedShort.valid ? Math.round((confirmedShort.shortHours / 8) * 100) / 100 : 0) : (preview.data?.days ?? 0);
+  const localFallbackDays = (() => {
+    if (isShort) return confirmedShort.valid ? Math.round((confirmedShort.shortHours / 8) * 100) / 100 : 0;
+    if (half) return dayjs(from).day() === 0 ? 0 : 0.5;
+    let count = 0;
+    let cur = dayjs(from);
+    const end = dayjs(effectiveTo);
+    let guard = 0;
+    while ((cur.isBefore(end, "day") || cur.isSame(end, "day")) && guard < 366) {
+      if (cur.day() !== 0) count += 1;
+      cur = cur.add(1, "day");
+      guard += 1;
+    }
+    return count;
+  })();
+
+  const days = isShort
+    ? (confirmedShort.valid ? Math.round((confirmedShort.shortHours / 8) * 100) / 100 : 0)
+    : (preview.data?.days ?? localFallbackDays);
   const available = balance?.[type] ?? 0;
   const over = !UNLIMITED_LEAVE_TYPES.has(type) && days > available;
 
@@ -276,8 +293,42 @@ export function ApplyLeaveSheet({
       qc.invalidateQueries({ queryKey: ["notifications"] });
       onClose();
     },
-    onError: (e: Error) => setError(e.message),
+    onError: (e: Error) => {
+      const msg = e?.message || "Could not submit leave request. Please try again.";
+      setError(msg);
+      toast(msg, "error");
+    },
   });
+
+  const handleSubmit = () => {
+    if (m.isPending) return;
+    if (isShort && !confirmedShort.valid) {
+      const msg = confirmedShort.error || "Please select a valid short leave time range.";
+      setError(msg);
+      toast(msg, "error");
+      return;
+    }
+    if (!days || days <= 0) {
+      const msg = "Selected dates fall on a weekly off or holiday. Please choose a working day.";
+      setError(msg);
+      toast(msg, "error");
+      return;
+    }
+    if (over) {
+      const msg = `Insufficient ${DEFAULT_LEAVE_LABELS[type] ?? type} balance. Available: ${available} day(s).`;
+      setError(msg);
+      toast(msg, "error");
+      return;
+    }
+    if (reason.trim().length < 3) {
+      const msg = "Please enter a reason (at least 3 characters) before submitting.";
+      setError(msg);
+      toast(msg, "error");
+      return;
+    }
+    setError("");
+    m.mutate();
+  };
 
   const submitLabel = isShort
     ? confirmedShort.valid
@@ -296,16 +347,37 @@ export function ApplyLeaveSheet({
       title={isShort ? "Short Leave" : "Apply Leave"}
       testID="apply-leave-sheet"
       footer={
-        <Button
-          testID="apply-leave-submit-button"
-          title={submitLabel}
-          icon="paper-plane"
-          disabled={m.isPending || over || !days || (isShort && !confirmedShort.valid) || reason.trim().length < 3}
-          loading={m.isPending}
-          onPress={() => {
-            if (!m.isPending) m.mutate();
-          }}
-        />
+        <View style={{ gap: spacing.xs }}>
+          {!!error && (
+            <View
+              testID="apply-leave-footer-error"
+              style={{
+                backgroundColor: "#FEF2F2",
+                borderColor: "#FECACA",
+                borderWidth: 1,
+                borderRadius: 10,
+                paddingHorizontal: spacing.sm + 2,
+                paddingVertical: 8,
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 6,
+              }}
+            >
+              <Ionicons name="alert-circle-outline" size={16} color="#DC2626" />
+              <T variant="caption" color="error" style={{ flex: 1 }}>
+                {error}
+              </T>
+            </View>
+          )}
+          <Button
+            testID="apply-leave-submit-button"
+            title={submitLabel}
+            icon="paper-plane"
+            disabled={m.isPending}
+            loading={m.isPending}
+            onPress={handleSubmit}
+          />
+        </View>
       }
     >
       <ChipRow
