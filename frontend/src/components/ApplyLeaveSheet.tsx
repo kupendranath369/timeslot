@@ -1,16 +1,17 @@
 import { Ionicons } from "@react-native-vector-icons/ionicons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import dayjs from "dayjs";
+import * as ImagePicker from "expo-image-picker";
 import { useState } from "react";
-import { Modal, Pressable, ScrollView, StyleSheet, View } from "react-native";
+import { Modal, Platform, Pressable, ScrollView, StyleSheet, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
-import { api } from "@/src/api";
+import { API_BASE, api, authHeaders } from "@/src/api";
 import { useAuth } from "@/src/auth";
 import { DateField } from "@/src/components/calendar";
 import { Button, ChipRow, Field, Segmented, Sheet, T } from "@/src/components/ui";
 import { useDashboard } from "@/src/hooks";
-import { font, radius, spacing, useTheme } from "@/src/theme";
+import { font, radius, serifFont, spacing, useTheme } from "@/src/theme";
 import { useToast } from "@/src/toast";
 import {
   composeTime24h,
@@ -20,6 +21,7 @@ import {
   splitTime12h,
   validateShortLeaveRange,
 } from "@/src/utils/short-leave";
+import { uploadForm } from "@/src/utils/upload";
 
 type LeaveType =
   | "casual"
@@ -48,6 +50,7 @@ const DEFAULT_LEAVE_LABELS: Record<LeaveType, string> = {
   on_duty: "On Duty",
   academic: "Academic Leave",
 };
+const DURATION_ONLY_TYPES = new Set<string>(["half_day", "short_leave"]);
 const UNLIMITED_LEAVE_TYPES = new Set<string>(["lwp", "on_duty", "academic"]);
 const HOURS_12 = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
 const MINUTES_STEP = [0, 15, 30, 45];
@@ -64,7 +67,17 @@ function addMinutes(hhmm: string, delta: number): string {
   return minutesToTime24(mins + delta);
 }
 
-export function ApplyLeaveSheet({ visible, onClose, balance }: { visible: boolean; onClose: () => void; balance: Record<string, number> }) {
+export function ApplyLeaveSheet({
+  visible,
+  onClose,
+  balance,
+  initialMode = "full_day",
+}: {
+  visible: boolean;
+  onClose: () => void;
+  balance: Record<string, number>;
+  initialMode?: DurationMode;
+}) {
   const { colors } = useTheme();
   const insets = useSafeAreaInsets();
   const toast = useToast();
@@ -79,7 +92,7 @@ export function ApplyLeaveSheet({ visible, onClose, balance }: { visible: boolea
   const maxShortMin = typeof orgPolicy.short_leave_max_minutes === "number" ? orgPolicy.short_leave_max_minutes : 240;
 
   const [type, setType] = useState<LeaveType>("casual");
-  const [mode, setMode] = useState<DurationMode>("full_day");
+  const [mode, setMode] = useState<DurationMode>(initialMode);
   const [from, setFrom] = useState(nextWorkday());
   const [to, setTo] = useState(nextWorkday());
   const [startTime, setStartTime] = useState("10:00");
@@ -92,6 +105,7 @@ export function ApplyLeaveSheet({ visible, onClose, balance }: { visible: boolea
   const [activeField, setActiveField] = useState<"start" | "end">("start");
 
   const [reason, setReason] = useState("");
+  const [attachment, setAttachment] = useState<ImagePicker.ImagePickerAsset | null>(null);
   const [error, setError] = useState("");
 
   const [prevVisible, setPrevVisible] = useState(visible);
@@ -100,7 +114,9 @@ export function ApplyLeaveSheet({ visible, onClose, balance }: { visible: boolea
     if (visible) {
       setError("");
       setReason("");
-      setMode("full_day");
+      setAttachment(null);
+      setType("casual");
+      setMode(initialMode);
       setFrom(nextWorkday());
       setTo(nextWorkday());
       setStartTime("10:00");
@@ -174,12 +190,13 @@ export function ApplyLeaveSheet({ visible, onClose, balance }: { visible: boolea
       ];
     }
     return (Object.keys(DEFAULT_LEAVE_LABELS) as LeaveType[])
-      .filter((k) => pol[k]?.enabled !== false)
+      .filter((k) => !DURATION_ONLY_TYPES.has(k) && pol[k]?.enabled !== false)
+      .filter((k) => UNLIMITED_LEAVE_TYPES.has(k) || k in (balance ?? {}) || ["casual", "sick", "earned"].includes(k))
       .map((k) => {
         const lbl = pol[k]?.label || DEFAULT_LEAVE_LABELS[k];
         return {
           value: k,
-          label: UNLIMITED_LEAVE_TYPES.has(k) ? lbl : `${lbl} (${balance?.[k] ?? pol[k]?.annual_allocation ?? 0})`,
+          label: UNLIMITED_LEAVE_TYPES.has(k) ? lbl : `${lbl} (${balance?.[k] ?? 0})`,
         };
       });
   })();
@@ -190,13 +207,63 @@ export function ApplyLeaveSheet({ visible, onClose, balance }: { visible: boolea
     enabled: visible && !!user && !isShort,
   });
 
-  const days = isShort ? (confirmedShort.valid ? Math.round((confirmedShort.shortHours / 8) * 100) / 100 : 0) : (preview.data?.days ?? 0);
-  const available = balance?.[type] ?? policiesQ.data?.[type]?.annual_allocation ?? 0;
+  const localFallbackDays = (() => {
+    if (isShort) return confirmedShort.valid ? Math.round((confirmedShort.shortHours / 8) * 100) / 100 : 0;
+    if (half) return dayjs(from).day() === 0 ? 0 : 0.5;
+    let count = 0;
+    let cur = dayjs(from);
+    const end = dayjs(effectiveTo);
+    let guard = 0;
+    while ((cur.isBefore(end, "day") || cur.isSame(end, "day")) && guard < 366) {
+      if (cur.day() !== 0) count += 1;
+      cur = cur.add(1, "day");
+      guard += 1;
+    }
+    return count;
+  })();
+
+  const days = isShort
+    ? (confirmedShort.valid ? Math.round((confirmedShort.shortHours / 8) * 100) / 100 : 0)
+    : (preview.data?.days ?? localFallbackDays);
+  const available = balance?.[type] ?? 0;
   const over = !UNLIMITED_LEAVE_TYPES.has(type) && days > available;
 
+  const pickAttachment = async () => {
+    if (Platform.OS !== "web") {
+      const p = await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (!p.granted) {
+        setError("Media permission is required to attach a supporting document.");
+        return;
+      }
+    }
+    const r = await ImagePicker.launchImageLibraryAsync({ mediaTypes: ["images"], quality: 0.7 });
+    if (!r.canceled && r.assets[0]) {
+      setAttachment(r.assets[0]);
+      setError("");
+    }
+  };
+
   const m = useMutation({
-    mutationFn: () =>
-      api("/workflow/leaves", {
+    mutationFn: async () => {
+      let attachment_url: string | null = null;
+      if (attachment) {
+        const nativeFile = (attachment as any).file as Blob | undefined;
+        const upRes = await uploadForm(`${API_BASE}/upload`, {
+          headers: authHeaders(),
+          files: {
+            file: {
+              uri: attachment.uri,
+              name: attachment.fileName ?? (nativeFile as any)?.name ?? "leave-doc.jpg",
+              mimeType: attachment.mimeType ?? nativeFile?.type ?? "image/jpeg",
+              file: nativeFile ?? null,
+            },
+          },
+        });
+        const upBody = await upRes.json().catch(() => ({}));
+        if (!upRes.ok) throw new Error(upBody?.detail ?? "Supporting document upload failed");
+        attachment_url = upBody.path ?? null;
+      }
+      return api("/workflow/leaves", {
         body: {
           leave_type: type,
           from_date: from,
@@ -204,9 +271,11 @@ export function ApplyLeaveSheet({ visible, onClose, balance }: { visible: boolea
           half_day: half,
           short_leave: isShort,
           ...(isShort ? { start_time: startTime, end_time: endTime } : {}),
-          reason,
+          ...(attachment_url ? { attachment_url } : {}),
+          reason: reason.trim(),
         },
-      }),
+      });
+    },
     onSuccess: () => {
       toast(
         isShort
@@ -224,16 +293,50 @@ export function ApplyLeaveSheet({ visible, onClose, balance }: { visible: boolea
       qc.invalidateQueries({ queryKey: ["notifications"] });
       onClose();
     },
-    onError: (e: Error) => setError(e.message),
+    onError: (e: Error) => {
+      const msg = e?.message || "Could not submit leave request. Please try again.";
+      setError(msg);
+      toast(msg, "error");
+    },
   });
+
+  const handleSubmit = () => {
+    if (m.isPending) return;
+    if (isShort && !confirmedShort.valid) {
+      const msg = confirmedShort.error || "Please select a valid short leave time range.";
+      setError(msg);
+      toast(msg, "error");
+      return;
+    }
+    if (!days || days <= 0) {
+      const msg = "Selected dates fall on a weekly off or holiday. Please choose a working day.";
+      setError(msg);
+      toast(msg, "error");
+      return;
+    }
+    if (over) {
+      const msg = `Insufficient ${DEFAULT_LEAVE_LABELS[type] ?? type} balance. Available: ${available} day(s).`;
+      setError(msg);
+      toast(msg, "error");
+      return;
+    }
+    if (reason.trim().length < 3) {
+      const msg = "Please enter a reason (at least 3 characters) before submitting.";
+      setError(msg);
+      toast(msg, "error");
+      return;
+    }
+    setError("");
+    m.mutate();
+  };
 
   const submitLabel = isShort
     ? confirmedShort.valid
       ? `Apply Short Leave (${confirmedShort.buttonDurationLabel})`
       : "Apply Short Leave"
     : days
-      ? `Apply for ${days} day${days === 1 ? "" : "s"}`
-      : "Apply";
+      ? `Submit Request (${days} day${days === 1 ? "" : "s"})`
+      : "Submit Request";
 
   const formattedSelectedDate = dayjs(from).isValid() ? dayjs(from).format("ddd, DD MMM YYYY") : from;
 
@@ -241,17 +344,40 @@ export function ApplyLeaveSheet({ visible, onClose, balance }: { visible: boolea
     <Sheet
       visible={visible}
       onClose={onClose}
-      title="Apply leave"
+      title={isShort ? "Short Leave" : "Apply Leave"}
       testID="apply-leave-sheet"
       footer={
-        <Button
-          testID="apply-leave-submit-button"
-          title={submitLabel}
-          icon="paper-plane"
-          disabled={over || !days || (isShort && !confirmedShort.valid) || reason.trim().length < 3}
-          loading={m.isPending}
-          onPress={() => m.mutate()}
-        />
+        <View style={{ gap: spacing.xs }}>
+          {!!error && (
+            <View
+              testID="apply-leave-footer-error"
+              style={{
+                backgroundColor: "#FEF2F2",
+                borderColor: "#FECACA",
+                borderWidth: 1,
+                borderRadius: 10,
+                paddingHorizontal: spacing.sm + 2,
+                paddingVertical: 8,
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 6,
+              }}
+            >
+              <Ionicons name="alert-circle-outline" size={16} color="#DC2626" />
+              <T variant="caption" color="error" style={{ flex: 1 }}>
+                {error}
+              </T>
+            </View>
+          )}
+          <Button
+            testID="apply-leave-submit-button"
+            title={submitLabel}
+            icon="paper-plane"
+            disabled={m.isPending}
+            loading={m.isPending}
+            onPress={handleSubmit}
+          />
+        </View>
       }
     >
       <ChipRow
@@ -260,6 +386,43 @@ export function ApplyLeaveSheet({ visible, onClose, balance }: { visible: boolea
         onChange={setType}
         options={leaveOptions.map((o) => ({ key: o.value, label: o.label }))}
       />
+
+      {/* Compact Available Balance & Calculated Duration Summary (Light Aqua) */}
+      <View
+        testID="leave-balance-summary-pill"
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          backgroundColor: "#DDF8F5",
+          borderColor: "#B8E4DC",
+          borderWidth: 1,
+          borderRadius: 14,
+          paddingHorizontal: spacing.md,
+          paddingVertical: 10,
+        }}
+      >
+        <View style={{ gap: 2 }}>
+          <T variant="caption" color="muted" style={{ fontFamily: serifFont }}>
+            Available Balance
+          </T>
+          <T variant="h3" style={{ fontFamily: serifFont, color: "#0F172A" }}>
+            {UNLIMITED_LEAVE_TYPES.has(type) ? "Policy-based" : `${available} day${available === 1 ? "" : "s"}`}
+          </T>
+        </View>
+        <View style={{ alignItems: "flex-end", gap: 2 }}>
+          <T variant="caption" color="muted" style={{ fontFamily: serifFont }}>
+            {isShort ? "Calculated Duration" : "Calculated Days"}
+          </T>
+          <T variant="h3" style={{ fontFamily: serifFont, color: over ? colors.error : "#2563EB" }}>
+            {isShort
+              ? confirmedShort.valid
+                ? confirmedShort.durationLabel
+                : "—"
+              : `${days} day${days === 1 ? "" : "s"}`}
+          </T>
+        </View>
+      </View>
 
       <Segmented
         testID="leave-duration-mode"
@@ -272,8 +435,41 @@ export function ApplyLeaveSheet({ visible, onClose, balance }: { visible: boolea
         ]}
       />
 
-      <DateField label={isSingleDay ? "Date" : "From"} value={from} onChange={setFrom} testID="leave-from-date" />
-      {!isSingleDay && <DateField label="To" value={effectiveTo} onChange={setTo} testID="leave-to-date" isDisabled={(d) => d < from} />}
+      <DateField
+        label={isSingleDay ? "Date" : "From"}
+        value={from}
+        onChange={(nextFrom) => {
+          setFrom(nextFrom);
+          if (to < nextFrom) setTo(nextFrom);
+          setError("");
+        }}
+        testID="leave-from-date"
+      />
+      {!isSingleDay && (
+        <DateField
+          label="To"
+          value={effectiveTo}
+          onChange={(nextTo) => {
+            setTo(nextTo);
+            setError("");
+          }}
+          testID="leave-to-date"
+          isDisabled={(d) => d < from}
+        />
+      )}
+      {!isShort && preview.isError && (
+        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: spacing.sm }}>
+          <T variant="caption" color="error" style={{ flex: 1 }}>
+            Could not calculate working days. Please retry.
+          </T>
+          <Button small variant="secondary" title="Retry" onPress={() => preview.refetch()} />
+        </View>
+      )}
+      {!isShort && !preview.isLoading && !preview.isError && days === 0 && (
+        <T variant="caption" color="error" testID="leave-zero-days-hint">
+          Selected dates fall on a weekly off or holiday. Please choose a working day.
+        </T>
+      )}
 
       {isShort && (
         <View style={{ gap: spacing.sm }}>
@@ -606,7 +802,44 @@ export function ApplyLeaveSheet({ visible, onClose, balance }: { visible: boolea
         </T>
       </View>
 
-      <Field label="Reason" testID="leave-reason-input" value={reason} onChangeText={setReason} placeholder="Briefly tell your manager why" multiline />
+      <Field label="Reason" testID="leave-reason-input" value={reason} onChangeText={(v) => { setReason(v); setError(""); }} placeholder="Briefly tell your manager why (min 3 characters)" multiline />
+      {reason.length > 0 && reason.trim().length < 3 && (
+        <T variant="caption" color="warning" testID="leave-reason-hint">
+          Please enter at least 3 characters for the reason.
+        </T>
+      )}
+
+      {/* Optional Supporting Document Upload (CSP-safe via shared uploadForm) */}
+      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: spacing.sm }}>
+        <Pressable
+          testID="leave-attach-doc-button"
+          onPress={pickAttachment}
+          style={({ pressed }) => ({
+            flex: 1,
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 8,
+            paddingHorizontal: spacing.md,
+            paddingVertical: 10,
+            borderRadius: 12,
+            borderWidth: 1,
+            borderColor: colors.border,
+            backgroundColor: "#F8FAFC",
+            opacity: pressed ? 0.8 : 1,
+          })}
+        >
+          <Ionicons name="attach-outline" size={18} color={colors.brandPrimary} />
+          <T variant="caption" color="onSurface" numberOfLines={1} style={{ flex: 1 }}>
+            {attachment ? (attachment.fileName ?? "Supporting document attached") : "Attach supporting document (optional)"}
+          </T>
+        </Pressable>
+        {attachment && (
+          <Pressable onPress={() => setAttachment(null)} hitSlop={8} accessibilityLabel="Remove attachment">
+            <Ionicons name="close-circle" size={20} color={colors.muted} />
+          </Pressable>
+        )}
+      </View>
+
       {!!error && (
         <T variant="bodyMedium" color="error" testID="apply-leave-error">
           {error}

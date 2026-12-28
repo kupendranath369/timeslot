@@ -425,6 +425,52 @@ class Stage5D6APasswordAndLeaveTests(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_05_stage5e8_short_leave_bucket_holidays_available_balance_and_calendar_sync(self):
+        async def _run():
+            # 1. Legacy leave_type="short_leave" resolves against casual bucket instead of failing with 0 balance
+            d1 = _next_workday_iso(15)
+            sl = await role_dashboards.submit_workflow_leave(
+                role_dashboards.WorkflowLeaveIn(
+                    leave_type="short_leave", from_date=d1, to_date=d1, short_leave=True, start_time="10:00", end_time="12:00", reason="Personal errand",
+                ),
+                self._fresh_user("u-emp"),
+            )
+            self.assertEqual(sl["status"], "pending_hod")
+            self.assertEqual(sl["days"], 0.25)
+
+            # 2. GET /leaves exposes net available_balance subtracting pending casual/short_leave days
+            my_lv = await server.my_leaves(self._fresh_user("u-emp"))
+            self.assertEqual(my_lv["balance"]["casual"], 12)
+            self.assertEqual(my_lv["pending_days_by_type"]["casual"], 0.25)
+            self.assertEqual(my_lv["available_balance"]["casual"], 11.75)
+
+            # 3. Approving short leave deducts casual balance (12 -> 11.75) and does NOT clobber attendance punch
+            await role_dashboards.decide_workflow_leave(
+                sl["id"], role_dashboards.WorkflowDecisionIn(action="recommend", remarks="OK"), self._fresh_user("u-hod"),
+            )
+            await role_dashboards.decide_workflow_leave(
+                sl["id"], role_dashboards.WorkflowDecisionIn(action="approve", remarks="Approved"), self._fresh_user("u-pri"),
+            )
+            emp_after = self._fresh_user("u-emp")
+            self.assertEqual(emp_after["leave_balance"]["casual"], 11.75)
+            oid_emp = emp_after["org_id"]
+            att_row = await self.adb.attendance.find_one({"org_id": oid_emp, "user_id": "u-emp", "date": d1})
+            self.assertIsNone(att_row)
+
+            # 4. Holiday date matches preview (0 days) and is rejected on submit
+            d_hol = _next_workday_iso(20)
+            await self.adb.holidays.insert_one({"id": "hol-test", "org_id": oid_emp, "office_ids": [], "date": d_hol, "name": "Founders Day"})
+            prev = await server.leave_preview(from_date=d_hol, to_date=d_hol, half_day=False, user=self._fresh_user("u-emp"))
+            self.assertEqual(prev["days"], 0)
+            with self.assertRaises(HTTPException) as c_hol:
+                await role_dashboards.submit_workflow_leave(
+                    role_dashboards.WorkflowLeaveIn(leave_type="casual", from_date=d_hol, to_date=d_hol, reason="Holiday test"),
+                    self._fresh_user("u-emp"),
+                )
+            self.assertEqual(c_hol.exception.status_code, 400)
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,13 +1,15 @@
 import { Ionicons } from "@react-native-vector-icons/ionicons";
 import { useQuery } from "@tanstack/react-query";
 import { Image } from "expo-image";
-import { useState } from "react";
+import { useLocalSearchParams } from "expo-router";
+import { useMemo, useState } from "react";
 import {
   Linking,
   Pressable,
   RefreshControl,
   ScrollView,
   StyleSheet,
+  Text,
   View,
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -22,8 +24,8 @@ import {
   PayslipSheet,
 } from "@/src/components/DocSheets";
 import {
-  Button,
   Card,
+  ChipRow,
   EmptyState,
   ErrorCard,
   Segmented,
@@ -34,7 +36,7 @@ import {
 } from "@/src/components/ui";
 import { fmtShort, inr } from "@/src/format";
 import { usesNativeTabs } from "@/src/navigation";
-import { font, radius, spacing, useTheme } from "@/src/theme";
+import { font, radius, serifFont, spacing, useTheme } from "@/src/theme";
 
 import { useDashboard } from "@/src/hooks";
 
@@ -47,14 +49,34 @@ const CAT_ICON: Record<string, any> = {
 };
 const STEPS = ["pending", "approved", "paid"];
 
+function financialYearOf(ym?: string | null): string {
+  if (!ym || !/^\d{4}-\d{2}/.test(ym)) return "Other";
+  const y = Number(ym.slice(0, 4));
+  const m = Number(ym.slice(5, 7));
+  const startY = m >= 4 ? y : y - 1;
+  return `FY ${startY}-${String((startY + 1) % 100).padStart(2, "0")}`;
+}
+
 export default function Pay() {
   const { colors } = useTheme();
   const insets = useSafeAreaInsets();
+  const params = useLocalSearchParams<{ seg?: string }>();
   const bottomChrome = usesNativeTabs ? insets.bottom : 0;
-  const [seg, setSeg] = useState<Seg>("payslips");
+  const [seg, setSeg] = useState<Seg>(() =>
+    params.seg === "claims" || params.seg === "documents" ? params.seg : "payslips",
+  );
+  const [prevParamSeg, setPrevParamSeg] = useState(params.seg);
+  if (params.seg !== prevParamSeg) {
+    setPrevParamSeg(params.seg);
+    if (params.seg === "claims" || params.seg === "documents" || params.seg === "payslips") {
+      setSeg(params.seg);
+    }
+  }
+  const [selectedFy, setSelectedFy] = useState<string>("all");
   const [slip, setSlip] = useState<Payslip | null>(null);
   const [doc, setDoc] = useState<Doc | null>(null);
   const [claimOpen, setClaimOpen] = useState(false);
+
   const dash = useDashboard();
   const slips = useQuery({
     queryKey: ["payslips"],
@@ -69,6 +91,17 @@ export default function Pay() {
     queryFn: () => api<Doc[]>("/documents"),
   });
   const active = seg === "payslips" ? slips : seg === "claims" ? claims : docs;
+
+  const fyOptions = useMemo(() => {
+    const fys = Array.from(new Set((slips.data ?? []).map((p) => financialYearOf(p.month))));
+    return [{ key: "all", label: "All FY" }, ...fys.map((fy) => ({ key: fy, label: fy }))];
+  }, [slips.data]);
+
+  const filteredSlips = useMemo(() => {
+    const list = slips.data ?? [];
+    if (selectedFy === "all") return list;
+    return list.filter((p) => financialYearOf(p.month) === selectedFy);
+  }, [slips.data, selectedFy]);
 
   return (
     <View
@@ -122,73 +155,130 @@ export default function Pay() {
           />
         ) : seg === "payslips" ? (
           <>
-            {slips.data?.length ? (
+            {fyOptions.length > 1 && (
+              <ChipRow
+                testID="payslips-fy-selector"
+                value={selectedFy}
+                onChange={setSelectedFy}
+                options={fyOptions}
+              />
+            )}
+            {filteredSlips.length ? (
               <>
-                {/* Aqua Mint Net Pay / Earnings / Deductions Hero Card matching 02-Attendance-Leave-Payslips.png */}
+                {/* Aqua Crystal Latest Payslip Summary Card */}
                 <Card
-                  style={{ backgroundColor: colors.attendancePanel, gap: spacing.sm, borderColor: colors.border }}
+                  style={{
+                    backgroundColor: "#DDF8F5",
+                    gap: spacing.sm,
+                    borderColor: "#B8E4DC",
+                    borderRadius: 18,
+                  }}
                   testID="payslips-summary"
                 >
                   <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-                    <T variant="bodyMedium" color="onSurface">
-                      Net pay
-                    </T>
-                    <T variant="caption" color="muted" style={{ fontFamily: font.semibold }}>
-                      {slips.data[0].month_label}
-                    </T>
+                    <Text style={{ fontFamily: serifFont, fontSize: 16, fontWeight: "700", color: colors.onSurface }}>
+                      Net Payable
+                    </Text>
+                    <Text style={{ fontFamily: serifFont, fontSize: 14, fontWeight: "700", color: "#0F766E" }}>
+                      {filteredSlips[0].month_label}
+                    </Text>
                   </View>
-                  <T variant="display" style={{ color: colors.brandPrimary, fontSize: 34, letterSpacing: -0.8 }}>
-                    {inr(slips.data[0].net_pay)}
-                  </T>
-                  <View style={{ height: 1, backgroundColor: colors.border, marginVertical: 2 }} />
+                  <Text
+                    style={{
+                      fontFamily: serifFont,
+                      fontSize: 34,
+                      fontWeight: "700",
+                      color: colors.brandPrimary,
+                      fontVariant: ["tabular-nums"],
+                    }}
+                  >
+                    {inr(filteredSlips[0].net_pay)}
+                  </Text>
+                  <View style={{ height: 1, backgroundColor: "#B8E4DC", marginVertical: 2 }} />
                   <View style={{ flexDirection: "row", alignItems: "center" }}>
                     <View style={{ flex: 1 }}>
-                      <T variant="caption" color="muted">Earnings</T>
-                      <T variant="h3" color="onSurface">{inr(slips.data[0].gross)}</T>
+                      <Text style={{ fontFamily: serifFont, fontSize: 13, color: colors.muted }}>Gross Salary</Text>
+                      <Text style={{ fontFamily: serifFont, fontSize: 18, fontWeight: "700", color: colors.onSurface }}>
+                        {inr(filteredSlips[0].gross)}
+                      </Text>
                     </View>
-                    <View style={{ width: 1, height: 32, backgroundColor: colors.border, marginHorizontal: spacing.md }} />
+                    <View style={{ width: 1, height: 34, backgroundColor: "#B8E4DC", marginHorizontal: spacing.md }} />
                     <View style={{ flex: 1 }}>
-                      <T variant="caption" color="muted">Deductions</T>
-                      <T variant="h3" color="onSurface">{inr(slips.data[0].total_deductions)}</T>
+                      <Text style={{ fontFamily: serifFont, fontSize: 13, color: colors.muted }}>Deductions</Text>
+                      <Text style={{ fontFamily: serifFont, fontSize: 18, fontWeight: "700", color: colors.onSurface }}>
+                        {inr(filteredSlips[0].total_deductions)}
+                      </Text>
                     </View>
+                  </View>
+                  <View style={{ flexDirection: "row", gap: spacing.sm, marginTop: 4 }}>
+                    <Pressable
+                      testID={`payslip-view-primary-${filteredSlips[0].month}`}
+                      onPress={() => setSlip(filteredSlips[0])}
+                      style={({ pressed }) => ({
+                        flex: 1,
+                        minHeight: 44,
+                        borderRadius: 12,
+                        backgroundColor: "#FFFFFF",
+                        borderWidth: 1,
+                        borderColor: "#99E2D8",
+                        flexDirection: "row",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        gap: 6,
+                        opacity: pressed ? 0.85 : 1,
+                      })}
+                    >
+                      <Ionicons name="eye-outline" size={18} color="#0F172A" />
+                      <Text style={{ fontFamily: serifFont, fontSize: 15, fontWeight: "700", color: "#0F172A" }}>
+                        View Payslip
+                      </Text>
+                    </Pressable>
+                    <Pressable
+                      testID={`payslip-pdf-primary-${filteredSlips[0].month}`}
+                      onPress={async () => {
+                        const url = await buildAuthorizedUrl(`${API_BASE}/payroll/payslips/${filteredSlips[0].id}/pdf`, "hr_report");
+                        if (url) Linking.openURL(url);
+                      }}
+                      style={({ pressed }) => ({
+                        flex: 1,
+                        minHeight: 44,
+                        borderRadius: 12,
+                        backgroundColor: "#2563EB",
+                        flexDirection: "row",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        gap: 6,
+                        opacity: pressed ? 0.88 : 1,
+                      })}
+                    >
+                      <Ionicons name="download-outline" size={18} color="#FFFFFF" />
+                      <Text style={{ fontFamily: serifFont, fontSize: 15, fontWeight: "700", color: "#FFFFFF" }}>
+                        Download PDF
+                      </Text>
+                    </Pressable>
                   </View>
                 </Card>
 
-                <Button
-                  title="Download PDF"
-                  icon="download-outline"
-                  testID={`payslip-pdf-primary-${slips.data[0].month}`}
-                  onPress={async () => {
-                    const url = await buildAuthorizedUrl(`${API_BASE}/payroll/payslips/${slips.data[0].id}/pdf`, "hr_report");
-                    if (url) Linking.openURL(url);
-                  }}
-                />
-
-                <T variant="h3" style={{ marginTop: spacing.sm }}>
-                  Previous payslips
-                </T>
-                {slips.data.map((p) => (
+                <Text style={{ fontFamily: serifFont, fontSize: 20, fontWeight: "700", color: colors.onSurface, marginTop: spacing.xs }}>
+                  Monthly Payslips
+                </Text>
+                {filteredSlips.map((p) => (
                   <Card
                     key={p.id}
                     onPress={() => setSlip(p)}
-                    style={styles.rowCard}
+                    style={[styles.rowCard, { borderRadius: 16, backgroundColor: "#FFFFFF" }]}
                     testID={`payslip-${p.month}`}
                   >
-                    <View
-                      style={[
-                        styles.icon,
-                        { backgroundColor: colors.attendancePanel },
-                      ]}
-                    >
-                      <Ionicons
-                        name="calendar-outline"
-                        size={20}
-                        color={colors.onSurface}
-                      />
+                    <View style={[styles.icon, { backgroundColor: "#DDF8F5" }]}>
+                      <Ionicons name="document-text-outline" size={20} color="#0F766E" />
                     </View>
-                    <View style={{ flex: 1 }}>
-                      <T variant="bodyMedium">{p.month_label}</T>
-                      <T variant="caption">Net {inr(p.net_pay)} · Gross {inr(p.gross)}</T>
+                    <View style={{ flex: 1, gap: 2 }}>
+                      <Text style={{ fontFamily: serifFont, fontSize: 16, fontWeight: "700", color: colors.onSurface }}>
+                        {p.month_label}
+                      </Text>
+                      <Text style={{ fontFamily: serifFont, fontSize: 13, color: colors.muted }}>
+                        Net {inr(p.net_pay)} · Gross {inr(p.gross)}
+                      </Text>
                     </View>
                     <Pressable
                       hitSlop={8}
@@ -198,9 +288,14 @@ export default function Pay() {
                         const url = await buildAuthorizedUrl(`${API_BASE}/payroll/payslips/${p.id}/pdf`, "hr_report");
                         if (url) Linking.openURL(url);
                       }}
-                      style={{ padding: 6 }}
+                      style={{
+                        paddingHorizontal: 10,
+                        paddingVertical: 8,
+                        borderRadius: 10,
+                        backgroundColor: "#EFF6FF",
+                      }}
                     >
-                      <Ionicons name="download-outline" size={20} color={colors.brandPrimary} />
+                      <Ionicons name="download-outline" size={18} color={colors.brandPrimary} />
                     </Pressable>
                   </Card>
                 ))}

@@ -3,7 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import dayjs from "dayjs";
 import { router } from "expo-router";
 import { useEffect, useState } from "react";
-import { Modal, Pressable, RefreshControl, ScrollView, StyleSheet, View } from "react-native";
+import { Modal, Pressable, RefreshControl, ScrollView, StyleSheet, Text, useWindowDimensions, View } from "react-native";
 import Animated, { FadeInDown } from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
@@ -13,17 +13,20 @@ import { AuthenticatedHeader } from "@/src/components/OrgBrandingHeader";
 import { NotificationBell } from "@/src/components/NotificationsSheet";
 import { PunchCard } from "@/src/components/PunchCard";
 import { RegularizeSheet } from "@/src/components/RegularizeSheet";
-import { Avatar, Button, Card, ErrorCard, Field, SectionTitle, Skeleton, StatusBadge, T } from "@/src/components/ui";
+import { Avatar, Button, Card, ErrorCard, Field, Skeleton, StatusBadge, T } from "@/src/components/ui";
 import { fmtShort, greeting, roleLabel } from "@/src/format";
 import { useDashboard } from "@/src/hooks";
+import { formatTime12h } from "@/src/utils/short-leave";
 import { usesNativeTabs } from "@/src/navigation";
-import { font, radius, spacing, useBreakpoint, useTheme } from "@/src/theme";
+import { font, radius, serifFont, spacing, useBreakpoint, useTheme } from "@/src/theme";
 import { useToast } from "@/src/toast";
 
 export default function Home() {
   const { user, switchRole } = useAuth();
   const { colors } = useTheme();
   const { isDesktop } = useBreakpoint();
+  const { width } = useWindowDimensions();
+  const qaLabelSize = width <= 360 ? 12 : width <= 400 ? 13 : 14;
   const insets = useSafeAreaInsets();
   const toast = useToast();
   const qc = useQueryClient();
@@ -78,6 +81,7 @@ export default function Home() {
   });
   const [regOpen, setRegOpen] = useState(false);
   const [regDate, setRegDate] = useState<string | undefined>(undefined);
+  const [shiftModalOpen, setShiftModalOpen] = useState(false);
   const [clock, setClock] = useState(dayjs());
 
   useEffect(() => {
@@ -90,19 +94,22 @@ export default function Home() {
   const missedCheckout = (monthQ.data?.logs ?? []).find(
     (l: any) => l.date < todayIso && l.punch_in && !l.punch_out,
   );
-  const PRIMARY_ACTIONS: { label: string; icon: string; onPress: () => void }[] = [
+  const monthLogs: any[] = monthQ.data?.logs ?? [];
+  const monthPresent = monthQ.data?.counts?.present ?? monthQ.data?.summary?.present ?? monthLogs.filter((l: any) => ["present", "late", "wfh", "half_day"].includes(String(l.status ?? "").toLowerCase())).length;
+  const monthLeave = monthQ.data?.counts?.leave ?? monthQ.data?.summary?.leave ?? monthLogs.filter((l: any) => String(l.status ?? "").toLowerCase().includes("leave")).length;
+  const monthAbsent = monthQ.data?.counts?.absent ?? monthQ.data?.summary?.absent ?? monthLogs.filter((l: any) => String(l.status ?? "").toLowerCase() === "absent").length;
+
+  const QUICK_ROW_1: { label: string; icon: string; onPress: () => void }[] = [
     { label: "Leave", icon: "calendar-outline", onPress: () => router.push("/(tabs)/leaves") },
     { label: "Payslips", icon: "document-text-outline", onPress: () => router.push("/(tabs)/pay") },
-    { label: "Shifts", icon: "time-outline", onPress: () => router.push("/(tabs)/attendance") },
+    { label: "Shifts", icon: "time-outline", onPress: () => setShiftModalOpen(true) },
     { label: "Holidays", icon: "sunny-outline", onPress: () => router.push("/(tabs)/events") },
   ];
-  const MORE_SERVICES: { label: string; icon: string; onPress: () => void }[] = [
+  const QUICK_ROW_2: { label: string; icon: string; onPress: () => void }[] = [
     { label: "Regularise", icon: "create-outline", onPress: () => { setRegDate(undefined); setRegOpen(true); } },
     { label: "Performance", icon: "trending-up-outline", onPress: () => router.push("/(tabs)/performance") },
     { label: "Workplace", icon: "briefcase-outline", onPress: () => router.push("/workplace") },
-    ...(d?.organisation?.education_mode
-      ? [{ label: "Academic", icon: "school-outline", onPress: () => router.push("/academic") }]
-      : [{ label: "Profile", icon: "person-outline", onPress: () => router.push("/profile") }]),
+    { label: "Profile", icon: "person-outline", onPress: () => router.push("/profile?tab=personal" as any) },
   ];
 
   const isHrAdmin = user?.role === "hr_admin" || user?.role === "org_admin";
@@ -185,26 +192,21 @@ export default function Home() {
           />
         }
       >
-        {/* Greeting + Date + Work Location (matching 01-Punch.png) */}
-        <View style={{ gap: 6 }}>
-          <T variant="title" numberOfLines={1} testID="screen-title" style={{ color: colors.onSurface, fontSize: 24 }}>
+        {/* Greeting + Current Date (Times New Roman) */}
+        <View style={{ gap: 4, paddingTop: 2 }}>
+          <Text
+            numberOfLines={1}
+            testID="screen-title"
+            style={[styles.serifGreeting, { color: colors.onSurface }]}
+          >
             {greeting()},{" "}
             {(d?.user?.name ?? user?.name)
               ? (d?.user?.name ?? user?.name)!.split(" ")[0]
               : "Welcome"}
-          </T>
-          <View style={{ gap: 4 }}>
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-              <Ionicons name="calendar-outline" size={16} color={colors.muted} />
-              <T variant="body" color="onSurface">{clock.format("ddd, D MMM")}</T>
-            </View>
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-              <Ionicons name="location-outline" size={16} color={colors.muted} />
-              <T variant="body" color="onSurface" numberOfLines={1}>
-                {d?.office?.name ?? d?.organisation?.name ?? "Main Campus"}
-              </T>
-            </View>
-          </View>
+          </Text>
+          <Text style={[styles.serifDate, { color: colors.muted }]}>
+            {clock.format("dddd, D MMMM YYYY")}
+          </Text>
         </View>
 
         {/* Role Management Portal Quick Entry (HR Admin / HOD / Principal) */}
@@ -335,97 +337,239 @@ export default function Home() {
               )}
             </Animated.View>
 
-            {/* Quick Actions Row 1: Leave | Payslips | Shifts | Holidays */}
-            <Animated.View entering={FadeInDown.delay(60).duration(220)} style={[styles.quickStrip, { borderBottomColor: colors.divider }]}>
-              {PRIMARY_ACTIONS.map((t, idx) => (
-                <Pressable
-                  key={t.label}
-                  onPress={t.onPress}
-                  style={({ pressed }) => [
-                    styles.quickItem,
-                    idx < PRIMARY_ACTIONS.length - 1 && { borderRightWidth: 1, borderRightColor: colors.divider },
-                    { opacity: pressed ? 0.72 : 1 },
-                  ]}
-                >
-                  <Ionicons name={t.icon as any} size={24} color={colors.brandPrimary} />
-                  <T variant="caption" color="onSurface" style={{ fontFamily: font.medium, fontSize: 13 }} numberOfLines={1}>
-                    {t.label}
-                  </T>
-                </Pressable>
-              ))}
-            </Animated.View>
-
-            {/* Quick Actions Row 2 (identical style): Regularise | Performance | Workplace | Academic */}
-            <Animated.View entering={FadeInDown.delay(80).duration(220)} style={[styles.quickStrip, { borderBottomColor: colors.divider, marginTop: -spacing.sm }]}>
-              {MORE_SERVICES.map((t, idx) => (
-                <Pressable
-                  key={t.label}
-                  onPress={t.onPress}
-                  style={({ pressed }) => [
-                    styles.quickItem,
-                    idx < MORE_SERVICES.length - 1 && { borderRightWidth: 1, borderRightColor: colors.divider },
-                    { opacity: pressed ? 0.72 : 1 },
-                  ]}
-                >
-                  <Ionicons name={t.icon as any} size={24} color={colors.brandPrimary} />
-                  <T variant="caption" color="onSurface" style={{ fontFamily: font.medium, fontSize: 13 }} numberOfLines={1}>
-                    {t.label}
-                  </T>
-                </Pressable>
-              ))}
-            </Animated.View>
-
-            {/* My Day Timeline (matching 01-Punch.png) */}
-            <Animated.View entering={FadeInDown.delay(90).duration(220)} style={{ gap: spacing.sm }} testID="my-day-section">
-              <SectionTitle title="My day" />
-              <Card style={{ gap: 0, paddingVertical: spacing.xs }}>
-                <View style={[styles.dayRow, { borderBottomColor: colors.divider }]}>
-                  <T variant="mono" color="onSurface" style={{ width: 84 }}>
-                    {d?.settings?.shift_start ?? "09:00"}
-                  </T>
-                  <View style={[styles.dayDivider, { backgroundColor: colors.divider }]} />
-                  <T variant="body" color="onSurface" style={{ flex: 1 }}>
-                    {(schedQ.data?.days?.[0]?.shift_name) ?? "Regular shift"} ({d?.settings?.shift_start ?? "09:00"} – {d?.settings?.shift_end ?? "17:30"})
-                  </T>
-                </View>
-                {(d.announcements ?? []).slice(0, 2).map((a: any, i: number) => (
-                  <Pressable
-                    key={a.id}
-                    onPress={() => router.push("/(tabs)/announcements")}
-                    style={[
-                      styles.dayRow,
-                      i < Math.min(2, (d.announcements ?? []).length) - 1 && { borderBottomColor: colors.divider, borderBottomWidth: 1 },
-                    ]}
-                  >
-                    <T variant="caption" color="brandPrimary" style={{ width: 84, fontFamily: font.semibold }}>
-                      Notice
-                    </T>
-                    <View style={[styles.dayDivider, { backgroundColor: colors.divider }]} />
-                    <T variant="body" color="onSurface" numberOfLines={1} style={{ flex: 1 }}>
-                      {a.title}
-                    </T>
-                  </Pressable>
-                ))}
-              </Card>
-            </Animated.View>
-
-            {/* Weekly Shift Schedule */}
-            {(schedQ.data?.days ?? []).length > 0 && (
-              <Animated.View entering={FadeInDown.delay(110).duration(220)} style={{ gap: spacing.sm }} testID="weekly-shift-schedule">
-                <SectionTitle title="Upcoming shifts" />
-                <Card style={{ gap: spacing.xs }}>
-                  {(schedQ.data.days as any[]).map((day: any) => (
-                    <View key={day.date} style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", paddingVertical: 6, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.divider }}>
-                      <View style={{ backgroundColor: colors.attendancePanel, paddingHorizontal: 10, paddingVertical: 4, borderRadius: radius.sm }}>
-                        <T variant="caption" color="onSurface" style={{ fontFamily: font.semibold }}>{dayjs(day.date).format("DD MMM")}</T>
-                      </View>
-                      <T variant="bodyMedium">{day.shift_name ?? "General Shift"}</T>
-                      <T variant="caption" color="brandPrimary" style={{ fontFamily: font.semibold }}>{day.shift_start ?? "09:30"} – {day.shift_end ?? "18:30"}</T>
-                    </View>
+            {/* Quick Actions — Clean White 4x2 Grid with Thin Internal Dividers (No Heading, No Coloured Cards) */}
+            <Animated.View entering={FadeInDown.delay(60).duration(220)} testID="home-quick-actions">
+              <View style={styles.qaGridContainer}>
+                <View style={styles.qaRow}>
+                  {QUICK_ROW_1.map((t, idx) => (
+                    <Pressable
+                      key={t.label}
+                      onPress={t.onPress}
+                      accessibilityRole="button"
+                      testID={`qa-${t.label.toLowerCase().replace(/\s+/g, "-")}`}
+                      style={({ pressed }) => [
+                        styles.qaCell,
+                        idx < QUICK_ROW_1.length - 1 && styles.qaCellBorderRight,
+                        { backgroundColor: pressed ? "#F8FAFC" : "#FFFFFF" },
+                      ]}
+                    >
+                      <Ionicons name={t.icon as any} size={28} color="#2563EB" />
+                      <Text
+                        style={[styles.qaLabel, { fontSize: qaLabelSize }]}
+                        numberOfLines={1}
+                        adjustsFontSizeToFit
+                      >
+                        {t.label}
+                      </Text>
+                    </Pressable>
                   ))}
+                </View>
+                <View style={styles.qaRowDivider} />
+                <View style={styles.qaRow}>
+                  {QUICK_ROW_2.map((t, idx) => (
+                    <Pressable
+                      key={t.label}
+                      onPress={t.onPress}
+                      accessibilityRole="button"
+                      testID={`qa-${t.label.toLowerCase().replace(/\s+/g, "-")}`}
+                      style={({ pressed }) => [
+                        styles.qaCell,
+                        idx < QUICK_ROW_2.length - 1 && styles.qaCellBorderRight,
+                        { backgroundColor: pressed ? "#F8FAFC" : "#FFFFFF" },
+                      ]}
+                    >
+                      <Ionicons name={t.icon as any} size={28} color="#2563EB" />
+                      <Text
+                        style={[styles.qaLabel, { fontSize: qaLabelSize }]}
+                        numberOfLines={1}
+                        adjustsFontSizeToFit
+                      >
+                        {t.label}
+                      </Text>
+                    </Pressable>
+                  ))}
+                </View>
+              </View>
+            </Animated.View>
+
+            {/* Monthly Attendance Summary — Clean White Card with Right Navigation Arrow */}
+            <Animated.View entering={FadeInDown.delay(90).duration(220)} testID="home-monthly-summary">
+              <Pressable onPress={() => router.push("/(tabs)/attendance")} testID="monthly-attendance-card">
+                <View style={[styles.monthlyCard, { backgroundColor: "#FFFFFF", borderColor: "#E2E8F0" }]}>
+                  <View style={styles.monthlyHeader}>
+                    <Text style={[styles.serifSectionTitle, { color: "#0F172A" }]}>
+                      {clock.format("MMMM")} Attendance
+                    </Text>
+                    <Ionicons name="chevron-forward" size={20} color="#64748B" />
+                  </View>
+                  <View style={styles.monthlyRow}>
+                    <View style={styles.monthlyCol}>
+                      <Text style={[styles.monthlyCount, { color: "#0F172A" }]}>{monthPresent}</Text>
+                      <View style={styles.monthlyLabelRow}>
+                        <View style={[styles.statusDot, { backgroundColor: "#059669" }]} />
+                        <Text style={[styles.monthlyLabel, { color: "#64748B" }]}>Present</Text>
+                      </View>
+                    </View>
+                    <View style={[styles.monthlyDivider, { backgroundColor: "#E2E8F0" }]} />
+                    <View style={styles.monthlyCol}>
+                      <Text style={[styles.monthlyCount, { color: "#0F172A" }]}>{monthLeave}</Text>
+                      <View style={styles.monthlyLabelRow}>
+                        <View style={[styles.statusDot, { backgroundColor: "#F59E0B" }]} />
+                        <Text style={[styles.monthlyLabel, { color: "#64748B" }]}>Leave</Text>
+                      </View>
+                    </View>
+                    <View style={[styles.monthlyDivider, { backgroundColor: "#E2E8F0" }]} />
+                    <View style={styles.monthlyCol}>
+                      <Text style={[styles.monthlyCount, { color: "#0F172A" }]}>{monthAbsent}</Text>
+                      <View style={styles.monthlyLabelRow}>
+                        <View style={[styles.statusDot, { backgroundColor: "#DC2626" }]} />
+                        <Text style={[styles.monthlyLabel, { color: "#64748B" }]}>Absent</Text>
+                      </View>
+                    </View>
+                  </View>
+                </View>
+              </Pressable>
+            </Animated.View>
+
+            {/* General Shift Assigned Schedule Modal */}
+            <Modal visible={shiftModalOpen} transparent animationType="fade" onRequestClose={() => setShiftModalOpen(false)}>
+              <View style={styles.modalBackdrop}>
+                <Card
+                  testID="general-shift-modal-card"
+                  style={[styles.modalCard, { backgroundColor: "#FFFFFF", borderColor: colors.border, borderRadius: 20 }]}
+                >
+                  {(() => {
+                    const shiftObj = d?.shift ?? schedQ.data?.shift ?? {};
+                    const todaySched = (schedQ.data?.days ?? []).find((x: any) => x.date === todayIso) ?? (schedQ.data?.days ?? [])[0];
+                    const shiftName = todaySched?.shift_name ?? shiftObj.name ?? "General Shift";
+                    const startRaw = todaySched?.shift_start ?? shiftObj.start_time ?? d?.settings?.shift_start ?? "09:00";
+                    const endRaw = todaySched?.shift_end ?? shiftObj.end_time ?? d?.settings?.shift_end ?? "17:00";
+                    const grace = shiftObj.grace_minutes ?? d?.settings?.grace_minutes;
+                    const weeklyOffs: string[] = Array.isArray(shiftObj.weekly_off) && shiftObj.weekly_off.length
+                      ? shiftObj.weekly_off
+                      : Array.isArray(d?.settings?.weekly_off) && d.settings.weekly_off.length
+                        ? d.settings.weekly_off
+                        : ["Sunday"];
+                    const breakLabel =
+                      shiftObj.break_start && shiftObj.break_end
+                        ? `${formatTime12h(shiftObj.break_start)} – ${formatTime12h(shiftObj.break_end)}`
+                        : typeof shiftObj.break_minutes === "number" && shiftObj.break_minutes > 0
+                          ? `${shiftObj.break_minutes} minutes`
+                          : null;
+                    const upcomingDays: any[] = schedQ.data?.days ?? [];
+                    return (
+                      <>
+                        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+                          <Text style={[styles.serifSectionTitle, { color: colors.onSurface }]}>
+                            Assigned Shift
+                          </Text>
+                          <Pressable onPress={() => setShiftModalOpen(false)} hitSlop={8}>
+                            <Ionicons name="close" size={22} color={colors.muted} />
+                          </Pressable>
+                        </View>
+
+                        {/* Light Aqua Today's Shift Card */}
+                        <View
+                          testID="general-shift-today-card"
+                          style={{
+                            backgroundColor: "#DDF8F5",
+                            borderColor: "#B8E4DC",
+                            borderWidth: 1,
+                            borderRadius: 16,
+                            padding: spacing.md,
+                            gap: 8,
+                          }}
+                        >
+                          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+                            <Text style={{ fontFamily: serifFont, fontSize: 18, fontWeight: "700", color: colors.onSurface }}>
+                              {shiftName}
+                            </Text>
+                            {shiftObj.is_overnight && (
+                              <View style={{ backgroundColor: "#EDE9FE", paddingHorizontal: 8, paddingVertical: 2, borderRadius: 999 }}>
+                                <Text style={{ fontFamily: serifFont, fontSize: 11, fontWeight: "700", color: "#6D28D9" }}>
+                                  Overnight
+                                </Text>
+                              </View>
+                            )}
+                          </View>
+
+                          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                            <Ionicons name="time-outline" size={18} color="#0F766E" />
+                            <Text style={{ fontFamily: serifFont, fontSize: 17, fontWeight: "700", color: colors.brandPrimary }}>
+                              {formatTime12h(startRaw)} – {formatTime12h(endRaw)}
+                            </Text>
+                          </View>
+
+                          <View style={{ height: 1, backgroundColor: "#B8E4DC" }} />
+
+                          <View style={{ gap: 4 }}>
+                            <Text style={{ fontFamily: serifFont, fontSize: 14, color: colors.onSurface }}>
+                              Weekly Off: {weeklyOffs.join(", ")}
+                            </Text>
+                            {typeof grace === "number" && (
+                              <Text style={{ fontFamily: serifFont, fontSize: 14, color: colors.muted }}>
+                                Grace Period: {grace} minutes
+                              </Text>
+                            )}
+                            {!!breakLabel && (
+                              <Text style={{ fontFamily: serifFont, fontSize: 14, color: colors.muted }}>
+                                Break Timings: {breakLabel}
+                              </Text>
+                            )}
+                          </View>
+                        </View>
+
+                        {/* Date-wise Upcoming Schedule */}
+                        <View style={{ gap: 6 }}>
+                          <Text style={{ fontFamily: serifFont, fontSize: 16, fontWeight: "700", color: colors.onSurface }}>
+                            Upcoming Schedule
+                          </Text>
+                          {upcomingDays.length > 0 ? (
+                            <View style={{ gap: 2 }}>
+                              {upcomingDays.slice(0, 7).map((day: any) => (
+                                <View
+                                  key={day.date}
+                                  style={{
+                                    flexDirection: "row",
+                                    justifyContent: "space-between",
+                                    alignItems: "center",
+                                    paddingVertical: 7,
+                                    borderBottomWidth: StyleSheet.hairlineWidth,
+                                    borderBottomColor: colors.divider,
+                                  }}
+                                >
+                                  <View>
+                                    <Text style={{ fontFamily: serifFont, fontSize: 14, fontWeight: "600", color: colors.onSurface }}>
+                                      {dayjs(day.date).format("ddd, DD MMM")}
+                                    </Text>
+                                    {!!day.shift_name && day.shift_name !== shiftName && (
+                                      <Text style={{ fontFamily: serifFont, fontSize: 12, color: colors.muted }}>
+                                        {day.shift_name}
+                                      </Text>
+                                    )}
+                                  </View>
+                                  <Text style={{ fontFamily: serifFont, fontSize: 14, color: colors.brandPrimary, fontWeight: "700" }}>
+                                    {day.is_weekly_off
+                                      ? "Weekly Off"
+                                      : `${formatTime12h(day.shift_start ?? startRaw)} – ${formatTime12h(day.shift_end ?? endRaw)}`}
+                                  </Text>
+                                </View>
+                              ))}
+                            </View>
+                          ) : (
+                            <Text style={{ fontFamily: serifFont, fontSize: 14, color: colors.muted }}>
+                              Your standard shift schedule applies for all working days.
+                            </Text>
+                          )}
+                        </View>
+
+                        <Button title="Close" variant="secondary" onPress={() => setShiftModalOpen(false)} />
+                      </>
+                    );
+                  })()}
                 </Card>
-              </Animated.View>
-            )}
+              </View>
+            </Modal>
 
             <RegularizeSheet
               visible={regOpen}
@@ -616,5 +760,99 @@ const styles = StyleSheet.create({
     maxWidth: 440,
     borderWidth: 1,
     gap: spacing.md,
+  },
+  serifGreeting: {
+    fontFamily: serifFont,
+    fontSize: 25,
+    fontWeight: "700",
+    lineHeight: 30,
+  },
+  serifDate: {
+    fontFamily: serifFont,
+    fontSize: 15,
+  },
+  serifSectionTitle: {
+    fontFamily: serifFont,
+    fontSize: 21,
+    fontWeight: "700",
+  },
+  qaGridContainer: {
+    backgroundColor: "#FFFFFF",
+    borderColor: "#E2E8F0",
+    borderWidth: 1,
+    borderRadius: 16,
+    overflow: "hidden",
+  },
+  qaRow: {
+    flexDirection: "row",
+  },
+  qaRowDivider: {
+    height: StyleSheet.hairlineWidth,
+    backgroundColor: "#E2E8F0",
+  },
+  qaCell: {
+    flex: 1,
+    minWidth: 0,
+    minHeight: 86,
+    alignItems: "center",
+    justifyContent: "center",
+    paddingVertical: 14,
+    paddingHorizontal: 4,
+    gap: 8,
+  },
+  qaCellBorderRight: {
+    borderRightWidth: StyleSheet.hairlineWidth,
+    borderRightColor: "#E2E8F0",
+  },
+  qaLabel: {
+    fontFamily: serifFont,
+    fontSize: 13,
+    fontWeight: "700",
+    color: "#0F172A",
+    textAlign: "center",
+  },
+  monthlyCard: {
+    borderRadius: 18,
+    borderWidth: 1,
+    padding: spacing.lg,
+    gap: spacing.sm,
+  },
+  monthlyHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+  },
+  monthlyRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    paddingTop: 4,
+  },
+  monthlyCol: {
+    flex: 1,
+    alignItems: "center",
+    gap: 4,
+  },
+  monthlyLabelRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  statusDot: {
+    width: 9,
+    height: 9,
+    borderRadius: 5,
+  },
+  monthlyLabel: {
+    fontFamily: serifFont,
+    fontSize: 15,
+  },
+  monthlyCount: {
+    fontFamily: serifFont,
+    fontSize: 26,
+    fontWeight: "700",
+  },
+  monthlyDivider: {
+    width: 1,
+    height: 44,
   },
 });

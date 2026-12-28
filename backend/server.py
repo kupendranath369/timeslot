@@ -913,14 +913,14 @@ async def attendance_month(month: str = Query(..., pattern=r"^\d{4}-\d{2}$"), us
     first = date(y, m, 1)
     last = date(y + (m // 12), (m % 12) + 1, 1) - timedelta(days=1)
     oid = org_id_of(user)
-    recs = await db.attendance.find({"user_id": user["id"], "date": {"$gte": first.isoformat(), "$lte": last.isoformat()}}, NO_ID).to_list(40)
+    recs = await db.attendance.find({"org_id": oid, "user_id": user["id"], "date": {"$gte": first.isoformat(), "$lte": last.isoformat()}}, NO_ID).to_list(40)
     by = {r["date"]: r for r in recs}
     offline_pending = await db.offline_attendance.find(
         {"org_id": oid, "user_id": user["id"], "status": "pending_verification", "date": {"$gte": first.isoformat(), "$lte": last.isoformat()}},
         NO_ID,
     ).to_list(40)
     offline_dates = {o["date"] for o in offline_pending}
-    leaves = await db.leaves.find({"user_id": user["id"], "status": "approved", "from_date": {"$lte": last.isoformat()}, "to_date": {"$gte": first.isoformat()}}, NO_ID).to_list(50)
+    leaves = await db.leaves.find({"org_id": oid, "user_id": user["id"], "status": "approved", "short_leave": {"$ne": True}, "from_date": {"$lte": last.isoformat()}, "to_date": {"$gte": first.isoformat()}}, NO_ID).to_list(50)
     leave_days = set()
     for lv in leaves:
         d = date.fromisoformat(lv["from_date"])
@@ -1173,7 +1173,25 @@ async def my_leaves(user: dict = Depends(current_user)):
             "status_label": item.get("status_label") or stage_labels.get(st, st.capitalize()),
             "current_approver_name": approver_name,
         })
-    return {"balance": user.get("leave_balance", {}), "pending_count": pending_count, "items": enriched}
+    pending_days_by_type: dict[str, float] = {}
+    for item in items:
+        st = str(item.get("status") or "").lower()
+        if st in pending_statuses:
+            lt = str(item.get("leave_type") or "casual")
+            bucket = "casual" if lt in ("short_leave", "half_day") else lt
+            pending_days_by_type[bucket] = round(pending_days_by_type.get(bucket, 0.0) + float(item.get("days") or 0), 2)
+    raw_bal = user.get("leave_balance") or {}
+    available_balance = {
+        k: max(0.0, round(float(v or 0) - pending_days_by_type.get(k, 0.0), 2))
+        for k, v in raw_bal.items()
+    }
+    return {
+        "balance": raw_bal,
+        "available_balance": available_balance,
+        "pending_days_by_type": pending_days_by_type,
+        "pending_count": pending_count,
+        "items": enriched,
+    }
 
 
 @api.get("/leaves/preview")

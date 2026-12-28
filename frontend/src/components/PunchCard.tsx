@@ -1,14 +1,12 @@
 import { Ionicons } from "@react-native-vector-icons/ionicons";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import dayjs from "dayjs";
 import * as Location from "expo-location";
 import { useState } from "react";
-import { Platform, Pressable, StyleSheet, View } from "react-native";
+import { ActivityIndicator, Platform, Pressable, StyleSheet, Text, useWindowDimensions, View } from "react-native";
 
 import { api } from "@/src/api";
-import { Button, T } from "@/src/components/ui";
 import { fmtTime } from "@/src/format";
-import { font, radius, spacing, useTheme } from "@/src/theme";
+import { serifFont, spacing, useTheme } from "@/src/theme";
 import { useToast } from "@/src/toast";
 
 type Rec = {
@@ -18,6 +16,10 @@ type Rec = {
   method?: string;
   status: string;
   hours: number;
+  geo_verified?: boolean;
+  gps_verified?: boolean;
+  location_verified?: boolean;
+  inside_geofence?: boolean;
 };
 type Office = { id: string; name: string; lat: number; lng: number; radius_m: number };
 type Settings = { shift_start: string; shift_end: string; grace_minutes: number };
@@ -57,18 +59,8 @@ function makeRequestId(): string {
   return `p_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
-function formatElapsed(punchInIso?: string | null): string {
-  if (!punchInIso) return "";
-  const mins = Math.max(0, dayjs().diff(dayjs(punchInIso), "minute"));
-  const h = Math.floor(mins / 60);
-  const m = mins % 60;
-  return h > 0 ? `${h}h ${m}m elapsed` : `${m}m elapsed`;
-}
-
 export function PunchCard({
   today,
-  office,
-  settings,
 }: {
   today: Rec | null;
   office: Office | null;
@@ -78,10 +70,9 @@ export function PunchCard({
   userId?: string;
 }) {
   const { colors } = useTheme();
+  const { width } = useWindowDimensions();
   const toast = useToast();
   const qc = useQueryClient();
-  const [wfh, setWfh] = useState(false);
-  const [locStatus, setLocStatus] = useState<string>("");
   const [pendingReqId, setPendingReqId] = useState<string | null>(null);
 
   const running = !!today?.punch_in && !today?.punch_out;
@@ -89,28 +80,16 @@ export function PunchCard({
 
   const punchMutation = useMutation({
     mutationFn: async () => {
-      let lat: number | null = null;
-      let lng: number | null = null;
-      let accuracy_m: number | undefined;
-      if (!wfh) {
-        setLocStatus("Verifying GPS location...");
-        const coords = await getCurrentCoords();
-        lat = coords.lat;
-        lng = coords.lng;
-        accuracy_m = coords.accuracy_m;
-        setLocStatus(`GPS verified (${lat.toFixed(4)}, ${lng.toFixed(4)})`);
-      } else {
-        setLocStatus("Work From Home mode");
-      }
+      const coords = await getCurrentCoords();
       const reqId = pendingReqId || makeRequestId();
       setPendingReqId(reqId);
       return api<{ action: "in" | "out"; record: Rec }>("/attendance/punch", {
         method: "POST",
         body: {
-          lat,
-          lng,
-          wfh,
-          accuracy_m,
+          lat: coords.lat,
+          lng: coords.lng,
+          wfh: false,
+          accuracy_m: coords.accuracy_m,
           request_id: reqId,
           source: Platform.OS === "web" ? "web" : "mobile",
         },
@@ -121,179 +100,222 @@ export function PunchCard({
       qc.invalidateQueries({ queryKey: ["dashboard"] });
       qc.invalidateQueries({ queryKey: ["attendance"] });
       if (res.action === "in") {
-        toast(wfh ? "Checked in (Work From Home)" : "Punch In recorded");
+        toast("Punch In recorded");
       } else {
-        toast("Punch Out recorded — Shift complete");
+        toast("Punch Out recorded — Attendance complete");
       }
     },
     onError: (e: any) => {
-      setLocStatus("");
-      // If 409 indicates the previous attempt already succeeded on the server after a network blip, refresh state cleanly
       if (e?.status === 409) {
         setPendingReqId(null);
         qc.invalidateQueries({ queryKey: ["dashboard"] });
         qc.invalidateQueries({ queryKey: ["attendance"] });
       } else if (e?.status && e.status >= 400 && e.status < 500) {
-        // Non-network validation error (e.g. outside geofence, approved leave) -> reset request_id for next attempt
         setPendingReqId(null);
       }
       toast(e.message ?? "Punch failed", "error");
     },
   });
 
+  const punchInText = today?.punch_in ? fmtTime(today.punch_in) : "--:--";
+  const punchOutText = today?.punch_out ? fmtTime(today.punch_out) : "--:--";
+  const timestampSize = width <= 350 ? 22 : width <= 385 ? 25 : 28;
+
+  // Never display "Geo Verified" unless actual geo verification succeeded
+  const isGeoVerified = Boolean(
+    today?.punch_in &&
+      (today.geo_verified === true ||
+        today.gps_verified === true ||
+        today.location_verified === true ||
+        today.inside_geofence === true ||
+        today.method === "geo"),
+  );
+  const punchInStatus = !today?.punch_in
+    ? "Not punched in"
+    : isGeoVerified
+      ? "Geo Verified"
+      : today.mode === "wfh"
+        ? "Work From Home"
+        : "Checked In";
+  const punchInStatusColor = !today?.punch_in ? "#64748B" : "#059669";
+
+  const punchOutStatus = completed ? "Checked Out" : running ? "On Shift" : "Pending";
+  const punchOutStatusColor = completed ? "#059669" : running ? "#2563EB" : "#64748B";
+
   return (
-    <View
-      testID="punch-card"
-      style={[
-        styles.heroPanel,
-        {
-          backgroundColor: colors.attendancePanel,
-          borderColor: colors.border,
-        },
-      ]}
-    >
-      {/* Top Meta Row: Shift & Optional WFH Toggle */}
-      <View style={styles.metaRow} testID="geo-punch-card">
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1 }}>
-          <Ionicons name="locate-outline" size={15} color={colors.brandPrimary} />
-          <T variant="caption" color="onSurface" numberOfLines={1} style={{ fontFamily: font.medium }}>
-            {locStatus ||
-              (office
-                ? `${office.name} · ${settings?.shift_start ?? "09:00"}–${settings?.shift_end ?? "17:00"}`
-                : `Shift ${settings?.shift_start ?? "09:00"}–${settings?.shift_end ?? "17:00"}`)}
-          </T>
-        </View>
-        {!today?.punch_in && (
-          <Pressable
-            onPress={() => setWfh((prev) => !prev)}
-            testID="geo-wfh-toggle"
-            hitSlop={6}
-            style={[
-              styles.wfhPill,
-              {
-                backgroundColor: wfh ? colors.brandPrimary : colors.surfaceSecondary,
-                borderColor: wfh ? colors.brandPrimary : colors.border,
-              },
-            ]}
+    <View testID="punch-card" style={styles.outerAquaCard}>
+      {/* Two Equal-Width White Rounded Timing Cards Side by Side */}
+      <View style={styles.cardsRow} testID="home-checkin-checkout-timings">
+        {/* LEFT CARD — PUNCH IN */}
+        <View style={styles.timingCard} testID="punch-in-card">
+          <View style={styles.cardTopRow}>
+            <Ionicons name="log-in-outline" size={18} color="#059669" />
+            <Text style={styles.cardLabel}>Punch In</Text>
+          </View>
+          <Text
+            numberOfLines={1}
+            adjustsFontSizeToFit
+            style={[styles.cardTimestamp, { fontSize: timestampSize }]}
+            testID="punch-in-time"
           >
-            <Ionicons name="home-outline" size={12} color={wfh ? colors.onBrandPrimary : colors.onSurface} />
-            <T variant="caption" color={wfh ? colors.onBrandPrimary : "onSurface"} style={{ fontSize: 11, fontFamily: font.semibold }}>
-              WFH
-            </T>
-          </Pressable>
-        )}
-      </View>
-
-      {/* Check In & Check Out Timings Row (no live clock clutter) */}
-      <View style={styles.timingsRow} testID="home-checkin-checkout-timings">
-        <View style={[styles.timingCard, { backgroundColor: colors.surfaceSecondary, borderColor: colors.border }]}>
-          <View style={styles.timingHead}>
-            <Ionicons name="log-in-outline" size={16} color={today?.punch_in ? colors.success : colors.brandPrimary} />
-            <T variant="caption" color="muted" style={{ fontFamily: font.semibold }}>
-              Check In
-            </T>
+            {punchInText}
+          </Text>
+          <View style={styles.statusRow}>
+            {isGeoVerified && <Ionicons name="checkmark-circle" size={14} color="#059669" />}
+            <Text
+              numberOfLines={1}
+              style={[styles.cardStatus, { color: punchInStatusColor }]}
+              testID="punch-in-status"
+            >
+              {punchInStatus}
+            </Text>
           </View>
-          <T variant="h2" color="onSurface" style={{ fontVariant: ["tabular-nums"] }} testID="punch-in-time">
-            {fmtTime(today?.punch_in)}
-          </T>
-          <T variant="caption" color="muted" style={{ fontSize: 11 }}>
-            {today?.punch_in ? (today.mode === "wfh" ? "WFH" : "Geo Verified") : "Not punched"}
-          </T>
         </View>
 
-        <View style={[styles.timingCard, { backgroundColor: colors.surfaceSecondary, borderColor: colors.border }]}>
-          <View style={styles.timingHead}>
-            <Ionicons name="log-out-outline" size={16} color={today?.punch_out ? colors.success : colors.brandPrimary} />
-            <T variant="caption" color="muted" style={{ fontFamily: font.semibold }}>
-              Check Out
-            </T>
+        {/* RIGHT CARD — PUNCH OUT */}
+        <View style={styles.timingCard} testID="punch-out-card">
+          <View style={styles.cardTopRow}>
+            <Ionicons name="log-out-outline" size={18} color="#2563EB" />
+            <Text style={styles.cardLabel}>Punch Out</Text>
           </View>
-          <T variant="h2" color="onSurface" style={{ fontVariant: ["tabular-nums"] }} testID="punch-out-time">
-            {fmtTime(today?.punch_out)}
-          </T>
-          <T variant="caption" color="muted" style={{ fontSize: 11 }}>
-            {today?.punch_out ? `${today.hours ?? 0}h worked` : running ? "On shift" : "Pending"}
-          </T>
+          <Text
+            numberOfLines={1}
+            adjustsFontSizeToFit
+            style={[styles.cardTimestamp, { fontSize: timestampSize }]}
+            testID="punch-out-time"
+          >
+            {punchOutText}
+          </Text>
+          <View style={styles.statusRow}>
+            {completed && <Ionicons name="checkmark-circle" size={14} color="#059669" />}
+            <Text
+              numberOfLines={1}
+              style={[styles.cardStatus, { color: punchOutStatusColor }]}
+              testID="punch-out-status"
+            >
+              {punchOutStatus}
+            </Text>
+          </View>
         </View>
       </View>
 
-      {/* Compact Status Indicator */}
+      {/* Full-Width Crystal Blue Action Button / Completed Confirmation */}
       {completed ? (
-        <View style={styles.statusRow}>
-          <Ionicons name="checkmark" size={18} color={colors.success} />
-          <T variant="bodyMedium" color="onSurface">
-            Shift complete · {today?.hours ?? 0}h worked
-          </T>
+        <View style={styles.completedPill} testID="punch-completed-badge">
+          <Ionicons name="checkmark-circle" size={20} color="#059669" />
+          <Text style={styles.completedText}>Attendance Completed</Text>
         </View>
-      ) : running ? (
-        <View style={styles.statusRow}>
-          <Ionicons name="checkmark" size={18} color={colors.success} />
-          <T variant="caption" color="onSurface">
-            {formatElapsed(today?.punch_in)} · {today?.mode === "wfh" ? "Work From Home" : "Geo Verified"}
-          </T>
-        </View>
-      ) : null}
-
-      {/* Primary Rectangular Crystal Blue Action Button */}
-      {!completed && (
-        <Button
-          title={running ? "Punch Out" : wfh ? "Punch In (WFH)" : "Punch In"}
-          icon={running ? "log-out-outline" : "log-in-outline"}
-          variant="primary"
-          loading={punchMutation.isPending}
+      ) : (
+        <Pressable
+          testID="punch-button"
+          accessibilityRole="button"
           disabled={punchMutation.isPending}
           onPress={() => punchMutation.mutate()}
-          testID="geo-punch-button"
-        />
+          style={({ pressed }) => [
+            styles.punchBtn,
+            {
+              backgroundColor: colors.brandPrimary,
+              opacity: punchMutation.isPending ? 0.72 : pressed ? 0.88 : 1,
+            },
+          ]}
+        >
+          {punchMutation.isPending ? (
+            <ActivityIndicator color="#FFFFFF" size="small" />
+          ) : (
+            <Ionicons name={running ? "log-out-outline" : "log-in-outline"} size={20} color="#FFFFFF" />
+          )}
+          <Text style={styles.punchBtnText}>
+            {punchMutation.isPending ? "Recording..." : running ? "Punch Out" : "Punch In"}
+          </Text>
+        </Pressable>
       )}
     </View>
   );
 }
 
 const styles = StyleSheet.create({
-  heroPanel: {
-    padding: spacing.xl,
-    borderRadius: radius.lg,
+  outerAquaCard: {
+    backgroundColor: "#DDF8F5",
+    borderColor: "#C5ECE5",
     borderWidth: 1,
-    gap: spacing.md,
+    borderRadius: 20,
+    padding: spacing.md,
+    gap: 14,
   },
-  metaRow: {
+  cardsRow: {
+    flexDirection: "row",
+    gap: 12,
+  },
+  timingCard: {
+    flex: 1,
+    minWidth: 0,
+    backgroundColor: "#FFFFFF",
+    borderColor: "#E2E8F0",
+    borderWidth: 1,
+    borderRadius: 16,
+    paddingVertical: 14,
+    paddingHorizontal: 12,
+    gap: 6,
+  },
+  cardTopRow: {
     flexDirection: "row",
     alignItems: "center",
-    justifyContent: "space-between",
-    gap: spacing.sm,
+    gap: 6,
   },
-  wfhPill: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 4,
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: radius.pill,
-    borderWidth: 1,
+  cardLabel: {
+    fontFamily: serifFont,
+    fontSize: 15,
+    fontWeight: "600",
+    color: "#0F172A",
+  },
+  cardTimestamp: {
+    fontFamily: serifFont,
+    fontWeight: "700",
+    color: "#0F172A",
+    fontVariant: ["tabular-nums"],
+    lineHeight: 34,
   },
   statusRow: {
     flexDirection: "row",
     alignItems: "center",
-    justifyContent: "center",
-    gap: 6,
-  },
-  timingsRow: {
-    flexDirection: "row",
-    gap: spacing.sm,
-  },
-  timingCard: {
-    flex: 1,
-    paddingHorizontal: spacing.md,
-    paddingVertical: spacing.md,
-    borderRadius: radius.md,
-    borderWidth: 1,
-    alignItems: "center",
     gap: 4,
   },
-  timingHead: {
+  cardStatus: {
+    fontFamily: serifFont,
+    fontSize: 13,
+    fontWeight: "600",
+  },
+  punchBtn: {
+    minHeight: 52,
+    borderRadius: 14,
     flexDirection: "row",
     alignItems: "center",
-    gap: 5,
+    justifyContent: "center",
+    gap: 8,
+    paddingHorizontal: spacing.lg,
+  },
+  punchBtnText: {
+    fontFamily: serifFont,
+    fontSize: 17,
+    fontWeight: "700",
+    color: "#FFFFFF",
+  },
+  completedPill: {
+    minHeight: 50,
+    borderRadius: 14,
+    backgroundColor: "#FFFFFF",
+    borderColor: "#A7F3D0",
+    borderWidth: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 8,
+    paddingHorizontal: spacing.lg,
+  },
+  completedText: {
+    fontFamily: serifFont,
+    fontSize: 16,
+    fontWeight: "700",
+    color: "#0F172A",
   },
 });

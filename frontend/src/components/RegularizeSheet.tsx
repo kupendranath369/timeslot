@@ -2,13 +2,14 @@ import { Ionicons } from "@react-native-vector-icons/ionicons";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import dayjs from "dayjs";
 import { useState } from "react";
-import { View } from "react-native";
+import { Text, View } from "react-native";
 
 import { api } from "@/src/api";
 import { DateField, TimeField } from "@/src/components/calendar";
 import { Button, ChipRow, Field, Sheet, T } from "@/src/components/ui";
+import { radius, serifFont, spacing, useTheme } from "@/src/theme";
 import { useToast } from "@/src/toast";
-import { radius, spacing, useTheme } from "@/src/theme";
+import { formatTime12h } from "@/src/utils/short-leave";
 
 export type RegKind =
   | "missed_check_in"
@@ -123,40 +124,53 @@ export function RegularizeSheet({
     <Sheet
       visible={visible}
       onClose={onClose}
-      title="Regularize attendance"
+      title="Regularise Attendance"
       testID="regularize-sheet"
-      footer={<Button testID="regularize-submit-button" title="Submit request" icon="send" disabled={!valid} loading={m.isPending} onPress={() => m.mutate()} />}
+      footer={
+        <Button
+          testID="regularize-submit-button"
+          title="Submit Request"
+          icon="send"
+          disabled={!valid || m.isPending}
+          loading={m.isPending}
+          onPress={() => {
+            if (!m.isPending) m.mutate();
+          }}
+        />
+      }
     >
       {(recordedCheckInLabel || assignedShiftLabel || scheduledShiftEnd) && (
         <View
           testID="regularize-context-banner"
           style={{
-            backgroundColor: colors.surfaceSecondary,
+            backgroundColor: "#DDF8F5",
             borderWidth: 1,
-            borderColor: colors.border,
-            borderRadius: radius.md,
+            borderColor: "#B8E4DC",
+            borderRadius: 14,
             padding: spacing.md,
             gap: 4,
           }}
         >
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-            <Ionicons name="time-outline" size={16} color={colors.brandPrimary} />
-            <T variant="bodyMedium" color="onSurface">Recorded Shift Context</T>
+            <Ionicons name="time-outline" size={16} color="#0F766E" />
+            <Text style={{ fontFamily: serifFont, fontSize: 15, fontWeight: "700", color: colors.onSurface }}>
+              Existing Punch &amp; Shift Context
+            </Text>
           </View>
           {!!recordedCheckInLabel && (
-            <T variant="caption" color="muted" testID="regularize-original-checkin">
+            <Text style={{ fontFamily: serifFont, fontSize: 13, color: colors.muted }} testID="regularize-original-checkin">
               Original check-in: {recordedCheckInLabel}
-            </T>
+            </Text>
           )}
           {!!assignedShiftLabel && (
-            <T variant="caption" color="muted" testID="regularize-assigned-shift">
+            <Text style={{ fontFamily: serifFont, fontSize: 13, color: colors.muted }} testID="regularize-assigned-shift">
               Assigned shift: {assignedShiftLabel}
-            </T>
+            </Text>
           )}
           {kind === "missed_check_out" && !!scheduledShiftEnd && (
-            <T variant="caption" color="muted" testID="regularize-scheduled-end-ref">
+            <Text style={{ fontFamily: serifFont, fontSize: 13, color: colors.muted }} testID="regularize-scheduled-end-ref">
               Scheduled shift end (reference only): {scheduledShiftEnd}
-            </T>
+            </Text>
           )}
         </View>
       )}
@@ -165,27 +179,47 @@ export function RegularizeSheet({
         value={kind}
         onChange={handleKindChange}
         options={[
-          { key: "missed_check_in", label: "Missed check-in", icon: "log-in-outline" },
-          { key: "missed_check_out", label: "Missed check-out", icon: "log-out-outline" },
-          { key: "incorrect_attendance", label: "Incorrect attendance", icon: "alert-circle-outline" },
-          { key: "incorrect_working_hours", label: "Incorrect hours", icon: "time-outline" },
-          { key: "gps_failure", label: "GPS failure", icon: "location-outline" },
-          { key: "network_failure", label: "Network failure", icon: "cloud-offline-outline" },
-          { key: "face_verification_failure", label: "Face verify failed", icon: "scan-outline" },
-          { key: "official_external_duty", label: "External duty", icon: "briefcase-outline" },
+          { key: "missed_check_in", label: "Missed Punch In", icon: "log-in-outline" },
+          { key: "missed_check_out", label: "Missed Punch Out", icon: "log-out-outline" },
+          { key: "incorrect_attendance", label: "Attendance Correction", icon: "alert-circle-outline" },
+          { key: "incorrect_working_hours", label: "Incorrect Hours", icon: "time-outline" },
+          { key: "gps_failure", label: "GPS Failure", icon: "location-outline" },
+          { key: "network_failure", label: "Network Failure", icon: "cloud-offline-outline" },
+          { key: "face_verification_failure", label: "Face Verification", icon: "scan-outline" },
+          { key: "official_external_duty", label: "Official Duty", icon: "briefcase-outline" },
         ]}
       />
-      <DateField label="Date" value={date} onChange={setDate} testID="regularize-date" isDisabled={(d) => d > dayjs().format("YYYY-MM-DD")} />
+      <DateField label="Attendance Date" value={date} onChange={setDate} testID="regularize-date" isDisabled={(d) => d > dayjs().format("YYYY-MM-DD")} />
       <View style={{ flexDirection: "row", gap: spacing.md }}>
-        <TimeField label="Punch in" value={pin} onChange={setPin} testID="regularize-punch-in-input" />
-        <TimeField label={kind === "missed_check_out" ? "Actual punch out *" : "Punch out"} value={pout} onChange={setPout} testID="regularize-punch-out-input" />
+        <TimeField label="Requested Punch In" value={pin} onChange={setPin} testID="regularize-punch-in-input" />
+        <TimeField label={kind === "missed_check_out" ? "Actual Punch Out *" : "Requested Punch Out"} value={pout} onChange={setPout} testID="regularize-punch-out-input" />
       </View>
+      {pinValid && poutValid && !validationHint && (
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            backgroundColor: "#F8FAFC",
+            borderWidth: 1,
+            borderColor: colors.border,
+            borderRadius: radius.md,
+            paddingHorizontal: spacing.md,
+            paddingVertical: 8,
+          }}
+        >
+          <Text style={{ fontFamily: serifFont, fontSize: 13, color: colors.muted }}>Requested Timings</Text>
+          <Text style={{ fontFamily: serifFont, fontSize: 14, fontWeight: "700", color: colors.brandPrimary }}>
+            {formatTime12h(pin)} – {formatTime12h(pout)}
+          </Text>
+        </View>
+      )}
       {!!validationHint && (
         <T variant="caption" color={isFutureCheckout || sameDayOrderInvalid || (pout && !poutValid) ? "error" : "warning"} testID="regularize-validation-hint">
           {validationHint}
         </T>
       )}
-      <Field label="Reason" testID="regularize-reason-input" value={reason} onChangeText={setReason} placeholder="e.g. Forgot to punch out after a client call" multiline />
+      <Field label="Reason" testID="regularize-reason-input" value={reason} onChangeText={setReason} placeholder="e.g. Forgot to punch out after department meeting" multiline />
       {!!error && (
         <T variant="bodyMedium" color="error" testID="regularize-error">
           {error}

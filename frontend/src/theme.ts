@@ -6,19 +6,23 @@ import { Appearance, ImageStyle, Platform, StyleSheet, TextStyle, useColorScheme
 export type ColorScheme = "light" | "dark";
 
 export const aquaPalette = {
-  crystalBlue: "#2455E6",
-  crystalBlueDark: "#1B43BA",
+  crystalBlue: "#2563EB",
+  crystalBlueDark: "#1D4ED8",
   aquaMint: "#DDF8F5",
-  glacierBlue: "#EDF7FF",
-  midnightNavy: "#102348",
-  jadeGreen: "#00B894",
+  mintGreen: "#D1FAE5",
+  glacierBlue: "#EAF5FF",
+  softLavender: "#EDE9FE",
+  softAmber: "#FEF3C7",
+  midnightNavy: "#0F172A",
+  jadeGreen: "#059669",
   jadeGreenDark: "#047857",
-  pearlWhite: "#FAFCFF",
+  deepTeal: "#0F766E",
+  pearlWhite: "#F8FAFC",
   pureWhite: "#FFFFFF",
   slateGrey: "#64748B",
   softBorder: "#E2E8F0",
   coralRed: "#DC2626",
-  amber: "#B45309",
+  amber: "#F59E0B",
   purple: "#7C3AED",
 } as const;
 
@@ -26,7 +30,7 @@ export const clockInTheme = {
   background: aquaPalette.pearlWhite,
   text: aquaPalette.midnightNavy,
   primaryAction: aquaPalette.crystalBlue,
-  onPrimaryAction: aquaPalette.pearlWhite,
+  onPrimaryAction: aquaPalette.pureWhite,
   attendancePanel: aquaPalette.aquaMint,
   infoPanel: aquaPalette.glacierBlue,
   successAccent: aquaPalette.jadeGreen,
@@ -45,19 +49,23 @@ const light = {
   muted: aquaPalette.slateGrey,
 
   brand: aquaPalette.crystalBlue,
-  onBrand: aquaPalette.pearlWhite,
+  onBrand: aquaPalette.pureWhite,
   brandPrimary: aquaPalette.crystalBlue,
-  onBrandPrimary: aquaPalette.pearlWhite,
+  onBrandPrimary: aquaPalette.pureWhite,
   brandSecondary: aquaPalette.crystalBlueDark,
-  onBrandSecondary: aquaPalette.pearlWhite,
+  onBrandSecondary: aquaPalette.pureWhite,
   brandTertiary: aquaPalette.aquaMint,
   onBrandTertiary: aquaPalette.midnightNavy,
 
   attendancePanel: aquaPalette.aquaMint,
   infoPanel: aquaPalette.glacierBlue,
+  mintPanel: aquaPalette.mintGreen,
+  lavenderPanel: aquaPalette.softLavender,
+  amberPanel: aquaPalette.softAmber,
+  punchOutTeal: aquaPalette.deepTeal,
 
   saffron: aquaPalette.amber,
-  saffronSoft: "#FEF3C7",
+  saffronSoft: aquaPalette.softAmber,
   onSaffronSoft: "#92400E",
 
   success: aquaPalette.jadeGreen,
@@ -70,7 +78,7 @@ const light = {
   info: aquaPalette.crystalBlue,
   onInfo: aquaPalette.pureWhite,
   purple: aquaPalette.purple,
-  purpleSoft: "#F3E8FF",
+  purpleSoft: aquaPalette.softLavender,
 
   border: aquaPalette.softBorder,
   borderStrong: "#CBD5E1",
@@ -82,14 +90,14 @@ const light = {
   wfh: aquaPalette.crystalBlue,
   absent: aquaPalette.coralRed,
   holiday: aquaPalette.purple,
-  leave: aquaPalette.purple,
+  leave: aquaPalette.amber,
 
   // soft fills for badges & surfaces
-  successSoft: aquaPalette.aquaMint,
-  warningSoft: "#FEF3C7",
+  successSoft: aquaPalette.mintGreen,
+  warningSoft: aquaPalette.softAmber,
   errorSoft: "#FEE2E2",
   infoSoft: aquaPalette.glacierBlue,
-  backdrop: "rgba(16, 35, 72, 0.42)",
+  backdrop: "rgba(15, 23, 42, 0.42)",
 };
 
 export type ThemeColors = Record<keyof typeof light, string>;
@@ -102,7 +110,7 @@ const dark: ThemeColors = {
   surfaceTertiary: "#192E54",
   onSurfaceTertiary: "#E2E8F0",
   surfaceInverse: "#FAFCFF",
-  onSurfaceInverse: "#102348",
+  onSurfaceInverse: "#0F172A",
   muted: "#94A3B8",
 
   brand: "#4F7BFF",
@@ -116,6 +124,10 @@ const dark: ThemeColors = {
 
   attendancePanel: "#10323E",
   infoPanel: "#14294D",
+  mintPanel: "#0F342A",
+  lavenderPanel: "#281D4B",
+  amberPanel: "#3B2A0C",
+  punchOutTeal: "#0D9488",
 
   saffron: "#F59E0B",
   saffronSoft: "#3B2608",
@@ -239,4 +251,11 @@ export const font = {
   semibold: "Geist-SemiBold",
   bold: "Geist-Bold",
 };
+
+export const serifFont = Platform.select({
+  web: '"Times New Roman", Times, Georgia, serif',
+  ios: "Times New Roman",
+  android: "serif",
+  default: "serif",
+}) as string;
 export const THEME_KEY = "theme_pref";

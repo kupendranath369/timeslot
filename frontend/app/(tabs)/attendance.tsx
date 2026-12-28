@@ -3,7 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import dayjs from "dayjs";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { useEffect, useRef, useState } from "react";
-import { Linking, RefreshControl, ScrollView, StyleSheet, View } from "react-native";
+import { Linking, RefreshControl, ScrollView, StyleSheet, Text, useWindowDimensions, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { API_BASE, api, buildAuthorizedUrl } from "@/src/api";
@@ -16,7 +16,6 @@ import {
   EmptyState,
   ErrorCard,
   Segmented,
-  Sheet,
   Skeleton,
   StatusBadge,
   T,
@@ -24,23 +23,48 @@ import {
 } from "@/src/components/ui";
 import { fmtDay, fmtHours, fmtTime } from "@/src/format";
 import { usesNativeTabs } from "@/src/navigation";
-import { radius, spacing, useTheme } from "@/src/theme";
+import { radius, serifFont, spacing, useTheme } from "@/src/theme";
 import { useToast } from "@/src/toast";
 
 import { useDashboard } from "@/src/hooks";
 
 const STATUS_COLORS: Record<string, string> = {
-  present: "#00B894", // Jade Green
-  absent: "#DC2626", // Coral Red
-  late: "#B45309", // Amber
-  half_day: "#D97706", // Amber Dark
-  leave: "#7C3AED", // Purple
-  holiday: "#7C3AED", // Purple
-  weekly_off: "#64748B", // Slate Grey
-  on_duty: "#2455E6", // Crystal Blue
-  wfh: "#2455E6", // Crystal Blue
-  pending_verification: "#94A3B8", // Neutral
+  present: "#059669", // Green
+  absent: "#DC2626", // Red
+  late: "#F59E0B", // Amber
+  half_day: "#F59E0B", // Amber
+  leave: "#F59E0B", // Amber
+  holiday: "#94A3B8", // Grey
+  weekly_off: "#94A3B8", // Grey
+  on_duty: "#2563EB", // Blue
+  wfh: "#2563EB", // Blue
+  pending_verification: "#94A3B8", // Grey
 };
+
+function formatWorkedDuration(log: any): string {
+  if (!log) return "—";
+  if (typeof log.hours === "number" && log.hours > 0) {
+    const totalMins = Math.round(log.hours * 60);
+    const h = Math.floor(totalMins / 60);
+    const m = totalMins % 60;
+    return m > 0 ? `${h}h ${m}m` : `${h}h 0m`;
+  }
+  if (log.punch_in && log.punch_out) {
+    const mins = Math.max(0, dayjs(log.punch_out).diff(dayjs(log.punch_in), "minute"));
+    const h = Math.floor(mins / 60);
+    const m = mins % 60;
+    return `${h}h ${m}m`;
+  }
+  return "—";
+}
+
+function formatStatusLabel(status?: string | null, isFuture?: boolean): string {
+  if (isFuture) return "Upcoming";
+  if (!status || status === "none") return "No record";
+  return status
+    .replace(/_/g, " ")
+    .replace(/\b\w/g, (c) => c.toUpperCase());
+}
 
 const LEGEND: { key: string; label: string }[] = [
   { key: "present", label: "Present" },
@@ -56,17 +80,19 @@ const LEGEND: { key: string; label: string }[] = [
 
 export default function Attendance() {
   const { colors } = useTheme();
+  const { width } = useWindowDimensions();
   const toast = useToast();
   const router = useRouter();
   const params = useLocalSearchParams<{ regularize_date?: string; attendance_id?: string }>();
   const insets = useSafeAreaInsets();
   const bottomChrome = usesNativeTabs ? insets.bottom : 0;
+  const todayIso = dayjs().format("YYYY-MM-DD");
   const [month, setMonth] = useState(() => {
     const rd = typeof params.regularize_date === "string" ? params.regularize_date : "";
     return /^\d{4}-\d{2}-\d{2}$/.test(rd) ? rd.slice(0, 7) : dayjs().format("YYYY-MM");
   });
   const [tab, setTab] = useState<"log" | "requests">("log");
-  const [selectedDay, setSelectedDay] = useState<string | null>(null);
+  const [selectedDay, setSelectedDay] = useState<string | null>(() => todayIso);
   const [regDate, setRegDate] = useState<string | null>(null);
   const [regKind, setRegKind] = useState<RegKind | undefined>(undefined);
   const [regRecordOverride, setRegRecordOverride] = useState<any | null>(null);
@@ -128,7 +154,20 @@ export default function Attendance() {
     logByDate[l.date] = l;
   });
   const holidays = (q.data?.days ?? []).filter((d: any) => d.holiday);
-  const selLog = selectedDay ? logByDate[selectedDay] : null;
+  const activeSelectedDate =
+    selectedDay && selectedDay.startsWith(month)
+      ? selectedDay
+      : month === todayIso.slice(0, 7)
+        ? todayIso
+        : `${month}-01`;
+  const selLog = logByDate[activeSelectedDate] ?? null;
+  const selStatusRaw = statusByDate[activeSelectedDate] ?? selLog?.status ?? null;
+  const selIsFuture = activeSelectedDate > todayIso;
+  const selEffectiveStatus = selIsFuture && selStatusRaw === "absent" ? null : selStatusRaw;
+  const selStatusColor =
+    selEffectiveStatus && STATUS_COLORS[selEffectiveStatus]
+      ? STATUS_COLORS[selEffectiveStatus]
+      : colors.muted;
   const regLog = regRecordOverride ?? (regDate ? logByDate[regDate] : null);
   const regShiftSnap = regLog?.shift_snapshot ?? dash.data?.shift;
   const regShiftLabel = regShiftSnap
@@ -138,9 +177,13 @@ export default function Attendance() {
   const dayStyle = (d: string) => {
     const s = statusByDate[d];
     if (!s || s === "none") return undefined;
-    const bg = STATUS_COLORS[s] ?? (colors as any)[s] ?? colors.surfaceTertiary;
-    return { bg, fg: "#FFFFFF" };
+    // Never mark future dates as absent
+    if (d > todayIso && s === "absent") return undefined;
+    const dot = STATUS_COLORS[s] ?? (colors as any)[s] ?? colors.muted;
+    return { dot };
   };
+
+  const detailTsSize = width <= 350 ? 24 : width <= 380 ? 27 : 30;
 
   return (
     <View
@@ -176,36 +219,14 @@ export default function Attendance() {
           />
         }
       >
-        {/* Monthly Attendance Summary matching 02-Attendance-Leave-Payslips.png */}
-        {q.data && (
-          <View style={{ flexDirection: "row", alignItems: "flex-end", paddingVertical: spacing.xs }} testID="attendance-hero-summary">
-            <View style={{ flex: 1.4, gap: 2 }}>
-              <T variant="display" style={{ color: colors.brandPrimary, fontSize: 42, lineHeight: 46 }}>
-                {q.data.counts?.present ?? 0}
-              </T>
-              <T variant="bodyMedium" color="onSurface">Days present</T>
-            </View>
-            <View style={{ width: 1, height: 48, backgroundColor: colors.divider, marginHorizontal: spacing.md }} />
-            <View style={{ flex: 1, gap: 2 }}>
-              <T variant="title" style={{ color: colors.brandPrimary, fontSize: 28 }}>
-                {q.data.counts?.leave ?? 0}
-              </T>
-              <T variant="body" color="onSurface">Leave</T>
-            </View>
-            <View style={{ width: 1, height: 48, backgroundColor: colors.divider, marginHorizontal: spacing.md }} />
-            <View style={{ flex: 1, gap: 2 }}>
-              <T variant="title" style={{ color: colors.brandPrimary, fontSize: 28 }}>
-                {q.data.counts?.absent ?? 0}
-              </T>
-              <T variant="body" color="onSurface">Absent</T>
-            </View>
-          </View>
-        )}
-
-        <Card style={{ gap: spacing.md }} testID="attendance-calendar-card">
+        <Card style={{ gap: spacing.md, backgroundColor: "#FFFFFF", borderRadius: 20 }} testID="attendance-calendar-card">
           <MonthNav
             month={month}
-            onChange={setMonth}
+            serif
+            onChange={(nextM) => {
+              setMonth(nextM);
+              setSelectedDay(nextM === todayIso.slice(0, 7) ? todayIso : `${nextM}-01`);
+            }}
             testID="attendance-month"
           />
           {q.isLoading ? (
@@ -219,6 +240,8 @@ export default function Attendance() {
           ) : (
             <MonthGrid
               month={month}
+              serif
+              selected={activeSelectedDate}
               testID="attendance-calendar"
               dayStyle={dayStyle}
               onSelect={(d) => {
@@ -235,12 +258,74 @@ export default function Attendance() {
                     { backgroundColor: STATUS_COLORS[l.key] ?? colors.surfaceTertiary },
                   ]}
                 />
-                <T variant="caption" color="onSurfaceTertiary">
+                <Text style={{ fontFamily: serifFont, fontSize: 13, color: colors.muted }}>
                   {l.label}
-                </T>
+                </Text>
               </View>
             ))}
           </View>
+        </Card>
+
+        {/* Selected Date Attendance Details — Light Aqua Rounded Card (ONLY place Time worked is shown) */}
+        <View
+          testID="selected-date-attendance-card"
+          style={{
+            backgroundColor: colors.attendancePanel,
+            borderColor: "#C7ECE5",
+            borderWidth: 1,
+            borderRadius: 20,
+            padding: spacing.lg,
+            gap: spacing.md,
+          }}
+        >
+          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: spacing.sm }}>
+            <Text style={{ fontFamily: serifFont, fontSize: 19, fontWeight: "700", color: colors.onSurface, flex: 1 }}>
+              {dayjs(activeSelectedDate).format("dddd, D MMMM")}
+            </Text>
+            <Text style={{ fontFamily: serifFont, fontSize: 16, fontWeight: "700", color: selStatusColor }} testID="selected-date-status">
+              {holidayByDate[activeSelectedDate]
+                ? `Holiday · ${holidayByDate[activeSelectedDate]}`
+                : formatStatusLabel(selEffectiveStatus, selIsFuture)}
+            </Text>
+          </View>
+
+          <View style={{ flexDirection: "row", alignItems: "center" }}>
+            <View style={{ flex: 1, alignItems: "center", gap: 4 }}>
+              <Text style={{ fontFamily: serifFont, fontSize: 16, color: colors.onSurface }}>Punch In</Text>
+              <Text
+                numberOfLines={1}
+                adjustsFontSizeToFit
+                style={{ fontFamily: serifFont, fontSize: detailTsSize, fontWeight: "700", color: colors.onSurface, fontVariant: ["tabular-nums"] }}
+                testID="selected-date-punch-in"
+              >
+                {selLog?.punch_in ? fmtTime(selLog.punch_in) : "—"}
+              </Text>
+            </View>
+            <View style={{ width: 1, height: 50, backgroundColor: "#B8E4DC" }} />
+            <View style={{ flex: 1, alignItems: "center", gap: 4 }}>
+              <Text style={{ fontFamily: serifFont, fontSize: 16, color: colors.onSurface }}>Punch Out</Text>
+              <Text
+                numberOfLines={1}
+                adjustsFontSizeToFit
+                style={{ fontFamily: serifFont, fontSize: detailTsSize, fontWeight: "700", color: colors.onSurface, fontVariant: ["tabular-nums"] }}
+                testID="selected-date-punch-out"
+              >
+                {selLog?.punch_out ? fmtTime(selLog.punch_out) : "—"}
+              </Text>
+            </View>
+          </View>
+
+          <View style={{ height: 1, backgroundColor: "#B8E4DC" }} />
+
+          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+            <Text style={{ fontFamily: serifFont, fontSize: 16, color: colors.onSurface }}>Time worked</Text>
+            <Text style={{ fontFamily: serifFont, fontSize: 18, fontWeight: "700", color: colors.onSurface }} testID="selected-date-time-worked">
+              {formatWorkedDuration(selLog)}
+            </Text>
+          </View>
+        </View>
+
+        <Card style={{ gap: spacing.sm }}>
           {q.data?.stats && (
             <View style={{ gap: spacing.sm, marginTop: spacing.xs }}>
               <View style={{ flexDirection: "row", flexWrap: "wrap", gap: spacing.xs }}>
@@ -323,7 +408,11 @@ export default function Attendance() {
           icon="create-outline"
           title="Regularize attendance"
           onPress={() =>
-            setRegDate(dayjs().subtract(1, "day").format("YYYY-MM-DD"))
+            setRegDate(
+              activeSelectedDate <= todayIso
+                ? activeSelectedDate
+                : dayjs().subtract(1, "day").format("YYYY-MM-DD"),
+            )
           }
         />
 
@@ -467,73 +556,6 @@ export default function Attendance() {
           />
         )}
       </ScrollView>
-      {/* Interactive Day Summary Sheet */}
-      <Sheet
-        visible={!!selectedDay}
-        onClose={() => setSelectedDay(null)}
-        title={selectedDay ? fmtDay(selectedDay) : "Day summary"}
-        testID="day-summary-sheet"
-        footer={
-          selectedDay && selectedDay <= dayjs().format("YYYY-MM-DD") && statusByDate[selectedDay] !== "holiday" ? (
-            <Button
-              title="Request Correction (Regularise)"
-              icon="create-outline"
-              onPress={() => {
-                const target = selectedDay;
-                setSelectedDay(null);
-                setRegDate(target);
-              }}
-              testID="day-summary-regularize-btn"
-            />
-          ) : undefined
-        }
-      >
-        {selectedDay && (
-          <View style={{ gap: spacing.md }}>
-            <View style={styles.between}>
-              <T variant="bodyMedium">Status</T>
-              <StatusBadge status={statusByDate[selectedDay] ?? "none"} />
-            </View>
-            {holidayByDate[selectedDay] && (
-              <T variant="body" color="brandSecondary">
-                Holiday: {holidayByDate[selectedDay]}
-              </T>
-            )}
-            {selLog ? (
-              <View style={{ gap: spacing.sm }}>
-                <View style={styles.between}>
-                  <T variant="caption" color="muted">Check In</T>
-                  <T variant="mono">{fmtTime(selLog.punch_in)}</T>
-                </View>
-                <View style={styles.between}>
-                  <T variant="caption" color="muted">Check Out</T>
-                  <T variant="mono">{fmtTime(selLog.punch_out)}</T>
-                </View>
-                <View style={styles.between}>
-                  <T variant="caption" color="muted">Working Hours</T>
-                  <T variant="bodyMedium">{fmtHours(selLog.hours)}</T>
-                </View>
-                <View style={styles.between}>
-                  <T variant="caption" color="muted">Break / Overtime</T>
-                  <T variant="caption">{fmtHours(selLog.break_hours)} / {fmtHours(selLog.overtime_hours)}</T>
-                </View>
-                <View style={styles.between}>
-                  <T variant="caption" color="muted">Method / Workplace</T>
-                  <T variant="caption">
-                    {(selLog.method ?? selLog.mode ?? "office").replace("_", " ")}
-                    {selLog.workplace ? ` · ${selLog.workplace}` : ""}
-                  </T>
-                </View>
-              </View>
-            ) : (
-              <T variant="body" color="muted">
-                No check-in punches recorded for this date.
-              </T>
-            )}
-          </View>
-        )}
-      </Sheet>
-
       <RegularizeSheet
         visible={!!regDate}
         initialDate={regDate ?? undefined}

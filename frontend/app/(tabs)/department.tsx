@@ -417,20 +417,38 @@ export default function RoleDepartmentScreen() {
         {/* ======================== PRINCIPAL / DIRECTOR VIEW ======================== */}
         {isPrincipal && principalQ.data && (
           <>
-            <Card style={{ gap: spacing.md }}>
-              <T variant="h3">{principalQ.data.organisation?.name} · Executive Overview</T>
+            <Card style={{ gap: spacing.md, backgroundColor: colors.attendancePanel, borderColor: colors.border }}>
+              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: spacing.sm }}>
+                <View style={{ flex: 1 }}>
+                  <T variant="caption" color="muted">Executive Institution Overview</T>
+                  <T variant="h2" color="onSurface">{principalQ.data.organisation?.name || "Institution"}</T>
+                </View>
+                <View style={{ alignItems: "flex-end" }}>
+                  <T variant="display" style={{ color: colors.brandPrimary, fontSize: 30 }}>
+                    {principalQ.data.overall_attendance_percentage ?? 0}%
+                  </T>
+                  <T variant="caption" color="muted">Attendance</T>
+                </View>
+              </View>
+              <View style={{ height: 8, borderRadius: radius.pill, backgroundColor: colors.surfaceSecondary, overflow: "hidden" }}>
+                <View
+                  style={{
+                    height: "100%",
+                    width: `${Math.max(0, Math.min(100, Number(principalQ.data.overall_attendance_percentage ?? 0)))}%`,
+                    backgroundColor: colors.brandPrimary,
+                    borderRadius: radius.pill,
+                  }}
+                />
+              </View>
               <View style={styles.kpiRow}>
                 {[
-                  ["Employees", principalQ.data.total_employees, colors.onSurface],
-                  ["Present", principalQ.data.today?.present ?? 0, colors.brandPrimary],
-                  ["Absent", principalQ.data.today?.absent ?? 0, colors.error],
-                  ["Late", principalQ.data.today?.late ?? 0, colors.warning],
-                  ["On Leave", principalQ.data.today?.on_leave ?? 0, colors.info],
-                  ["On Duty", principalQ.data.today?.on_duty ?? 0, colors.brandSecondary],
-                  ["Overall %", `${principalQ.data.overall_attendance_percentage}%`, colors.brandPrimary],
-                  ["Final Approvals", principalQ.data.pending_final_approvals, colors.warning],
-                ].map(([lbl, val, tint]) => (
-                  <View key={lbl as string} style={[styles.kpiBox, { backgroundColor: colors.surfaceTertiary }]}>
+                  ["Employees", principalQ.data.total_employees ?? 0, colors.onSurface, colors.infoPanel],
+                  ["Present", principalQ.data.today?.present ?? 0, colors.success, colors.mintPanel],
+                  ["Absent", principalQ.data.today?.absent ?? 0, colors.error, colors.errorSoft],
+                  ["On Leave", principalQ.data.today?.on_leave ?? 0, colors.warning, colors.amberPanel],
+                  ["Pending", principalQ.data.pending_final_approvals ?? 0, colors.purple, colors.lavenderPanel],
+                ].map(([lbl, val, tint, bg]) => (
+                  <View key={lbl as string} style={[styles.kpiBox, { backgroundColor: bg as string, borderWidth: 1, borderColor: colors.border }]}>
                     <T variant="h3" style={{ color: tint as string }}>{val}</T>
                     <T variant="caption" color="muted">{lbl}</T>
                   </View>
@@ -444,17 +462,25 @@ export default function RoleDepartmentScreen() {
 
             <Card style={{ gap: spacing.sm }}>
               <T variant="h3">Department Performance</T>
-              {(principalQ.data.department_stats ?? []).map((d: any) => (
-                <View key={d.department} style={[styles.empRow, { borderBottomColor: colors.divider }]}>
-                  <View style={{ flex: 1 }}>
-                    <T variant="bodyMedium">{d.department}</T>
-                    <T variant="caption" color="muted">
-                      Present {d.present}/{d.total} · Absent {d.absent} · Late {d.late}
-                    </T>
+              {(principalQ.data.department_stats ?? []).map((d: any) => {
+                const pct = Math.max(0, Math.min(100, Number(d.attendance_percentage ?? 0)));
+                return (
+                  <View key={d.department} style={{ paddingVertical: spacing.sm, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.divider, gap: 6 }}>
+                    <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: spacing.sm }}>
+                      <View style={{ flex: 1 }}>
+                        <T variant="bodyMedium">{d.department}</T>
+                        <T variant="caption" color="muted">
+                          Present {d.present}/{d.total} · Absent {d.absent} · Late {d.late}
+                        </T>
+                      </View>
+                      <T variant="h3" style={{ color: colors.brandPrimary }}>{pct}%</T>
+                    </View>
+                    <View style={{ height: 6, borderRadius: radius.pill, backgroundColor: colors.infoPanel, overflow: "hidden" }}>
+                      <View style={{ height: "100%", width: `${pct}%`, backgroundColor: pct >= 80 ? colors.success : pct >= 60 ? colors.warning : colors.error, borderRadius: radius.pill }} />
+                    </View>
                   </View>
-                  <T variant="h3" style={{ color: colors.brandPrimary }}>{d.attendance_percentage}%</T>
-                </View>
-              ))}
+                );
+              })}
             </Card>
 
             <Card style={{ gap: spacing.sm }}>
