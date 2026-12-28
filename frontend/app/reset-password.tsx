@@ -401,12 +401,14 @@ const styles = StyleSheet.create({
     alignItems: "center",
     gap: 10,
     minHeight: 50,
-    borderRadius: radius.md,
-    borderWidth: 1,
+    borderRadius: 14,
+    borderWidth: 1.5,
+    backgroundColor: "#FFFFFF",
     paddingHorizontal: 14,
   },
   inputBoxFocused: {
-    ...(Platform.OS === "web" ? ({ boxShadow: "0 0 0 2px rgba(2, 132, 199, 0.16)" } as any) : {}),
+    borderColor: "#2563EB",
+    ...(Platform.OS === "web" ? ({ boxShadow: "0 0 0 3px rgba(37, 99, 235, 0.12)" } as any) : {}),
   },
   input: {
     flex: 1,

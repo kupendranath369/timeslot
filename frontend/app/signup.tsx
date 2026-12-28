@@ -57,6 +57,7 @@ export default function RegisterEmployeeScreen() {
   const [busy, setBusy] = useState(false);
   const [resending, setResending] = useState(false);
   const [focusedField, setFocusedField] = useState<"orgCode" | "employeeId" | "password" | "confirmPassword" | null>(null);
+  const [focusedOtpIdx, setFocusedOtpIdx] = useState<number | null>(null);
 
   const inFlightRef = useRef(false);
   const otpRefs = useRef<(ComponentRef<typeof TextInput> | null)[]>([]);
@@ -509,13 +510,16 @@ export default function RegisterEmployeeScreen() {
                       autoComplete={idx === 0 ? "one-time-code" : "off"}
                       maxLength={OTP_LENGTH}
                       selectTextOnFocus
+                      onFocus={() => setFocusedOtpIdx(idx)}
+                      onBlur={() => setFocusedOtpIdx((prev) => (prev === idx ? null : prev))}
                       style={[
                         styles.otpBox,
                         {
-                          backgroundColor: colors.surface,
-                          borderColor: digit ? colors.brandPrimary : colors.borderStrong,
+                          backgroundColor: "#FFFFFF",
+                          borderColor: focusedOtpIdx === idx || digit ? "#2563EB" : "#E2E8F0",
                           color: colors.onSurface,
                         },
+                        focusedOtpIdx === idx && styles.inputBoxFocused,
                       ]}
                     />
                   ))}
@@ -861,12 +865,14 @@ const styles = StyleSheet.create({
     alignItems: "center",
     gap: 10,
     minHeight: 50,
-    borderRadius: radius.md,
-    borderWidth: 1,
+    borderRadius: 14,
+    borderWidth: 1.5,
+    backgroundColor: "#FFFFFF",
     paddingHorizontal: 14,
   },
   inputBoxFocused: {
-    ...(Platform.OS === "web" ? ({ boxShadow: "0 0 0 2px rgba(2, 132, 199, 0.16)" } as any) : {}),
+    borderColor: "#2563EB",
+    ...(Platform.OS === "web" ? ({ boxShadow: "0 0 0 3px rgba(37, 99, 235, 0.12)" } as any) : {}),
   },
   input: {
     flex: 1,
@@ -886,12 +892,12 @@ const styles = StyleSheet.create({
     minWidth: 40,
     maxWidth: 58,
     height: 54,
-    borderRadius: radius.md,
+    borderRadius: 14,
     borderWidth: 1.5,
     textAlign: "center",
     fontFamily: font.semibold,
     fontSize: 20,
-    ...(Platform.OS === "web" ? ({ outlineStyle: "none" } as any) : {}),
+    ...(Platform.OS === "web" ? ({ outline: "none", outlineStyle: "none", outlineWidth: 0 } as any) : {}),
   },
   timerPanel: {
     padding: spacing.md,

@@ -98,7 +98,7 @@ export default function Login() {
                 styles.inputBox,
                 {
                   backgroundColor: "#FFFFFF",
-                  borderColor: focusedField === "employeeId" ? colors.brandPrimary : colors.border,
+                  borderColor: focusedField === "employeeId" ? "#2563EB" : "#E2E8F0",
                 },
                 focusedField === "employeeId" && styles.inputBoxFocused,
               ]}
@@ -122,7 +122,7 @@ export default function Login() {
                   styles.inputBox,
                   {
                     backgroundColor: "#FFFFFF",
-                    borderColor: focusedField === "orgCode" ? colors.brandPrimary : colors.border,
+                    borderColor: focusedField === "orgCode" ? "#2563EB" : "#E2E8F0",
                   },
                   focusedField === "orgCode" && styles.inputBoxFocused,
                 ]}
@@ -146,7 +146,7 @@ export default function Login() {
                 styles.inputBox,
                 {
                   backgroundColor: "#FFFFFF",
-                  borderColor: focusedField === "password" ? colors.brandPrimary : colors.border,
+                  borderColor: focusedField === "password" ? "#2563EB" : "#E2E8F0",
                 },
                 focusedField === "password" && styles.inputBoxFocused,
               ]}
@@ -254,12 +254,12 @@ const styles = StyleSheet.create({
     alignItems: "center",
     gap: 10,
     minHeight: 52,
-    borderRadius: radius.md,
-    borderWidth: 1,
+    borderRadius: 14,
+    borderWidth: 1.5,
     paddingHorizontal: 16,
   },
   inputBoxFocused: {
-    ...(Platform.OS === "web" ? ({ boxShadow: "0 0 0 2px rgba(2, 132, 199, 0.16)" } as any) : {}),
+    ...(Platform.OS === "web" ? ({ boxShadow: "0 0 0 3px rgba(37, 99, 235, 0.12)" } as any) : {}),
   },
   input: {
     flex: 1,
