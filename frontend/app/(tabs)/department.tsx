@@ -7,9 +7,9 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { API_BASE, api, buildAuthorizedUrl } from "@/src/api";
 import { useAuth } from "@/src/auth";
-import { AquaWave, ClockInLogo } from "@/src/components/BrandMark";
+import { AuthenticatedHeader } from "@/src/components/OrgBrandingHeader";
 import { NotificationBell } from "@/src/components/NotificationsSheet";
-import { Button, Card, ErrorCard, Field, Skeleton, StatusBadge, T } from "@/src/components/ui";
+import { Avatar, Button, Card, ErrorCard, Field, Skeleton, StatusBadge, T } from "@/src/components/ui";
 import { fmtTime, roleLabel } from "@/src/format";
 import { radius, spacing, useTheme } from "@/src/theme";
 import { useToast } from "@/src/toast";
@@ -110,17 +110,18 @@ export default function RoleDepartmentScreen() {
 
   return (
     <View style={{ flex: 1, backgroundColor: colors.surface }} testID="role-department-screen">
-      <View style={[styles.header, { paddingTop: insets.top + spacing.sm, borderBottomColor: colors.divider, position: "relative", overflow: "hidden" }]}>
-        <AquaWave />
-        <View style={{ flex: 1, gap: 4, zIndex: 2 }}>
-          <ClockInLogo size={34} wordmarkSize={20} />
-          <T variant="title">{title}</T>
-          <T variant="caption" color="muted">{roleLabel[role]}</T>
-        </View>
-        <View style={{ zIndex: 2 }}>
-          <NotificationBell />
-        </View>
-      </View>
+      <AuthenticatedHeader
+        title={title}
+        subtitle={roleLabel[role]}
+        right={
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+            <NotificationBell />
+            <Pressable testID="header-profile-button" onPress={() => router.push("/profile")} hitSlop={6}>
+              <Avatar name={user?.name} email={user?.email} photoUrl={user?.profile_photo_url} size={36} />
+            </Pressable>
+          </View>
+        }
+      />
 
       <ScrollView
         contentContainerStyle={{

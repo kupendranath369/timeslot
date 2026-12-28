@@ -6,6 +6,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { api } from "@/src/api";
 import { useAuth } from "@/src/auth";
 import { NotificationBell } from "@/src/components/NotificationsSheet";
+import { AuthenticatedHeader } from "@/src/components/OrgBrandingHeader";
 import { Button, Card, EmptyState, Field, StatusBadge, T } from "@/src/components/ui";
 import { fmtShort, roleLabel } from "@/src/format";
 import { spacing, useTheme } from "@/src/theme";
@@ -66,13 +67,11 @@ export default function WorkflowApprovalsScreen() {
 
   return (
     <View style={{ flex: 1, backgroundColor: colors.surface }} testID="workflow-approvals-screen">
-      <View style={[styles.header, { paddingTop: insets.top + spacing.sm, borderBottomColor: colors.divider }]}>
-        <View style={{ flex: 1 }}>
-          <T variant="caption" color="muted">{roleLabel[role]}</T>
-          <T variant="title">Approvals</T>
-        </View>
-        <NotificationBell />
-      </View>
+      <AuthenticatedHeader
+        title="Approvals"
+        subtitle={roleLabel[role]}
+        right={<NotificationBell />}
+      />
 
       <ScrollView
         contentContainerStyle={{

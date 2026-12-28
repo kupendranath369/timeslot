@@ -3,12 +3,13 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import * as ImagePicker from "expo-image-picker";
 import { Redirect, router } from "expo-router";
 import { useState } from "react";
-import { Image, Modal, Platform, Pressable, RefreshControl, ScrollView, StyleSheet, View } from "react-native";
+import { Modal, Platform, Pressable, RefreshControl, ScrollView, StyleSheet, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { api, API_BASE, authHeaders } from "@/src/api";
 import { useAuth } from "@/src/auth";
 import { AquaWave, ClockInLogo } from "@/src/components/BrandMark";
+import { OrgLogoMark } from "@/src/components/OrgBrandingHeader";
 import { formatIST, SuperAdminSystemHealthPanel } from "@/src/components/Stage4B3Panels";
 import { Button, Card, Field, Segmented, StatusBadge, T } from "@/src/components/ui";
 import { fmtDate } from "@/src/format";
@@ -535,17 +536,20 @@ export default function SuperAdminPortal() {
                 </T>
               </Card>
             ) : (
-              (orgs.data ?? []).map((o) => {
-                const logoSrc = o.logo_url
-                  ? o.logo_url.startsWith("http")
-                    ? o.logo_url
-                    : `${API_BASE.replace(/\/api$/, "")}${o.logo_url}`
-                  : null;
-                return (
+              (orgs.data ?? []).map((o) => (
                   <Card key={o.id} style={{ gap: spacing.sm }} testID={`sa-org-card-${o.id}`}>
                     <View style={styles.orgTop}>
-                      {logoSrc ? (
-                        <Image source={{ uri: logoSrc }} style={styles.orgLogo} />
+                      {o.logo_url ? (
+                        <View style={styles.orgLogo}>
+                          <OrgLogoMark
+                            overrideOrgId={o.id}
+                            overrideOrgName={o.name}
+                            overrideLogoUrl={o.logo_url}
+                            maxWidth={44}
+                            maxHeight={44}
+                            testID={`sa-org-logo-${o.id}`}
+                          />
+                        </View>
                       ) : (
                         <View style={[styles.orgLogoFallback, { backgroundColor: colors.brandTertiary }]}>
                           <T variant="h3" color="brandPrimary">
@@ -609,8 +613,7 @@ export default function SuperAdminPortal() {
                       )}
                     </View>
                   </Card>
-                );
-              })
+                ))
             )}
           </View>
         ) : tab === "health" ? (
@@ -933,6 +936,28 @@ export default function SuperAdminPortal() {
                           loading={logoBusy}
                           onPress={() => pickLogo(detailOrg.id)}
                         />
+                        {!!detailOrg.logo_url && (
+                          <Button
+                            small
+                            variant="secondary"
+                            icon="trash-outline"
+                            title="Remove"
+                            loading={logoBusy}
+                            onPress={async () => {
+                              setLogoBusy(true);
+                              try {
+                                await api(`/super-admin/organisations/${detailOrg.id}/logo`, { method: "DELETE" });
+                                qc.invalidateQueries({ queryKey: ["sa-orgs"] });
+                                qc.invalidateQueries({ queryKey: ["org-branding"] });
+                                toast("Organisation logo removed");
+                              } catch (e: any) {
+                                toast(e?.message ?? "Could not remove logo", "error");
+                              } finally {
+                                setLogoBusy(false);
+                              }
+                            }}
+                          />
+                        )}
                         <Button
                           small
                           variant="secondary"

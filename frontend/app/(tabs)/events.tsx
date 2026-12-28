@@ -5,7 +5,7 @@ import { RefreshControl, ScrollView, StyleSheet, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { api } from "@/src/api";
-import { AquaWave, ClockInLogo } from "@/src/components/BrandMark";
+import { AuthenticatedHeader } from "@/src/components/OrgBrandingHeader";
 import { NotificationBell } from "@/src/components/NotificationsSheet";
 import { Card, EmptyState, Skeleton, StatusBadge, T } from "@/src/components/ui";
 import { fmtDate } from "@/src/format";
@@ -38,16 +38,10 @@ export default function EventsScreen() {
 
   return (
     <View style={{ flex: 1, backgroundColor: colors.surface }} testID="events-screen">
-      <View style={[styles.header, { paddingTop: insets.top + spacing.sm, borderBottomColor: colors.divider, position: "relative", overflow: "hidden" }]}>
-        <AquaWave width={210} height={82} />
-        <View style={{ flex: 1, gap: 4, zIndex: 2 }}>
-          <ClockInLogo size={26} wordmarkSize={16} />
-          <T variant="title">Shifts &amp; Holidays</T>
-        </View>
-        <View style={{ zIndex: 2 }}>
-          <NotificationBell />
-        </View>
-      </View>
+      <AuthenticatedHeader
+        title="Shifts & Holidays"
+        right={<NotificationBell />}
+      />
 
       <ScrollView
         contentContainerStyle={{

@@ -26,6 +26,7 @@ from core import (
     release_org_employee_slot,
     require_roles,
     reserve_org_employee_slot,
+    resolve_user_or_rt,
     today_ist,
 )
 from routers.employee_auth import MIN_PASSWORD_LEN, _dispatch_institutional_email, _mask_email
@@ -484,18 +485,104 @@ async def upload_organisation_logo(org_id: str, file: UploadFile = File(...), us
         except Exception:
             pass
 
-    logo_url = f"/api/organisations/{org_id}/logo?v={int(now_utc().timestamp())}"
+    logo_version = str(int(now_utc().timestamp() * 1000))
+    logo_url = f"/api/organisations/{org_id}/logo?v={logo_version}"
+    now_iso = now_utc().isoformat()
     await db.organisations.update_one(
         {"id": org_id},
-        {"$set": {"logo_url": logo_url, "logo_key": result["path"], "logo_mime": ctype}},
+        {
+            "$set": {
+                "logo_url": logo_url,
+                "logo_version": logo_version,
+                "logo_key": result["path"],
+                "logo_mime": ctype,
+                "logo_updated_at": now_iso,
+            }
+        },
     )
     await record_audit(org_id, user["id"], "super_admin_org_logo_updated", "organisation", org_id)
-    return {"logo_url": logo_url}
+    return {"logo_url": logo_url, "logo_version": logo_version}
+
+
+@router.delete("/super-admin/organisations/{org_id}/logo")
+async def remove_organisation_logo(org_id: str, user: dict = Depends(require_roles("super_admin"))):
+    validate_safe_key(org_id)
+    org = await db.organisations.find_one({"id": org_id}, NO_ID)
+    if not org:
+        raise HTTPException(404, "Organisation not found")
+    old_key = org.get("logo_key")
+    if old_key:
+        store = get_storage()
+        try:
+            await run_in_threadpool(store.delete, old_key)
+        except Exception:
+            pass
+    now_iso = now_utc().isoformat()
+    await db.organisations.update_one(
+        {"id": org_id},
+        {
+            "$set": {
+                "logo_url": None,
+                "logo_version": None,
+                "logo_key": None,
+                "logo_mime": None,
+                "logo_updated_at": now_iso,
+            }
+        },
+    )
+    await record_audit(org_id, user["id"], "super_admin_org_logo_removed", "organisation", org_id)
+    return {"ok": True, "logo_url": None, "logo_version": None}
+
+
+@router.get("/branding/me")
+async def get_my_branding(response: Response, user: dict = Depends(current_user)):
+    """Return strictly org-isolated branding metadata for the authenticated user."""
+    response.headers["Cache-Control"] = "private, no-store"
+    if user.get("role") == "super_admin" and not user.get("org_id"):
+        return {
+            "org_id": None,
+            "org_name": "Clock-In",
+            "logo_url": None,
+            "logo_version": None,
+            "has_logo": False,
+            "is_super_admin": True,
+        }
+    oid = org_id_of(user)
+    org = await db.organisations.find_one(
+        {"id": oid},
+        {"_id": 0, "id": 1, "name": 1, "logo_url": 1, "logo_key": 1, "logo_version": 1, "logo_updated_at": 1},
+    )
+    if not org:
+        return {
+            "org_id": oid,
+            "org_name": "Organisation",
+            "logo_url": None,
+            "logo_version": None,
+            "has_logo": False,
+            "is_super_admin": False,
+        }
+    has_logo = bool(org.get("logo_key") or org.get("logo_url"))
+    logo_version = org.get("logo_version")
+    logo_url = org.get("logo_url")
+    if has_logo and org.get("logo_key") and not logo_url:
+        ver = logo_version or "1"
+        logo_url = f"/api/organisations/{oid}/logo?v={ver}"
+    return {
+        "org_id": oid,
+        "org_name": org.get("name") or "Organisation",
+        "logo_url": logo_url if has_logo else None,
+        "logo_version": logo_version if has_logo else None,
+        "has_logo": has_logo,
+        "is_super_admin": False,
+    }
 
 
 @router.get("/organisations/{org_id}/logo")
-async def get_organisation_logo(org_id: str):
+async def get_organisation_logo(org_id: str, request: Request):
     validate_safe_key(org_id)
+    user = await resolve_user_or_rt(request, scope="org_logo", resource_id=org_id)
+    if user.get("role") != "super_admin" and org_id_of(user) != org_id:
+        raise HTTPException(403, "Forbidden: you cannot access another organisation's logo")
     org = await db.organisations.find_one({"id": org_id}, {"_id": 0, "logo_key": 1, "logo_mime": 1})
     if not org or not org.get("logo_key"):
         raise HTTPException(404, "Organisation logo not found")
@@ -504,7 +591,7 @@ async def get_organisation_logo(org_id: str):
     return Response(
         content=data,
         media_type=org.get("logo_mime") or "image/png",
-        headers={"Cache-Control": "public, max-age=3600", "X-Content-Type-Options": "nosniff"},
+        headers={"Cache-Control": "private, max-age=300", "X-Content-Type-Options": "nosniff"},
     )
 
 

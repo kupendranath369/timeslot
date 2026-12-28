@@ -41,12 +41,16 @@ class SwitchRoleIn(BaseModel):
 
 
 class ResourceTokenIn(BaseModel):
-    scope: Literal["photo", "file", "attendance_report", "hr_report", "bulk_template"]
+    scope: Literal["photo", "file", "attendance_report", "hr_report", "bulk_template", "org_logo"]
     resource_id: str = Field(default="*", max_length=256)
 
 
 @router.post("/auth/resource-token")
 async def issue_resource_token(body: ResourceTokenIn, user: dict = Depends(current_user)):
+    if body.scope == "org_logo" and user.get("role") != "super_admin":
+        oid = org_id_of(user)
+        if body.resource_id != oid:
+            raise HTTPException(403, "Cannot request logo access token for another organisation")
     rt = make_resource_token(user, scope=body.scope, resource_id=body.resource_id, ttl_sec=120)
     return {"rt": rt, "expires_in_sec": 120}
 
