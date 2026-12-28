@@ -10,7 +10,7 @@ import { useAuth } from "@/src/auth";
 import { DateField } from "@/src/components/calendar";
 import { Button, ChipRow, Field, Segmented, Sheet, T } from "@/src/components/ui";
 import { useDashboard } from "@/src/hooks";
-import { font, radius, spacing, useTheme } from "@/src/theme";
+import { font, radius, serifFont, spacing, useTheme } from "@/src/theme";
 import { useToast } from "@/src/toast";
 import {
   composeTime24h,
@@ -64,7 +64,17 @@ function addMinutes(hhmm: string, delta: number): string {
   return minutesToTime24(mins + delta);
 }
 
-export function ApplyLeaveSheet({ visible, onClose, balance }: { visible: boolean; onClose: () => void; balance: Record<string, number> }) {
+export function ApplyLeaveSheet({
+  visible,
+  onClose,
+  balance,
+  initialMode = "full_day",
+}: {
+  visible: boolean;
+  onClose: () => void;
+  balance: Record<string, number>;
+  initialMode?: DurationMode;
+}) {
   const { colors } = useTheme();
   const insets = useSafeAreaInsets();
   const toast = useToast();
@@ -79,7 +89,7 @@ export function ApplyLeaveSheet({ visible, onClose, balance }: { visible: boolea
   const maxShortMin = typeof orgPolicy.short_leave_max_minutes === "number" ? orgPolicy.short_leave_max_minutes : 240;
 
   const [type, setType] = useState<LeaveType>("casual");
-  const [mode, setMode] = useState<DurationMode>("full_day");
+  const [mode, setMode] = useState<DurationMode>(initialMode);
   const [from, setFrom] = useState(nextWorkday());
   const [to, setTo] = useState(nextWorkday());
   const [startTime, setStartTime] = useState("10:00");
@@ -100,7 +110,7 @@ export function ApplyLeaveSheet({ visible, onClose, balance }: { visible: boolea
     if (visible) {
       setError("");
       setReason("");
-      setMode("full_day");
+      setMode(initialMode);
       setFrom(nextWorkday());
       setTo(nextWorkday());
       setStartTime("10:00");
@@ -232,8 +242,8 @@ export function ApplyLeaveSheet({ visible, onClose, balance }: { visible: boolea
       ? `Apply Short Leave (${confirmedShort.buttonDurationLabel})`
       : "Apply Short Leave"
     : days
-      ? `Apply for ${days} day${days === 1 ? "" : "s"}`
-      : "Apply";
+      ? `Submit Request (${days} day${days === 1 ? "" : "s"})`
+      : "Submit Request";
 
   const formattedSelectedDate = dayjs(from).isValid() ? dayjs(from).format("ddd, DD MMM YYYY") : from;
 
@@ -241,16 +251,18 @@ export function ApplyLeaveSheet({ visible, onClose, balance }: { visible: boolea
     <Sheet
       visible={visible}
       onClose={onClose}
-      title="Apply leave"
+      title={isShort ? "Short Leave" : "Apply Leave"}
       testID="apply-leave-sheet"
       footer={
         <Button
           testID="apply-leave-submit-button"
           title={submitLabel}
           icon="paper-plane"
-          disabled={over || !days || (isShort && !confirmedShort.valid) || reason.trim().length < 3}
+          disabled={m.isPending || over || !days || (isShort && !confirmedShort.valid) || reason.trim().length < 3}
           loading={m.isPending}
-          onPress={() => m.mutate()}
+          onPress={() => {
+            if (!m.isPending) m.mutate();
+          }}
         />
       }
     >
@@ -260,6 +272,43 @@ export function ApplyLeaveSheet({ visible, onClose, balance }: { visible: boolea
         onChange={setType}
         options={leaveOptions.map((o) => ({ key: o.value, label: o.label }))}
       />
+
+      {/* Compact Available Balance & Calculated Duration Summary (Light Aqua) */}
+      <View
+        testID="leave-balance-summary-pill"
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          backgroundColor: "#DDF8F5",
+          borderColor: "#B8E4DC",
+          borderWidth: 1,
+          borderRadius: 14,
+          paddingHorizontal: spacing.md,
+          paddingVertical: 10,
+        }}
+      >
+        <View style={{ gap: 2 }}>
+          <T variant="caption" color="muted" style={{ fontFamily: serifFont }}>
+            Available Balance
+          </T>
+          <T variant="h3" style={{ fontFamily: serifFont, color: "#0F172A" }}>
+            {UNLIMITED_LEAVE_TYPES.has(type) ? "Policy-based" : `${available} day${available === 1 ? "" : "s"}`}
+          </T>
+        </View>
+        <View style={{ alignItems: "flex-end", gap: 2 }}>
+          <T variant="caption" color="muted" style={{ fontFamily: serifFont }}>
+            {isShort ? "Calculated Duration" : "Calculated Days"}
+          </T>
+          <T variant="h3" style={{ fontFamily: serifFont, color: over ? colors.error : "#2563EB" }}>
+            {isShort
+              ? confirmedShort.valid
+                ? confirmedShort.durationLabel
+                : "—"
+              : `${days} day${days === 1 ? "" : "s"}`}
+          </T>
+        </View>
+      </View>
 
       <Segmented
         testID="leave-duration-mode"
