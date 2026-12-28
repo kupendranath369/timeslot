@@ -3,7 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import dayjs from "dayjs";
 import { router } from "expo-router";
 import { useEffect, useState } from "react";
-import { Modal, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from "react-native";
+import { Modal, Pressable, RefreshControl, ScrollView, StyleSheet, Text, useWindowDimensions, View } from "react-native";
 import Animated, { FadeInDown } from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
@@ -25,6 +25,8 @@ export default function Home() {
   const { user, switchRole } = useAuth();
   const { colors } = useTheme();
   const { isDesktop } = useBreakpoint();
+  const { width } = useWindowDimensions();
+  const qaLabelSize = width <= 360 ? 12 : width <= 400 ? 13 : 14;
   const insets = useSafeAreaInsets();
   const toast = useToast();
   const qc = useQueryClient();
@@ -334,8 +336,8 @@ export default function Home() {
               )}
             </Animated.View>
 
-            {/* Quick Actions — Exactly Seven: Row 1 (4 cards) + Row 2 (3 cards) */}
-            <Animated.View entering={FadeInDown.delay(60).duration(220)} style={{ gap: spacing.sm }} testID="home-quick-actions">
+            {/* Quick Actions — Exactly Seven: Row 1 (4 equal cards) + Row 2 (3 equal cards) */}
+            <Animated.View entering={FadeInDown.delay(60).duration(220)} style={{ gap: 10 }} testID="home-quick-actions">
               <Text style={[styles.serifSectionTitle, { color: colors.onSurface }]}>Quick Actions</Text>
               <View style={styles.qaRow}>
                 {QUICK_ROW_1.map((t) => (
@@ -348,8 +350,12 @@ export default function Home() {
                       { backgroundColor: t.bg, opacity: pressed ? 0.82 : 1 },
                     ]}
                   >
-                    <Ionicons name={t.icon as any} size={28} color={t.tint} />
-                    <Text style={[styles.qaLabel, { color: colors.onSurface }]} numberOfLines={1} adjustsFontSizeToFit>
+                    <Ionicons name={t.icon as any} size={26} color={t.tint} />
+                    <Text
+                      style={[styles.qaLabel, { color: colors.onSurface, fontSize: qaLabelSize }]}
+                      numberOfLines={1}
+                      adjustsFontSizeToFit
+                    >
                       {t.label}
                     </Text>
                   </Pressable>
@@ -366,8 +372,12 @@ export default function Home() {
                       { backgroundColor: t.bg, opacity: pressed ? 0.82 : 1 },
                     ]}
                   >
-                    <Ionicons name={t.icon as any} size={28} color={t.tint} />
-                    <Text style={[styles.qaLabel, { color: colors.onSurface }]} numberOfLines={1} adjustsFontSizeToFit>
+                    <Ionicons name={t.icon as any} size={26} color={t.tint} />
+                    <Text
+                      style={[styles.qaLabel, { color: colors.onSurface, fontSize: qaLabelSize }]}
+                      numberOfLines={1}
+                      adjustsFontSizeToFit
+                    >
                       {t.label}
                     </Text>
                   </Pressable>
@@ -758,12 +768,15 @@ const styles = StyleSheet.create({
   },
   qaRow: {
     flexDirection: "row",
-    gap: spacing.sm,
+    gap: 10,
   },
   qaCard: {
     flex: 1,
-    minHeight: 84,
+    minWidth: 0,
+    height: 92,
     borderRadius: 16,
+    borderWidth: 1,
+    borderColor: "rgba(15, 23, 42, 0.06)",
     alignItems: "center",
     justifyContent: "center",
     paddingVertical: 14,
@@ -772,8 +785,8 @@ const styles = StyleSheet.create({
   },
   qaLabel: {
     fontFamily: serifFont,
-    fontSize: 14,
-    fontWeight: "600",
+    fontSize: 13,
+    fontWeight: "700",
     textAlign: "center",
   },
   monthlyCard: {
