@@ -479,11 +479,6 @@ async def upload_organisation_logo(org_id: str, file: UploadFile = File(...), us
     store = get_storage()
     result = await run_in_threadpool(store.put_bytes, key, raw, ctype)
     old_key = org.get("logo_key")
-    if old_key and old_key != result["path"]:
-        try:
-            await run_in_threadpool(store.delete, old_key)
-        except Exception:
-            pass
 
     logo_version = str(int(now_utc().timestamp() * 1000))
     logo_url = f"/api/organisations/{org_id}/logo?v={logo_version}"
@@ -500,6 +495,13 @@ async def upload_organisation_logo(org_id: str, file: UploadFile = File(...), us
             }
         },
     )
+    # Only delete the previous logo AFTER the database update succeeds, so a
+    # failed replacement can never destroy the previously working logo.
+    if old_key and old_key != result["path"]:
+        try:
+            await run_in_threadpool(store.delete, old_key)
+        except Exception:
+            pass
     await record_audit(org_id, user["id"], "super_admin_org_logo_updated", "organisation", org_id)
     return {"logo_url": logo_url, "logo_version": logo_version}
 

@@ -409,6 +409,95 @@ class Stage5D6FOrgBrandingTests(unittest.TestCase):
 
         self._run(scenario())
 
+    def test_04_failed_replacement_preserves_previous_logo_and_legacy_logo_compat(self):
+        async def scenario():
+            # 1. Seed a legacy pre-5D.6F org logo (no logo_version field)
+            legacy_key = f"orgs/{self.org_a}/logos/legacy_logo.png"
+            self.storage.objects[legacy_key] = PNG_LOGO_A_V1
+            await self.db.organisations.update_one(
+                {"id": self.org_a},
+                {
+                    "$set": {
+                        "logo_key": legacy_key,
+                        "logo_url": f"/api/organisations/{self.org_a}/logo?v=1700000000",
+                        "logo_mime": "image/png",
+                    },
+                    "$unset": {"logo_version": ""},
+                },
+            )
+            emp_a = self.org_a_users["employee"]
+            b_legacy = await super_admin.get_my_branding(Response(), user=emp_a)
+            self.assertTrue(b_legacy["has_logo"])
+            self.assertEqual(b_legacy["logo_url"], f"/api/organisations/{self.org_a}/logo?v=1700000000")
+
+            # Legacy logo serves cleanly without requiring re-upload
+            rt_a = await role_dashboards.issue_resource_token(
+                role_dashboards.ResourceTokenIn(scope="org_logo", resource_id=self.org_a),
+                user=emp_a,
+            )
+            resp_legacy = await super_admin.get_organisation_logo(
+                self.org_a,
+                _make_request(path=f"/api/organisations/{self.org_a}/logo", query_string=f"rt={rt_a['rt']}"),
+            )
+            self.assertEqual(resp_legacy.body, PNG_LOGO_A_V1)
+
+            # 2. Failed upload (storage error) must NOT touch existing logo_key or DB
+            orig_put = self.storage.put_bytes
+
+            def failing_put(*args, **kwargs):
+                raise RuntimeError("Simulated R2 transient outage")
+
+            self.storage.put_bytes = failing_put
+            try:
+                with self.assertRaises(RuntimeError):
+                    await super_admin.upload_organisation_logo(
+                        self.org_a,
+                        file=_make_upload(PNG_LOGO_A_V2, "new.png", "image/png"),
+                        user=self.super_admin_user,
+                    )
+            finally:
+                self.storage.put_bytes = orig_put
+
+            self.assertIn(legacy_key, self.storage.objects)
+            self.assertNotIn(legacy_key, self.storage.deleted)
+
+            # 3. Failed DB update AFTER put_bytes must NOT delete previously working logo
+            orig_update = self.db.organisations.update_one
+
+            async def failing_update(*args, **kwargs):
+                raise RuntimeError("Simulated MongoDB write failure")
+
+            self.db.organisations.update_one = failing_update
+            try:
+                with self.assertRaises(RuntimeError):
+                    await super_admin.upload_organisation_logo(
+                        self.org_a,
+                        file=_make_upload(PNG_LOGO_A_V2, "new2.png", "image/png"),
+                        user=self.super_admin_user,
+                    )
+            finally:
+                self.db.organisations.update_one = orig_update
+
+            # Previously working logo is still intact in storage and DB and still serves!
+            self.assertIn(legacy_key, self.storage.objects)
+            self.assertNotIn(legacy_key, self.storage.deleted)
+            resp_still_ok = await super_admin.get_organisation_logo(
+                self.org_a,
+                _make_request(path=f"/api/organisations/{self.org_a}/logo", query_string=f"rt={rt_a['rt']}"),
+            )
+            self.assertEqual(resp_still_ok.body, PNG_LOGO_A_V1)
+
+            # 4. Cross-session / token_version revocation: bumping token_version invalidates old ?rt=
+            await self.db.users.update_one({"id": emp_a["id"]}, {"$inc": {"token_version": 1}})
+            with self.assertRaises(HTTPException) as ctx_revoked:
+                await super_admin.get_organisation_logo(
+                    self.org_a,
+                    _make_request(path=f"/api/organisations/{self.org_a}/logo", query_string=f"rt={rt_a['rt']}"),
+                )
+            self.assertEqual(ctx_revoked.exception.status_code, 401)
+
+        self._run(scenario())
+
 
 if __name__ == "__main__":
     unittest.main()
