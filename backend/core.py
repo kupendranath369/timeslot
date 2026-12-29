@@ -102,7 +102,10 @@ DEFAULT_ATTENDANCE_METHODS = {
 
 DEFAULT_ATTENDANCE_POLICY = {
     "allow_multiple_punches": True,
+    "reject_mock_gps": True,
+    "reject_low_gps_accuracy": False,
     "max_gps_accuracy_m": 150,
+    "block_punch_without_campus": True,
     "overtime_after_hours": 9.0,
     "half_day_hours": 4.5,
     "early_departure_grace_min": 15,

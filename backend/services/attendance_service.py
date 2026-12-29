@@ -85,6 +85,37 @@ DEFAULT_EXTENDED_POLICY: dict[str, Any] = {
     "campus_policies": {},
 }
 
+GPS_POLICY_DEFAULTS: dict[str, Any] = {
+    "geofence": True,
+    "reject_mock_gps": True,
+    "reject_low_gps_accuracy": False,
+    "max_gps_accuracy_m": 150,
+    "block_punch_without_campus": True,
+}
+
+
+def _is_valid_campus_entry(entry: dict) -> bool:
+    if entry.get("fence_type") == "polygon" and len(entry.get("polygon") or []) >= 3:
+        return True
+    lat = entry.get("lat")
+    lng = entry.get("lng")
+    if isinstance(lat, (int, float)) and isinstance(lng, (int, float)):
+        return -90 <= float(lat) <= 90 and -180 <= float(lng) <= 180
+    return False
+
+
+async def count_valid_org_campuses(oid: str) -> int:
+    fences, offices = await _get_org_campuses(oid)
+    valid = [f for f in fences if _is_valid_campus_entry(f)]
+    seen = {(round(float(f["lat"]), 5), round(float(f["lng"]), 5)) for f in valid if f.get("lat") is not None and f.get("lng") is not None}
+    for o in offices:
+        if _is_valid_campus_entry(o):
+            k = (round(float(o["lat"]), 5), round(float(o["lng"]), 5))
+            if k not in seen:
+                valid.append(o)
+                seen.add(k)
+    return len(valid)
+
 DEFAULT_PRIVACY_POLICY: dict[str, Any] = {
     "photo_retention_days": 90,
     "location_retention_days": 180,
@@ -891,14 +922,42 @@ async def record_unified_punch(
             if is_mocked:
                 risk_flags.append("mock_gps_signal")
                 verification_status = "flagged"
-                if policy.get("reject_mock_gps", False):
-                    raise HTTPException(422, "Mock or spoofed GPS location detected. Disable mock locations and try again.")
+                if policy.get("reject_mock_gps", True):
+                    await record_audit(
+                        oid,
+                        user["id"],
+                        "attendance_rejected_mock_gps",
+                        "attendance",
+                        user["id"],
+                        meta={"action": resolved_action, "method": method, "source": source, "reason": "mock_gps_signal"},
+                    )
+                    raise HTTPException(
+                        422,
+                        "Mock or spoofed GPS location detected. Please disable mock location apps on your device and try again.",
+                    )
             max_acc = float(policy.get("max_gps_accuracy_m", 150))
             if accuracy_m is not None and accuracy_m > max_acc:
                 risk_flags.append(f"low_gps_accuracy_{int(accuracy_m)}m")
                 verification_status = "flagged"
                 if policy.get("reject_low_gps_accuracy", False):
-                    raise HTTPException(422, f"GPS accuracy ({int(accuracy_m)} m) exceeds maximum allowed ({int(max_acc)} m). Move to an open area and try again.")
+                    await record_audit(
+                        oid,
+                        user["id"],
+                        "attendance_rejected_low_gps_accuracy",
+                        "attendance",
+                        user["id"],
+                        meta={
+                            "action": resolved_action,
+                            "method": method,
+                            "source": source,
+                            "accuracy_m": int(accuracy_m),
+                            "max_gps_accuracy_m": int(max_acc),
+                        },
+                    )
+                    raise HTTPException(
+                        422,
+                        f"Your GPS accuracy ({int(accuracy_m)} m) exceeds the allowed {int(max_acc)} m limit. Move to an open area and try again.",
+                    )
 
         distance_m = None
         workplace = None
@@ -935,7 +994,24 @@ async def record_unified_punch(
                             "lng": o["lng"],
                             "radius_m": o.get("radius_m", 300),
                         })
-            if campuses:
+            campuses = [c for c in campuses if _is_valid_campus_entry(c)]
+            if not campuses:
+                # Stage 5F.2D.2: Block Punch In when geofencing is active but no valid campus exists,
+                # while NEVER preventing legitimate Punch Out solely due to missing campus coordinates.
+                if resolved_action == "in" and policy.get("block_punch_without_campus", True):
+                    await record_audit(
+                        oid,
+                        user["id"],
+                        "attendance_rejected_missing_campus",
+                        "attendance",
+                        user["id"],
+                        meta={"action": resolved_action, "method": method, "source": source, "reason": "missing_campus_config"},
+                    )
+                    raise HTTPException(
+                        400,
+                        "Campus location has not been configured yet. Please contact your HR administrator before punching in.",
+                    )
+            else:
                 inside = False
                 best_d = None
                 nearest_name = "Approved Campus"

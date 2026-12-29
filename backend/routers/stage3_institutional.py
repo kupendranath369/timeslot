@@ -5,6 +5,7 @@ Covers Parts B, D, E, F, G, H, I, J, K.
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import secrets
@@ -29,6 +30,8 @@ from services.attendance_service import (
     DEFAULT_ATTENDANCE_CONFIG,
     DEFAULT_EXTENDED_POLICY,
     DEFAULT_PRIVACY_POLICY,
+    GPS_POLICY_DEFAULTS,
+    count_valid_org_campuses,
     get_org_attendance_bundle,
     invalidate_org_cache,
     process_missed_checkouts,
@@ -195,13 +198,37 @@ class OrgPolicyIn(BaseModel):
     require_offline_approval: Optional[bool] = None
     allow_self_approval: Optional[bool] = None
     campus_policies: Optional[dict[str, dict[str, Any]]] = None
+    # Stage 5F.2D.2 — Institutional GPS & Geofencing Policies
+    geofence: Optional[bool] = None
+    reject_mock_gps: Optional[bool] = None
+    reject_low_gps_accuracy: Optional[bool] = None
+    max_gps_accuracy_m: Optional[int] = Field(default=None, ge=20, le=1000)
+    block_punch_without_campus: Optional[bool] = None
+
+
+_POLICY_LOCKS: dict[str, asyncio.Lock] = {}
+
+
+def _policy_lock(oid: str) -> asyncio.Lock:
+    lk = _POLICY_LOCKS.get(oid)
+    if lk is None:
+        lk = asyncio.Lock()
+        _POLICY_LOCKS[oid] = lk
+    return lk
 
 
 @router.get("/org-admin/attendance-policy")
 async def get_org_attendance_policy(user: dict = Depends(require_roles("org_admin", "hr_admin", "principal", "hod"))):
     oid = org_id_of(user)
-    _, _, _, policy = await get_org_attendance_bundle(oid)
-    return policy
+    _, cfg, _, policy = await get_org_attendance_bundle(oid)
+    campus_count = await count_valid_org_campuses(oid)
+    return {
+        **policy,
+        "geofence": bool(cfg.get("geofence", True)),
+        "campus_configured": campus_count > 0,
+        "campus_count": campus_count,
+        "gps_defaults": dict(GPS_POLICY_DEFAULTS),
+    }
 
 
 @router.put("/org-admin/attendance-policy")
@@ -210,30 +237,79 @@ async def update_org_attendance_policy(
     user: dict = Depends(require_roles("org_admin", "hr_admin")),
 ):
     oid = org_id_of(user)
-    org = await db.organisations.find_one({"id": oid}, NO_ID)
-    if not org:
-        raise HTTPException(404, "Organisation not found")
-    before = {**DEFAULT_EXTENDED_POLICY, **(org.get("attendance_policy") or {})}
-    updates = {k: v for k, v in body.model_dump().items() if v is not None}
-    after = {**before, **updates}
-    set_doc: dict[str, Any] = {"attendance_policy": after, "policy_updated_at": now_utc().isoformat()}
-    if "timezone" in updates:
-        set_doc["timezone"] = updates["timezone"]
-    await db.organisations.update_one({"id": oid}, {"$set": set_doc})
-    invalidate_org_cache(oid)
-    await db.policy_history.insert_one({
-        "id": new_id(),
-        "org_id": oid,
-        "actor_id": user["id"],
-        "actor_name": user.get("name"),
-        "effective_from": updates.get("effective_from") or now_utc().date().isoformat(),
-        "changes": updates,
-        "before": before,
-        "after": after,
-        "at": now_utc().isoformat(),
-    })
-    await record_audit(oid, user["id"], "update_attendance_policy", "organisation", oid, before=before, after=after)
-    return {"ok": True, "attendance_policy": after}
+    async with _policy_lock(oid):
+        org = await db.organisations.find_one({"id": oid}, NO_ID)
+        if not org:
+            raise HTTPException(404, "Organisation not found")
+        before_policy = {**DEFAULT_EXTENDED_POLICY, **(org.get("attendance_policy") or {})}
+        before_cfg = {**DEFAULT_ATTENDANCE_CONFIG, **(org.get("attendance_config") or {})}
+        updates = {k: v for k, v in body.model_dump().items() if v is not None}
+        geofence_val = updates.pop("geofence", None)
+
+        now_iso = now_utc().isoformat()
+        set_doc: dict[str, Any] = {"policy_updated_at": now_iso}
+        for k, v in updates.items():
+            set_doc[f"attendance_policy.{k}"] = v
+        if geofence_val is not None:
+            set_doc["attendance_config.geofence"] = bool(geofence_val)
+        if "timezone" in updates:
+            set_doc["timezone"] = updates["timezone"]
+
+        await db.organisations.update_one({"id": oid}, {"$set": set_doc})
+        invalidate_org_cache(oid)
+
+        after_policy = {**before_policy, **updates}
+        after_geofence = bool(geofence_val) if geofence_val is not None else bool(before_cfg.get("geofence", True))
+        before_snapshot = {**before_policy, "geofence": bool(before_cfg.get("geofence", True))}
+        after_snapshot = {**after_policy, "geofence": after_geofence}
+        logged_changes = dict(updates)
+        if geofence_val is not None:
+            logged_changes["geofence"] = after_geofence
+
+        await db.policy_history.insert_one({
+            "id": new_id(),
+            "org_id": oid,
+            "actor_id": user["id"],
+            "effective_from": updates.get("effective_from") or now_utc().date().isoformat(),
+            "changes": logged_changes,
+            "before": before_snapshot,
+            "after": after_snapshot,
+            "at": now_iso,
+        })
+        await record_audit(
+            oid,
+            user["id"],
+            "update_attendance_policy",
+            "organisation",
+            oid,
+            before=before_snapshot,
+            after=after_snapshot,
+        )
+        campus_count = await count_valid_org_campuses(oid)
+        return {
+            "ok": True,
+            "attendance_policy": {
+                **after_policy,
+                "geofence": after_geofence,
+                "campus_configured": campus_count > 0,
+                "campus_count": campus_count,
+                "gps_defaults": dict(GPS_POLICY_DEFAULTS),
+            },
+        }
+
+
+@router.post("/org-admin/attendance-policy/restore-gps-defaults")
+async def restore_gps_policy_defaults(user: dict = Depends(require_roles("org_admin", "hr_admin"))):
+    return await update_org_attendance_policy(
+        OrgPolicyIn(
+            geofence=GPS_POLICY_DEFAULTS["geofence"],
+            reject_mock_gps=GPS_POLICY_DEFAULTS["reject_mock_gps"],
+            reject_low_gps_accuracy=GPS_POLICY_DEFAULTS["reject_low_gps_accuracy"],
+            max_gps_accuracy_m=GPS_POLICY_DEFAULTS["max_gps_accuracy_m"],
+            block_punch_without_campus=GPS_POLICY_DEFAULTS["block_punch_without_campus"],
+        ),
+        user=user,
+    )
 
 
 @router.get("/org-admin/attendance-policy/history")
