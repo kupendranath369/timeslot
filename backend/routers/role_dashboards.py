@@ -69,22 +69,28 @@ async def switch_role(body: SwitchRoleIn, user: dict = Depends(current_user)):
 # ================================================================ Notifications
 
 
+def _notif_scope(user: dict) -> dict:
+    if user.get("role") == "super_admin" and not user.get("org_id"):
+        return {"org_id": None, "user_id": user["id"]}
+    return {"org_id": org_id_of(user), "user_id": user["id"]}
+
+
 @router.get("/notifications")
 async def list_notifications(limit: int = 40, user: dict = Depends(current_user)):
-    items = await db.notifications.find({"user_id": user["id"]}, NO_ID).sort("created_at", -1).to_list(min(limit, 100))
+    items = await db.notifications.find(_notif_scope(user), NO_ID).sort("created_at", -1).to_list(min(limit, 100))
     unread = sum(1 for x in items if not x.get("read"))
     return {"unread_count": unread, "items": items}
 
 
 @router.post("/notifications/{nid}/read")
 async def mark_notification_read(nid: str, user: dict = Depends(current_user)):
-    await db.notifications.update_one({"id": nid, "user_id": user["id"]}, {"$set": {"read": True}})
+    await db.notifications.update_one({"id": nid, **_notif_scope(user)}, {"$set": {"read": True}})
     return {"ok": True}
 
 
 @router.post("/notifications/read-all")
 async def mark_all_notifications_read(user: dict = Depends(current_user)):
-    await db.notifications.update_many({"user_id": user["id"], "read": False}, {"$set": {"read": True}})
+    await db.notifications.update_many({**_notif_scope(user), "read": False}, {"$set": {"read": True}})
     return {"ok": True}
 
 
@@ -911,7 +917,7 @@ async def principal_dashboard(user: dict = Depends(require_roles("principal", "o
         {"$sort": {"late_count": -1}},
         {"$limit": 10},
     ]).to_list(10)
-    u_map = {u["id"]: u for u in await db.users.find({"id": {"$in": [x["_id"] for x in late_raw]}}, {"_id": 0, "id": 1, "name": 1, "department": 1, "designation": 1}).to_list(20)}
+    u_map = {u["id"]: u for u in await db.users.find({"org_id": oid, "id": {"$in": [x["_id"] for x in late_raw]}}, {"_id": 0, "id": 1, "name": 1, "department": 1, "designation": 1}).to_list(20)}
     late_leaders = [{"user_id": x["_id"], "late_count": x["late_count"], **u_map.get(x["_id"], {})} for x in late_raw]
 
     pending_principal = await db.leaves.count_documents({"org_id": oid, "status": "pending_principal"})

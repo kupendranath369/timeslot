@@ -652,6 +652,10 @@ async def _recover_incomplete_punch(oid: str, user_id: str, dedup_key: str) -> O
     return existing
 
 
+class PunchStateConflictError(Exception):
+    """Raised when an atomic CAS update on db.attendance matches 0 documents."""
+
+
 async def _commit_punch_atomically(
     *,
     oid: str,
@@ -662,6 +666,7 @@ async def _commit_punch_atomically(
     audit_doc: dict,
     dedup_key: Optional[str],
     punch_req_doc: Optional[dict],
+    cas_filter: Optional[dict] = None,
 ) -> None:
     """
     Stage 4C.3A Fix 2: Single-Document Atomic Outbox + Deterministic Idempotent Flush.
@@ -685,7 +690,10 @@ async def _commit_punch_atomically(
         await db.attendance.insert_one(doc_to_insert)
     else:
         upd = {**(update_doc or {}), **outbox_fields}
-        await db.attendance.update_one({"id": rec["id"], "org_id": oid}, {"$set": upd})
+        filter_q = {"id": rec["id"], "org_id": oid, **(cas_filter or {})}
+        res = await db.attendance.update_one(filter_q, {"$set": upd})
+        if res.matched_count == 0:
+            raise PunchStateConflictError("Attendance record state changed concurrently")
 
     await _flush_outbox_and_pointer(
         oid=oid,
@@ -805,6 +813,8 @@ async def record_unified_punch(
             sessions = [{"in": rec["punch_in"], "out": rec.get("punch_out"), "method": rec.get("mode", "office")}]
 
         open_session = sessions[-1] if sessions and not sessions[-1].get("out") else None
+        prev_session_count = len(sessions)
+        had_prior_punch_in = bool(rec and rec.get("punch_in"))
         resolved_action = action
         if resolved_action == "auto":
             resolved_action = "out" if open_session else "in"
@@ -854,6 +864,9 @@ async def record_unified_punch(
         risk_flags: list[str] = []
         verification_status = "verified"
 
+        if resolved_action == "in" and method == "selfie" and not (selfie_path and selfie_path.strip()):
+            raise HTTPException(400, "A selfie photo is required for selfie attendance.")
+
         require_geo = resolved_action == "in" or bool(policy.get("geofence_on_checkout", False))
         if require_geo and source in ("mobile", "web", "offline_sync") and method in ("gps", "geofence"):
             if lat is None or lng is None:
@@ -863,14 +876,19 @@ async def record_unified_punch(
             if is_mocked:
                 risk_flags.append("mock_gps_signal")
                 verification_status = "flagged"
+                if policy.get("reject_mock_gps", False):
+                    raise HTTPException(422, "Mock or spoofed GPS location detected. Disable mock locations and try again.")
             max_acc = float(policy.get("max_gps_accuracy_m", 150))
             if accuracy_m is not None and accuracy_m > max_acc:
                 risk_flags.append(f"low_gps_accuracy_{int(accuracy_m)}m")
                 verification_status = "flagged"
+                if policy.get("reject_low_gps_accuracy", False):
+                    raise HTTPException(422, f"GPS accuracy ({int(accuracy_m)} m) exceeds maximum allowed ({int(max_acc)} m). Move to an open area and try again.")
 
         distance_m = None
         workplace = None
-        if require_geo and source in ("mobile", "web", "offline_sync") and method == "geofence" and lat is not None and lng is not None:
+        enforce_geofence = method == "geofence" or (method == "gps" and bool(cfg.get("geofence", True)))
+        if require_geo and source in ("mobile", "web", "offline_sync") and enforce_geofence and lat is not None and lng is not None:
             enforce_assigned = bool(policy.get("enforce_assigned_campus", False))
             allowed_office_ids: set[str] = set()
             if user.get("office_id"):
@@ -1166,6 +1184,15 @@ async def record_unified_punch(
             else None
         )
 
+        cas_filter: Optional[dict] = None
+        if not is_new_record:
+            if resolved_action == "out":
+                cas_filter = {"punch_out": None, "sessions": {"$size": prev_session_count}}
+            elif had_prior_punch_in:
+                cas_filter = {"punch_out": {"$ne": None}, "sessions": {"$size": prev_session_count}}
+            else:
+                cas_filter = {"punch_in": None}
+
         try:
             await _commit_punch_atomically(
                 oid=oid,
@@ -1176,7 +1203,30 @@ async def record_unified_punch(
                 audit_doc=audit_doc,
                 dedup_key=dedup_key,
                 punch_req_doc=punch_req_doc,
+                cas_filter=cas_filter,
             )
+        except PunchStateConflictError:
+            if claimed_selfie_ref_id and selfie_path:
+                from storage import release_internal_file_reference
+                await release_internal_file_reference(db, oid, selfie_path, ref_kind="attendance_selfie", ref_id=claimed_selfie_ref_id)
+            if dedup_key and return_idempotent_on_replay:
+                prev = await db.punch_requests.find_one({"org_id": oid, "request_id": dedup_key}, NO_ID)
+                if prev and prev.get("user_id") == user["id"] and prev.get("record_id"):
+                    existing_rec = await db.attendance.find_one({"id": prev["record_id"], "org_id": oid}, NO_ID)
+                    if existing_rec:
+                        return {
+                            "action": prev.get("action") or resolved_action,
+                            "record": existing_rec,
+                            "shift": existing_rec.get("shift_snapshot") or {},
+                            "distance_m": existing_rec.get("in_distance_m"),
+                            "workplace": existing_rec.get("workplace"),
+                            "verification_status": existing_rec.get("verification_status"),
+                            "risk_flags": existing_rec.get("risk_flags") or [],
+                            "idempotent_replay": True,
+                        }
+            if resolved_action == "out":
+                raise HTTPException(409, "Attendance session was already punched out. Please refresh.")
+            raise HTTPException(409, "Attendance record changed concurrently. Please refresh.")
         except (DuplicateKeyError, PyMongoError) as exc:
             def _record_references_selfie(att_doc: Optional[dict], candidate_path: Optional[str]) -> bool:
                 if not att_doc or not candidate_path:

@@ -480,9 +480,9 @@ async def is_file_referenced_in_collections(
     def _field_match(field: str) -> list[dict[str, Any]]:
         return [{field: {"$in": variants}}, {field: abs_regex}]
 
-    # 1. Attendance (excluding optional expiring IDs for retention purge)
+    # 1. Attendance (excluding optional expiring IDs for retention purge) — strictly org-scoped
     att_or = _field_match("selfie_path") + _field_match("sessions.selfie_path")
-    att_q: dict[str, Any] = {"$or": att_or}
+    att_q: dict[str, Any] = {"org_id": oid, "$or": att_or}
     if exclude_attendance_ids:
         att_q["id"] = {"$nin": list(exclude_attendance_ids)}
     if await db_handle.attendance.find_one(att_q, {"_id": 0, "id": 1}):
@@ -490,51 +490,51 @@ async def is_file_referenced_in_collections(
 
     # 2. Offline attendance
     if await db_handle.offline_attendance.find_one(
-        {"$or": _field_match("selfie_url") + _field_match("evidence_url")},
+        {"org_id": oid, "$or": _field_match("selfie_url") + _field_match("evidence_url")},
         {"_id": 0, "id": 1},
     ):
         return True
 
     # 3. User profile photos & org logos
     if await db_handle.users.find_one(
-        {"$or": _field_match("profile_photo_key") + _field_match("profile_photo_url")},
+        {"org_id": oid, "$or": _field_match("profile_photo_key") + _field_match("profile_photo_url")},
         {"_id": 0, "id": 1},
     ):
         return True
     if await db_handle.organisations.find_one(
-        {"$or": _field_match("logo_key") + _field_match("logo_url")},
+        {"id": oid, "$or": _field_match("logo_key") + _field_match("logo_url")},
         {"_id": 0, "id": 1},
     ):
         return True
 
     # 4. Employee documents & expense claims
     if await db_handle.employee_documents.find_one(
-        {"$or": _field_match("file_path") + _field_match("storage_path") + _field_match("url")},
+        {"org_id": oid, "$or": _field_match("file_path") + _field_match("storage_path") + _field_match("url")},
         {"_id": 0, "id": 1},
     ):
         return True
     if await db_handle.claims.find_one(
-        {"$or": _field_match("receipt_path") + _field_match("receipt_url")},
+        {"org_id": oid, "$or": _field_match("receipt_path") + _field_match("receipt_url")},
         {"_id": 0, "id": 1},
     ):
         return True
 
     # 5. Helpdesk, support, tasks, leaves, announcements, extended requests
     if await db_handle.helpdesk_tickets.find_one(
-        {"$or": _field_match("attachment_url") + _field_match("comments.attachment_url")},
+        {"org_id": oid, "$or": _field_match("attachment_url") + _field_match("comments.attachment_url")},
         {"_id": 0, "id": 1},
     ):
         return True
-    if await db_handle.support_tickets.find_one({"$or": _field_match("attachment_url")}, {"_id": 0, "id": 1}):
+    if await db_handle.support_tickets.find_one({"org_id": oid, "$or": _field_match("attachment_url")}, {"_id": 0, "id": 1}):
         return True
-    if await db_handle.tasks.find_one({"$or": _field_match("attachment_url")}, {"_id": 0, "id": 1}):
+    if await db_handle.tasks.find_one({"org_id": oid, "$or": _field_match("attachment_url")}, {"_id": 0, "id": 1}):
         return True
-    if await db_handle.leaves.find_one({"$or": _field_match("attachment_url")}, {"_id": 0, "id": 1}):
+    if await db_handle.leaves.find_one({"org_id": oid, "$or": _field_match("attachment_url")}, {"_id": 0, "id": 1}):
         return True
-    if await db_handle.announcements.find_one({"$or": _field_match("attachment_url")}, {"_id": 0, "id": 1}):
+    if await db_handle.announcements.find_one({"org_id": oid, "$or": _field_match("attachment_url")}, {"_id": 0, "id": 1}):
         return True
     if await db_handle.extended_requests.find_one(
-        {"$or": _field_match("attachment_url") + _field_match("document_url") + _field_match("details.attachment_url") + _field_match("details.document_url")},
+        {"org_id": oid, "$or": _field_match("attachment_url") + _field_match("document_url") + _field_match("details.attachment_url") + _field_match("details.document_url")},
         {"_id": 0, "id": 1},
     ):
         return True

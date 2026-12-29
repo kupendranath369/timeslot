@@ -271,7 +271,7 @@ async def smart_punch(body: SmartPunchIn, user: dict = Depends(current_user)):
     if body.method == "dynamic_qr":
         if not body.qr_token:
             raise HTTPException(400, "QR token is required for QR attendance")
-        if not _verify_qr_token(oid, body.qr_token):
+        if not verify_qr_payload(body.qr_token, oid):
             raise HTTPException(400, "Invalid or expired QR attendance token")
     return await record_unified_punch(
         oid=oid,

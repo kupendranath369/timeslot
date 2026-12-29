@@ -418,6 +418,7 @@ class GoogleSessionIn(BaseModel):
 
 
 class PunchIn(BaseModel):
+    action: Literal["auto", "in", "out"] = "auto"
     wfh: bool = False
     lat: Optional[float] = None
     lng: Optional[float] = None
@@ -860,7 +861,7 @@ async def dashboard_summary(user: dict = Depends(current_user)):
             db.regularizations.count_documents(q_other),
             db.claims.count_documents(q_other),
         ))
-    latest = await db.payslips.find({"user_id": uid, "published": True}, {"_id": 0, "month_label": 1, "net_pay": 1, "id": 1}).sort("month", -1).limit(1).to_list(1)
+    latest = await db.payslips.find({"org_id": oid, "user_id": uid, "published": True}, {"_id": 0, "month_label": 1, "net_pay": 1, "id": 1}).sort("month", -1).limit(1).to_list(1)
     att_cfg = {**DEFAULT_ATTENDANCE_CONFIG, **((org or {}).get("attendance_config") or {})}
     return {
         "user": public_user(user), "organisation": org, "attendance_config": att_cfg, "server_time": now_utc().isoformat(), "settings": settings, "office": office,
@@ -872,22 +873,12 @@ async def dashboard_summary(user: dict = Depends(current_user)):
 # ---------------------------------------------------------------- attendance
 
 
-_PUNCH_LOCKS: dict[str, asyncio.Lock] = {}
-
-
-def _punch_lock(uid: str) -> asyncio.Lock:
-    lk = _PUNCH_LOCKS.get(uid)
-    if lk is None:
-        lk = asyncio.Lock()
-        _PUNCH_LOCKS[uid] = lk
-    return lk
-
-
 @api.post("/attendance/punch")
 async def punch(body: PunchIn, user: dict = Depends(current_user)):
     """
     Backward-compatible attendance punch endpoint unified onto the authoritative
-    attendance_service.record_unified_punch engine (Stage 4B.1).
+    attendance_service.record_unified_punch engine (Stage 4B.1 / Stage 5F.2A.1).
+    Supports explicit action="in"|"out" while defaulting to "auto" for older clients.
     """
     oid = org_id_of(user)
     _, cfg, _, _ = await get_org_attendance_bundle(oid, user.get("office_id"))
@@ -895,7 +886,7 @@ async def punch(body: PunchIn, user: dict = Depends(current_user)):
     return await record_unified_punch(
         oid=oid,
         user=user,
-        action="auto",
+        action=body.action,
         source=body.source,
         method=method,
         request_id=body.request_id,
