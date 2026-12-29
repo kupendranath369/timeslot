@@ -230,14 +230,10 @@ async def submit_workflow_leave(body: WorkflowLeaveIn, user: dict = Depends(curr
         if diff_min < min_short_min or diff_min > max_short_min:
             max_hrs_lbl = f"{max_short_min // 60} hours" if max_short_min % 60 == 0 else f"{max_short_min} minutes"
             raise HTTPException(400, f"Short leave duration must be between {min_short_min} minutes and {max_hrs_lbl}")
-        # Validate against assigned shift / org working hours (for standard daytime shifts)
-        org_shift = None
-        if user.get("shift_id"):
-            org_shift = await db.shifts.find_one({"org_id": oid, "id": user.get("shift_id")}, NO_ID)
-        if not org_shift:
-            org_shift = await db.shifts.find_one({"org_id": oid, "is_default": True}, NO_ID)
-        if not org_shift:
-            org_shift = await db.settings.find_one({"org_id": oid}, NO_ID)
+        # Validate against resolved 5-tier assigned shift / org working hours (including Saturday shorter hours)
+        from services.attendance_service import merge_shift_policy, resolve_effective_shift
+        raw_shift = await resolve_effective_shift(oid, user, body.from_date)
+        _, org_shift = merge_shift_policy(org_pol or {}, raw_shift, date.fromisoformat(body.from_date))
         shift_start_s = str((org_shift or {}).get("shift_start") or "")
         shift_end_s = str((org_shift or {}).get("shift_end") or "")
         if len(shift_start_s) == 5 and len(shift_end_s) == 5 and ":" in shift_start_s and ":" in shift_end_s:

@@ -677,12 +677,13 @@ async def build_synced_profile(user: dict) -> dict[str, Any]:
     org = await db.organisations.find_one({"id": oid}, NO_ID) if oid else {}
     mgr_id = user.get("manager_id") or user.get("hod_id")
     mgr = await db.users.find_one({"id": mgr_id, "org_id": oid}, {"_id": 0, "id": 1, "name": 1, "designation": 1, "role": 1}) if mgr_id else None
-    shift_doc = await db.shifts.find_one({"org_id": oid, "is_default": True}, NO_ID) if oid else None
-    roster = await db.rosters.find_one({"org_id": oid, "user_id": user["id"]}, NO_ID) if oid else None
-    if roster and roster.get("shift_id"):
-        r_shift = await db.shifts.find_one({"id": roster["shift_id"], "org_id": oid}, NO_ID)
-        if r_shift:
-            shift_doc = r_shift
+    shift_doc = None
+    if oid:
+        from services.attendance_service import get_org_tz, merge_shift_policy, resolve_effective_shift
+        tz = get_org_tz((org or {}).get("timezone"))
+        today_local = now_utc().astimezone(tz).date()
+        raw_shift = await resolve_effective_shift(oid, user, today_local.isoformat())
+        _, shift_doc = merge_shift_policy((org or {}).get("attendance_policy") or {}, raw_shift, today_local)
     return {
         "employee_name": user.get("name"),
         "employee_id": user.get("employee_code"),

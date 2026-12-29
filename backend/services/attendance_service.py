@@ -65,6 +65,7 @@ DEFAULT_EXTENDED_POLICY: dict[str, Any] = {
     "early_departure_grace_min": 15,
     "half_day_hours": 4.5,
     "min_working_hours": 8.0,
+    "short_hours_action": "hr_review",      # hr_review | auto_half_day
     "break_minutes": 60,
     "break_deduction_enabled": False,       # Never deduct unconfigured breaks
     "break_paid": True,                     # Only deduct when break_deduction_enabled=True AND break_paid=False
@@ -77,6 +78,7 @@ DEFAULT_EXTENDED_POLICY: dict[str, Any] = {
     "block_holiday_punch": False,
     "missed_checkout_action": "flag_for_review",  # flag_for_review | auto_close_shift_end | mark_half_day
     "missed_checkout_grace_minutes": 120,  # Legacy default for existing orgs; new orgs (policy_version>=2) default to 60
+    "shift_change_email_notifications": False,
     "policy_version": 1,
     "correction_window_days": 7,
     "require_offline_approval": True,
@@ -201,10 +203,11 @@ def is_weekly_off_date(d: date, policy: Optional[dict] = None) -> bool:
     if day_key == "sat":
         sat_rule = str(pol.get("saturday_rule") or "").strip().lower()
         sat_nth = ((d.day - 1) // 7) + 1  # 1..5
+        # Saturday-specific rules strictly take precedence over generic working_days
         if sat_rule == "all_working":
             return False
         if sat_rule == "all_off":
-            return "sat" not in working
+            return True
         if sat_rule == "alternate_even_off":
             return sat_nth in (2, 4)
         if sat_rule == "alternate_odd_off":
@@ -222,6 +225,147 @@ def is_weekly_off_date(d: date, policy: Optional[dict] = None) -> bool:
     if weekly_off:
         return day_key in weekly_off
     return d.weekday() >= 5
+
+
+def merge_shift_policy(
+    org_policy: dict[str, Any],
+    shift: Optional[dict[str, Any]],
+    target_date: Optional[date] = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """
+    Merge per-shift configurable policy overrides onto org_policy.
+    If target_date is a working Saturday and the shift defines shorter Saturday hours
+    or Saturday thresholds, apply them to the returned (effective_policy, effective_shift).
+    """
+    eff_pol = dict(org_policy or DEFAULT_EXTENDED_POLICY)
+    eff_shift = dict(shift or {})
+    if not eff_shift:
+        return eff_pol, eff_shift
+
+    override_keys = (
+        "working_days",
+        "weekly_holidays",
+        "saturday_rule",
+        "working_saturdays",
+        "off_saturdays",
+        "grace_minutes",
+        "early_departure_grace_min",
+        "break_minutes",
+        "break_paid",
+        "break_deduction_enabled",
+        "min_hours_for_break_deduction",
+        "min_working_hours",
+        "half_day_hours",
+        "short_hours_action",
+        "overtime_after_hours",
+        "missed_checkout_grace_minutes",
+        "missed_checkout_action",
+    )
+    for k in override_keys:
+        val = eff_shift.get(k)
+        if val is not None:
+            if k in ("working_saturdays", "off_saturdays") and not val and eff_shift.get("saturday_rule") != "custom":
+                continue
+            eff_pol[k] = val
+
+    # Apply Saturday shorter working hours & thresholds if target_date is a working Saturday
+    if target_date is not None and target_date.weekday() == 5 and not is_weekly_off_date(target_date, eff_pol):
+        sat_start = eff_shift.get("saturday_shift_start")
+        sat_end = eff_shift.get("saturday_shift_end")
+        if sat_start and sat_end:
+            eff_shift["shift_start"] = sat_start
+            eff_shift["shift_end"] = sat_end
+            sh, sm = (int(x) for x in sat_start.split(":"))
+            eh, em = (int(x) for x in sat_end.split(":"))
+            eff_shift["is_overnight"] = (eh * 60 + em) < (sh * 60 + sm)
+            eff_shift["is_saturday_short_shift"] = True
+        if eff_shift.get("saturday_min_working_hours") is not None:
+            eff_pol["min_working_hours"] = float(eff_shift["saturday_min_working_hours"])
+        if eff_shift.get("saturday_half_day_hours") is not None:
+            eff_pol["half_day_hours"] = float(eff_shift["saturday_half_day_hours"])
+
+    return eff_pol, eff_shift
+
+
+def classify_attendance_hours(
+    *,
+    work_h: float,
+    policy: dict[str, Any],
+    base_status: str = "present",
+    has_half_day_leave: bool = False,
+    has_short_leave: bool = False,
+) -> dict[str, Any]:
+    """
+    Stage 5F.2E.3B Approved Attendance Classification:
+    - Worked >= min_working_hours: full_day
+    - half_day_hours <= worked < min_working_hours:
+        default short_hours_action='hr_review' -> short_hours_review (hr_review_required=True)
+        optional short_hours_action='auto_half_day' -> half_day
+    - 0 < worked < half_day_hours:
+        insufficient_hours_review (hr_review_required=True); NEVER auto-absent or auto-deduct salary.
+    Preserves approved half_day_leave and short_leave exceptions.
+    """
+    if has_half_day_leave:
+        return {
+            "status": "half_day",
+            "classification": "half_day_leave",
+            "hr_review_required": False,
+            "risk_flags": [],
+        }
+    if has_short_leave:
+        return {
+            "status": base_status,
+            "classification": "short_leave",
+            "hr_review_required": False,
+            "risk_flags": [],
+        }
+
+    min_h = float(policy.get("min_working_hours", 8.0))
+    half_h = float(policy.get("half_day_hours", 4.5))
+    short_action = str(policy.get("short_hours_action") or "hr_review").strip().lower()
+
+    if base_status not in ("present", "late", "wfh", "on_duty"):
+        return {
+            "status": base_status,
+            "classification": base_status,
+            "hr_review_required": False,
+            "risk_flags": [],
+        }
+
+    if work_h >= min_h:
+        return {
+            "status": base_status,
+            "classification": "full_day",
+            "hr_review_required": False,
+            "risk_flags": [],
+        }
+    if work_h >= half_h:
+        if short_action == "auto_half_day":
+            return {
+                "status": "half_day",
+                "classification": "half_day",
+                "hr_review_required": False,
+                "risk_flags": [],
+            }
+        return {
+            "status": base_status,
+            "classification": "short_hours_review",
+            "hr_review_required": True,
+            "risk_flags": ["short_working_hours"],
+        }
+    if work_h > 0:
+        return {
+            "status": base_status,
+            "classification": "insufficient_hours_review",
+            "hr_review_required": True,
+            "risk_flags": ["insufficient_working_hours"],
+        }
+    return {
+        "status": base_status,
+        "classification": "insufficient_hours_review",
+        "hr_review_required": True,
+        "risk_flags": ["insufficient_working_hours"],
+    }
 
 
 def count_working_days(start: date, end: date, policy: Optional[dict] = None, hol_map: Optional[dict] = None) -> float:
@@ -307,12 +451,12 @@ async def _get_org_shifts_cached(oid: str) -> tuple[dict[str, dict], Optional[di
     if cached and (now_m - cached[0]) < _CACHE_TTL_SEC:
         return cached[1]
     shifts_list, legacy_org, legacy_def = await asyncio.gather(
-        db.shifts.find({"org_id": oid}, NO_ID).to_list(100),
+        db.shifts.find({"org_id": oid}, NO_ID).to_list(1000),
         db.settings.find_one({"id": f"shift:{oid}"}, NO_ID),
         db.settings.find_one({"id": "shift"}, NO_ID),
     )
     by_id = {s["id"]: s for s in shifts_list if s.get("id")}
-    default_s = next((s for s in shifts_list if s.get("is_default")), None)
+    default_s = next((s for s in shifts_list if s.get("is_default") and s.get("active") is not False), None)
     legacy = legacy_org or legacy_def
     val = (by_id, default_s, legacy)
     _ORG_SHIFTS_CACHE[oid] = (now_m, val)
@@ -325,12 +469,13 @@ async def _lookup_holiday(oid: str, office_id: Optional[str], biz_date: str) -> 
     if cached and (now_m - cached[0]) < _CACHE_TTL_SEC:
         hols = cached[1]
     else:
-        hols = await db.holidays.find({"org_id": oid}, NO_ID).to_list(200)
+        hols = await db.holidays.find({"org_id": oid}, NO_ID).to_list(500)
         _ORG_HOLIDAYS_CACHE[oid] = (now_m, hols)
     for h in hols:
         if h.get("date") == biz_date:
+            h_oids = h.get("office_ids") or []
             h_off = h.get("office_id")
-            if not h_off or h_off == office_id:
+            if (not h_oids and not h_off) or (office_id and (office_id in h_oids or office_id == h_off)):
                 return h.get("name")
     return None
 
@@ -379,72 +524,20 @@ def enforce_attendance_channel(
 
 async def resolve_effective_shift(oid: str, user: dict, target_date: str) -> dict:
     """
-    Resolve effective shift for a user on target_date (YYYY-MM-DD) using cached shifts
-    and a single combined roster lookup:
-    1. Active employee-specific roster assignment
-    2. Active department-wise roster assignment
-    3. User's assigned shift_id
-    4. Org default shift
-    5. Legacy org shift setting or General Shift
+    Resolve effective shift for a user on target_date (YYYY-MM-DD) using the strict 5-tier priority:
+    1. Approved temporary shift override (scope='override')
+    2. Individual employee assignment (scope='employee', fallback user.shift_id)
+    3. Designation-based assignment (scope='designation')
+    4. Department-based assignment (scope='department', canonical department_id + name fallback)
+    5. Institution default shift (shifts.is_default=True -> legacy settings -> General Shift)
     """
-    dept = user.get("department")
-    roster_or: list[dict[str, Any]] = [{"scope": "employee", "user_id": user["id"]}]
-    if dept:
-        roster_or.append({"scope": "department", "department": dept})
-
-    (shifts_by_id, default_s, legacy), rosters = await asyncio.gather(
-        _get_org_shifts_cached(oid),
-        db.rosters.find(
-            {
-                "org_id": oid,
-                "effective_from": {"$lte": target_date},
-                "$and": [
-                    {"$or": roster_or},
-                    {"$or": [{"effective_to": None}, {"effective_to": ""}, {"effective_to": {"$gte": target_date}}]},
-                ],
-            },
-            NO_ID,
-        ).sort("effective_from", -1).to_list(10),
-    )
-
-    emp_r = next((r for r in rosters if r.get("scope") == "employee" and r.get("shift_id")), None)
-    if emp_r and emp_r["shift_id"] in shifts_by_id:
-        return shifts_by_id[emp_r["shift_id"]]
-
-    dept_r = next((r for r in rosters if r.get("scope") == "department" and r.get("shift_id")), None)
-    if dept_r and dept_r["shift_id"] in shifts_by_id:
-        return shifts_by_id[dept_r["shift_id"]]
-
-    if user.get("shift_id") and user["shift_id"] in shifts_by_id:
-        return shifts_by_id[user["shift_id"]]
-
-    if default_s:
-        return default_s
-
-    if legacy:
-        return {
-            "id": legacy.get("id", "general"),
-            "name": legacy.get("name", "General Shift"),
-            "template_type": legacy.get("template_type", "general"),
-            "shift_start": legacy.get("shift_start", "09:30"),
-            "shift_end": legacy.get("shift_end", "18:30"),
-            "grace_minutes": int(legacy.get("grace_minutes", 15)),
-            "break_minutes": int(legacy.get("break_minutes", 60)),
-        }
-
-    return {
-        "id": "general",
-        "name": "General Shift",
-        "template_type": "general",
-        "shift_start": "09:30",
-        "shift_end": "18:30",
-        "grace_minutes": 15,
-        "break_minutes": 60,
-    }
+    from services.shift_service import resolve_effective_shift_detailed
+    shift, _ = await resolve_effective_shift_detailed(oid, user, target_date)
+    return shift
 
 
 def compute_shift_window_tz(local_dt: datetime, shift: dict) -> dict:
-    """Timezone-aware shift window computation supporting overnight shifts."""
+    """Timezone-aware shift window computation supporting overnight shifts and <02:00 AM start times."""
     sh, sm = (int(x) for x in shift.get("shift_start", "09:30").split(":"))
     eh, em = (int(x) for x in shift.get("shift_end", "18:30").split(":"))
     start_min = sh * 60 + sm
@@ -453,9 +546,20 @@ def compute_shift_window_tz(local_dt: datetime, shift: dict) -> dict:
     cur_min = local_dt.hour * 60 + local_dt.minute
     tz = local_dt.tzinfo or IST
 
-    if is_overnight and cur_min < start_min - 120:
-        biz_date = local_dt.date() - timedelta(days=1)
+    if is_overnight:
+        # Overnight shift (e.g., 22:00->06:00 or 01:00->00:30):
+        # Early-morning punches up to 4 hours after shift_end (or prior to start_min - 120 when start_min >= 120)
+        # belong to yesterday's business date.
+        cutoff_min = max(end_min + 240, start_min - 120) if start_min >= 120 else (end_min + 240)
+        if start_min >= 120:
+            belongs_to_prev = cur_min < min(start_min - 120, 1440) and cur_min <= min(end_min + 360, start_min - 120)
+            if not belongs_to_prev and cur_min < start_min - 120:
+                belongs_to_prev = True
+        else:
+            belongs_to_prev = cur_min <= end_min + 240 and cur_min < start_min
+        biz_date = (local_dt.date() - timedelta(days=1)) if belongs_to_prev else local_dt.date()
     else:
+        # Non-overnight shift (including early-morning shifts starting before 02:00 AM like 00:30->08:30)
         biz_date = local_dt.date()
 
     shift_start_dt = datetime(biz_date.year, biz_date.month, biz_date.day, sh, sm, tzinfo=tz)
@@ -473,9 +577,12 @@ def _compute_metrics(sessions: list[dict], policy: dict, shift: Optional[dict] =
     """
     Compute (net_work_hours, recorded_break_hours, overtime_hours, gross_hours, deducted_break_hours).
 
-    Stage 4B.2 Rule: NEVER deduct unconfigured breaks!
-    Only deduct break_minutes when `break_deduction_enabled` is explicitly True
-    AND `break_paid` is False AND gross_hours >= `min_hours_for_break_deduction`.
+    Stage 4B.2 + 5F.2E.3B Rules:
+    - NEVER deduct unconfigured breaks.
+    - Only deduct break_minutes when `break_deduction_enabled` is explicitly True
+      AND `break_paid` is False AND gross_hours >= `min_hours_for_break_deduction`.
+    - Prevent double break deduction in multi-session mode: inter-session gaps (`break_h`)
+      are already excluded from `gross_h`, so only deduct `max(0.0, cfg_break_h - break_h)`.
     """
     work_sec = 0.0
     break_sec = 0.0
@@ -499,7 +606,8 @@ def _compute_metrics(sessions: list[dict], policy: dict, shift: Optional[dict] =
         min_h = float(policy.get("min_hours_for_break_deduction", 6.0))
         if gross_h >= min_h:
             cfg_break_min = int((shift or {}).get("break_minutes", policy.get("break_minutes", 60)))
-            deducted_break_h = round(max(0.0, cfg_break_min / 60.0), 2)
+            cfg_break_h = max(0.0, cfg_break_min / 60.0)
+            deducted_break_h = round(max(0.0, cfg_break_h - break_h), 2)
 
     net_work_h = round(max(0.0, gross_h - deducted_break_h), 2)
     ot_after = float(policy.get("overtime_after_hours", 9.0))
@@ -839,8 +947,16 @@ async def record_unified_punch(
             _get_org_campuses(oid, policy_ver),
             _lookup_holiday(oid, user.get("office_id"), local_date_str),
         )
+        # Merge per-shift policy (including Saturday shorter hours if applicable) before computing window
+        policy, shift = merge_shift_policy(policy, shift, local_now.date())
         win = compute_shift_window_tz(local_now, shift)
         biz_date = win["business_date"]
+        # Overnight early-morning punch belongs to yesterday's business date: re-resolve shift for biz_date
+        if biz_date != local_date_str:
+            prev_shift = await resolve_effective_shift(oid, user, biz_date)
+            policy, shift = merge_shift_policy(policy, prev_shift, date.fromisoformat(biz_date))
+            win = compute_shift_window_tz(local_now, shift)
+            biz_date = win["business_date"]
 
         # Parallelised user-scoped attendance + approved-leave lookup
         if event_time and biz_date != server_now.astimezone(tz).date().isoformat():
@@ -1057,7 +1173,10 @@ async def record_unified_punch(
             "grace_minutes": int(shift.get("grace_minutes", policy.get("grace_minutes", 15))),
             "break_minutes": int(shift.get("break_minutes", policy.get("break_minutes", 60))),
             "is_overnight": win["is_overnight"],
+            "is_saturday_short_shift": bool(shift.get("is_saturday_short_shift", False)),
             "timezone": policy.get("timezone", "Asia/Kolkata"),
+            "missed_checkout_grace_minutes": int(policy.get("missed_checkout_grace_minutes", LEGACY_DEFAULT_MISSED_CHECKOUT_GRACE_MINUTES)),
+            "missed_checkout_action": str(policy.get("missed_checkout_action") or "flag_for_review"),
         }
 
         claimed_selfie_ref_id: Optional[str] = None
@@ -1139,29 +1258,39 @@ async def record_unified_punch(
                     "policy_snapshot": {
                         "min_working_hours": float(policy.get("min_working_hours", 8.0)),
                         "half_day_hours": float(policy.get("half_day_hours", 4.5)),
+                        "short_hours_action": str(policy.get("short_hours_action") or "hr_review"),
                         "overtime_after_hours": float(policy.get("overtime_after_hours", 9.0)),
                         "early_departure_grace_min": int(policy.get("early_departure_grace_min", 15)),
                         "break_deduction_enabled": bool(policy.get("break_deduction_enabled", False)),
                         "break_paid": bool(policy.get("break_paid", True)),
                         "min_hours_for_break_deduction": float(policy.get("min_hours_for_break_deduction", 6.0)),
                         "break_minutes": int(shift_snapshot["break_minutes"]),
+                        "missed_checkout_grace_minutes": int(policy.get("missed_checkout_grace_minutes", LEGACY_DEFAULT_MISSED_CHECKOUT_GRACE_MINUTES)),
+                        "missed_checkout_action": str(policy.get("missed_checkout_action") or "flag_for_review"),
                     },
                     "last_punch_at": server_now.isoformat(),
                 }
                 is_new_record = True
                 update_doc = None
             else:
+                # Stage 5F.2E.3B: Preserve first punch-in, original is_late, original arrival status,
+                # and locked shift_snapshot/policy_snapshot on subsequent same-day sessions.
                 new_punch_in = rec.get("punch_in") or effective_utc.isoformat()
                 if rec.get("punch_in") and effective_utc < datetime.fromisoformat(rec["punch_in"].replace("Z", "+00:00")):
                     new_punch_in = effective_utc.isoformat()
+                locked_shift = rec.get("shift_snapshot") or shift_snapshot
+                locked_policy = rec.get("policy_snapshot") or policy
+                work_h, break_h, ot_h, gross_h, ded_break_h = _compute_metrics(sessions, locked_policy, locked_shift)
+                preserved_is_late = bool(rec.get("is_late")) if had_prior_punch_in else is_late
+                preserved_status = rec.get("status", status) if had_prior_punch_in else status
                 update_doc = {
                     "punch_in": new_punch_in,
                     "sessions": sessions,
                     "punch_out": None,
                     "mode": "wfh" if method == "wfh" else ("on_duty" if method == "on_duty" else "office"),
                     "method": method,
-                    "status": status,
-                    "is_late": is_late,
+                    "status": preserved_status,
+                    "is_late": preserved_is_late,
                     "has_half_day_leave": leave_info["half_day"],
                     "has_short_leave": leave_info["short_leave"],
                     "leave_id": leave_info["leave_id"],
@@ -1169,14 +1298,14 @@ async def record_unified_punch(
                     "holiday_name": holiday_name,
                     "is_weekly_off_work": is_weekly_off_work,
                     "source": source,
-                    "verification_status": verification_status,
+                    "verification_status": verification_status if verification_status != "verified" else rec.get("verification_status", "verified"),
                     "risk_flags": list(set((rec.get("risk_flags") or []) + risk_flags)),
                     "hours": work_h,
                     "gross_hours": gross_h,
                     "break_hours": break_h,
                     "deducted_break_hours": ded_break_h,
                     "overtime_hours": ot_h,
-                    "shift_snapshot": shift_snapshot,
+                    "shift_snapshot": locked_shift,
                     "last_punch_at": server_now.isoformat(),
                 }
                 is_new_record = False
@@ -1207,12 +1336,18 @@ async def record_unified_punch(
             hist_win = compute_shift_window_tz(in_dt.astimezone(tz), hist_shift)
             exempt_early = bool(rec.get("has_half_day_leave") or rec.get("has_short_leave"))
             early_dep = (not exempt_early) and (out_dt.astimezone(tz) < (hist_win["shift_end_dt"] - timedelta(minutes=early_grace)))
-            half_day_h = float(hist_policy.get("half_day_hours", 4.5))
-            new_status = rec.get("status", "present")
-            if rec.get("has_half_day_leave"):
-                new_status = "half_day"
-            elif work_h > 0 and work_h < half_day_h and new_status in ("present", "late") and not rec.get("has_short_leave"):
-                new_status = "half_day"
+            cls_res = classify_attendance_hours(
+                work_h=work_h,
+                policy=hist_policy,
+                base_status=rec.get("status", "present"),
+                has_half_day_leave=bool(rec.get("has_half_day_leave")),
+                has_short_leave=bool(rec.get("has_short_leave")),
+            )
+            new_status = cls_res["status"]
+            combined_flags = list(set((rec.get("risk_flags") or []) + risk_flags + cls_res["risk_flags"]))
+            next_verif = verification_status if verification_status != "verified" else rec.get("verification_status", "verified")
+            if cls_res["hr_review_required"] and next_verif == "verified":
+                next_verif = "needs_hr_review"
 
             update_doc = {
                 "punch_in": min(rec["punch_in"], in_dt.isoformat()),
@@ -1227,10 +1362,12 @@ async def record_unified_punch(
                 "overtime_hours": ot_h,
                 "early_departure": early_dep,
                 "status": new_status,
+                "attendance_classification": cls_res["classification"],
+                "hr_review_required": cls_res["hr_review_required"],
                 "checkout_source": source,
                 "auto_closed": False,
-                "verification_status": verification_status if verification_status != "verified" else rec.get("verification_status", "verified"),
-                "risk_flags": list(set((rec.get("risk_flags") or []) + risk_flags)),
+                "verification_status": next_verif,
+                "risk_flags": combined_flags,
                 "last_punch_at": server_now.isoformat(),
             }
             is_new_record = False
@@ -1904,7 +2041,17 @@ async def process_missed_checkouts(
             )
 
             tz = get_org_tz(pol.get("timezone"))
-            grace_min = int(pol.get("missed_checkout_grace_minutes", LEGACY_DEFAULT_MISSED_CHECKOUT_GRACE_MINUTES))
+            rec_pol_snap = rec.get("policy_snapshot") or {}
+            rec_shift_snap = rec.get("shift_snapshot") or {}
+            grace_min = int(
+                rec_pol_snap.get("missed_checkout_grace_minutes")
+                if rec_pol_snap.get("missed_checkout_grace_minutes") is not None
+                else (
+                    rec_shift_snap.get("missed_checkout_grace_minutes")
+                    if rec_shift_snap.get("missed_checkout_grace_minutes") is not None
+                    else pol.get("missed_checkout_grace_minutes", LEGACY_DEFAULT_MISSED_CHECKOUT_GRACE_MINUTES)
+                )
+            )
             cutoff_utc, shift_meta = _compute_missed_checkout_cutoff_utc(rec, pol, tz, grace_min)
             if cutoff_utc is None:
                 continue
@@ -1921,7 +2068,12 @@ async def process_missed_checkouts(
                 summary["awaiting_grace_expiry"] += 1
                 continue
 
-            action = str(pol.get("missed_checkout_action") or "flag_for_review").strip().lower()
+            action = str(
+                rec_pol_snap.get("missed_checkout_action")
+                or rec_shift_snap.get("missed_checkout_action")
+                or pol.get("missed_checkout_action")
+                or "flag_for_review"
+            ).strip().lower()
             if action not in ("flag_for_review", "auto_close_shift_end", "mark_half_day"):
                 action = "flag_for_review"
 

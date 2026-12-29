@@ -184,16 +184,13 @@ async def _org_config(oid: str) -> tuple[dict, dict, dict]:
 
 
 async def _shift_for(user: dict) -> dict:
+    from services.attendance_service import get_org_attendance_bundle, get_org_tz, merge_shift_policy, resolve_effective_shift
     oid = org_id_of(user)
-    if user.get("shift_id"):
-        s = await db.shifts.find_one({"org_id": oid, "id": user["shift_id"]}, NO_ID)
-        if s:
-            return s
-    s = await db.shifts.find_one({"org_id": oid, "is_default": True}, NO_ID)
-    if s:
-        return s
-    legacy = await db.settings.find_one({"id": f"shift:{oid}"}, NO_ID) or await db.settings.find_one({"id": "shift"}, NO_ID)
-    return legacy or {"name": "General Shift", "shift_start": "09:30", "shift_end": "18:30", "grace_minutes": 15, "break_minutes": 60}
+    _, _, _, pol = await get_org_attendance_bundle(oid)
+    today_local = now_utc().astimezone(get_org_tz(pol.get("timezone"))).date()
+    raw_shift = await resolve_effective_shift(oid, user, today_local.isoformat())
+    _, eff_shift = merge_shift_policy(pol, raw_shift, today_local)
+    return eff_shift
 
 
 def _compute_sessions_metrics(sessions: list[dict], policy: dict) -> tuple[float, float, float]:

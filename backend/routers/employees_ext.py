@@ -322,11 +322,10 @@ async def get_my_profile(user: dict = Depends(current_user)):
     else:
         org = await db.organisations.find_one({"id": org_id_of(user)}, {"_id": 0, "id": 1, "name": 1, "category": 1, "timezone": 1})
         branch = await db.offices.find_one(org_filter(user, {"id": user.get("branch_id") or user.get("office_id")}), NO_ID)
-        shift = None
-        if user.get("shift_id"):
-            shift = await db.shifts.find_one(org_filter(user, {"id": user["shift_id"]}), NO_ID)
-        if not shift:
-            shift = await db.shifts.find_one(org_filter(user, {"is_default": True}), NO_ID)
+        from services.attendance_service import get_org_tz, resolve_effective_shift
+        tz = get_org_tz((org or {}).get("timezone"))
+        today_local = now_utc().astimezone(tz).date().isoformat()
+        shift = await resolve_effective_shift(org_id_of(user), user, today_local)
         docs = await db.employee_documents.find(org_filter(user, {"user_id": user["id"]}), NO_ID).sort("created_at", -1).to_list(100)
         pending_reqs = (
             await db.profile_change_requests.find(

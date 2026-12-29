@@ -430,25 +430,20 @@ async def delete_department(did: str, user: dict = Depends(require_org_admin()))
 
 @router.get("/org-admin/shifts")
 async def list_shifts(user: dict = Depends(current_user)):
-    return await db.shifts.find(org_filter(user), NO_ID).sort("name", 1).to_list(100)
+    from services.shift_service import list_shifts_with_counts
+    return await list_shifts_with_counts(org_id_of(user), include_inactive=True, include_counts=True)
 
 
 @router.post("/org-admin/shifts")
-async def create_shift(body: ShiftIn, user: dict = Depends(require_org_admin())):
-    oid = org_id_of(user)
-    if body.is_default:
-        await db.shifts.update_many({"org_id": oid}, {"$set": {"is_default": False}})
-    doc = {"id": new_id(), "org_id": oid, **body.model_dump(), "created_at": now_utc().isoformat()}
-    await db.shifts.insert_one(dict(doc))
-    return {k: v for k, v in doc.items() if k != "_id"}
+async def create_shift(body: ShiftIn, user: dict = Depends(require_roles("org_admin", "hr_admin"))):
+    from services.shift_service import create_shift as canonical_create_shift
+    return await canonical_create_shift(org_id_of(user), user["id"], body.model_dump())
 
 
 @router.delete("/org-admin/shifts/{sid}")
-async def delete_shift(sid: str, user: dict = Depends(require_org_admin())):
-    res = await db.shifts.delete_one(org_filter(user, {"id": sid}))
-    if not res.deleted_count:
-        raise HTTPException(404, "Shift not found")
-    return {"ok": True}
+async def delete_shift(sid: str, user: dict = Depends(require_roles("org_admin", "hr_admin"))):
+    from services.shift_service import delete_shift_safe
+    return await delete_shift_safe(org_id_of(user), sid, user["id"])
 
 
 @router.get("/org-admin/invites")

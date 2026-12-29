@@ -203,14 +203,31 @@ INDEXES: dict[str, list[IndexModel]] = {
         IndexModel([("org_id", ASCENDING), ("entity_type", ASCENDING), ("entity_id", ASCENDING)], name="org_entity_lookup"),
     ],
     "rosters": [
+        IndexModel([("org_id", ASCENDING), ("id", ASCENDING)], name="org_roster_id", unique=True, sparse=True),
         IndexModel([("org_id", ASCENDING), ("scope", ASCENDING), ("user_id", ASCENDING), ("effective_from", DESCENDING)], name="org_scope_user_eff"),
+        IndexModel([("org_id", ASCENDING), ("scope", ASCENDING), ("user_id", ASCENDING), ("status", ASCENDING), ("effective_from", DESCENDING)], name="org_scope_user_status_eff"),
+        IndexModel([("org_id", ASCENDING), ("scope", ASCENDING), ("designation_key", ASCENDING), ("status", ASCENDING), ("effective_from", DESCENDING)], name="org_scope_desig_status_eff"),
+        IndexModel([("org_id", ASCENDING), ("scope", ASCENDING), ("department_id", ASCENDING), ("status", ASCENDING), ("effective_from", DESCENDING)], name="org_scope_dept_status_eff"),
+        IndexModel([("org_id", ASCENDING), ("shift_id", ASCENDING), ("status", ASCENDING)], name="org_shift_status"),
         IndexModel([("org_id", ASCENDING), ("scope", ASCENDING), ("effective_from", DESCENDING)], name="org_scope_eff"),
+    ],
+    "roster_locks": [
+        IndexModel([("expires_at", ASCENDING)], name="roster_locks_ttl", expireAfterSeconds=0),
+    ],
+    "shift_history": [
+        IndexModel([("org_id", ASCENDING), ("shift_id", ASCENDING), ("at", DESCENDING)], name="org_shift_hist_at"),
+        IndexModel([("org_id", ASCENDING), ("at", DESCENDING)], name="org_shift_hist_recent"),
     ],
     "policy_history": [IndexModel([("org_id", ASCENDING), ("at", DESCENDING)], name="org_at_desc")],
     "designations": [IndexModel([("org_id", ASCENDING), ("name", ASCENDING)], name="org_name")],
     "departments": [IndexModel([("org_id", ASCENDING), ("name", ASCENDING)], name="org_name")],
     "offices": [IndexModel([("org_id", ASCENDING), ("id", ASCENDING)], name="org_office_id")],
-    "shifts": [IndexModel([("org_id", ASCENDING), ("name", ASCENDING)], name="org_name")],
+    "shifts": [
+        IndexModel([("org_id", ASCENDING), ("id", ASCENDING)], name="org_shift_id", unique=True, sparse=True),
+        IndexModel([("org_id", ASCENDING), ("active", ASCENDING), ("is_default", ASCENDING)], name="org_active_default"),
+        IndexModel([("org_id", ASCENDING), ("name", ASCENDING)], name="org_name"),
+        IndexModel([("org_id", ASCENDING), ("name_lower", ASCENDING), ("active", ASCENDING)], name="org_name_lower_active"),
+    ],
     "settings": [IndexModel([("org_id", ASCENDING), ("id", ASCENDING)], name="org_setting_id")],
     "files": [IndexModel([("storage_path", ASCENDING)], name="storage_path", unique=True), IndexModel([("org_id", ASCENDING), ("owner_id", ASCENDING)], name="org_owner")],
     "privacy_purge_locks": [IndexModel([("expires_at", ASCENDING)], name="expires_at")],
@@ -461,11 +478,18 @@ async def user_names(ids: list[str], org_id: Optional[str] = None) -> dict:
 
 
 async def holiday_map(office_id: Optional[str], org_id: Optional[str] = None) -> dict:
-    q: dict = {"$or": [{"office_ids": []}, {"office_ids": office_id}]}
+    """Campus-aware holiday lookup supporting both office_ids (array) and office_id (scalar)."""
+    q: dict = {}
     if org_id:
         q["org_id"] = org_id
     docs = await db.holidays.find(q, NO_ID).to_list(500)
-    return {d["date"]: d["name"] for d in docs}
+    out: dict[str, str] = {}
+    for d in docs:
+        h_oids = d.get("office_ids") or []
+        h_oid = d.get("office_id")
+        if (not h_oids and not h_oid) or (office_id and (office_id in h_oids or office_id == h_oid)):
+            out[d["date"]] = d["name"]
+    return out
 
 
 # ---------------------------------------------------------------- models
@@ -1979,6 +2003,9 @@ async def put_shift(body: ShiftUpdate, user: dict = Depends(require_roles("hr_ad
         {"$set": {**body.model_dump(), "is_overnight": is_overnight, "id": f"shift:{oid}", "org_id": oid}},
         upsert=True,
     )
+    from services.attendance_service import invalidate_org_cache
+    invalidate_org_cache(oid)
+    await record_audit(oid, user["id"], "update_legacy_shift", "shift", f"shift:{oid}", after=body.model_dump())
     return await get_settings(oid)
 
 
