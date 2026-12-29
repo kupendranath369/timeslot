@@ -672,6 +672,92 @@ class TestStage5F2E3BShiftManagement(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(sched30["days"]), 30)
         print(f"\n[PERF] 25 concurrent punches: {punch_ms:.1f} ms ({punch_ms/25:.1f} ms/punch) | 30-day batched schedule: {sched_ms:.1f} ms")
 
+    async def test_07_payroll_safeguard_override_audit_and_preview_parity(self):
+        # 1) Verify preview calculation matches actual attendance punch calculation identically
+        s_par = await sh_svc.create_shift(self.oid_a, self.hr_a["id"], {
+            "name": "Parity Check Shift",
+            "shift_start": "09:00",
+            "shift_end": "17:30",
+            "grace_minutes": 15,
+            "early_departure_grace_min": 15,
+            "break_minutes": 30,
+            "break_paid": True,
+            "min_working_hours": 8.0,
+            "half_day_hours": 4.5,
+            "short_hours_action": "hr_review",
+            "is_default": True,
+        })
+        tz = att_svc.get_org_tz("Asia/Kolkata")
+        prev = await sh_svc.preview_attendance_calculation(
+            self.oid_a, target_date="2026-12-23", punch_in_hhmm="09:20", punch_out_hhmm="16:20", shift_id=s_par["id"]
+        )
+        await att_svc.record_unified_punch(oid=self.oid_a, user=self.emp_a1, action="in", source="web", method="wfh", event_time=datetime(2026, 12, 23, 9, 20, tzinfo=tz), request_id="par-in")
+        act = await att_svc.record_unified_punch(oid=self.oid_a, user=self.emp_a1, action="out", source="web", method="wfh", event_time=datetime(2026, 12, 23, 16, 20, tzinfo=tz), request_id="par-out")
+        rec = act["record"]
+        self.assertEqual(prev["gross_hours"], rec["gross_hours"])
+        self.assertEqual(prev["net_work_hours"], rec["hours"])
+        self.assertEqual(prev["deducted_break_hours"], rec["deducted_break_hours"])
+        self.assertEqual(prev["is_late"], rec["is_late"])
+        self.assertEqual(prev["early_departure"], rec["early_departure"])
+        self.assertEqual(prev["attendance_classification"], rec["attendance_classification"])
+        self.assertEqual(prev["hr_review_required"], rec["hr_review_required"])
+        self.assertEqual(prev["late_minutes"], 20)
+        self.assertEqual(prev["early_departure_minutes"], 70)
+
+        # 2) Payroll publication safeguard: blocked when hr_review_required attendance exists
+        stat_cfg = {}
+        stat_hash = hr_router._statutory_config_hash(stat_cfg)
+        await self.tdb.organisations.update_one(
+            {"id": self.oid_a},
+            {"$set": {"payroll_statutory_config": {"statutory_validated": True, "validated_config_version": "v1", "validated_config_version_hash": stat_hash}}},
+        )
+        run_id = "pr-run-2026-12"
+        await self.tdb.payroll_runs.insert_one({
+            "id": run_id,
+            "org_id": self.oid_a,
+            "month": "2026-12",
+            "status": "approved",
+            "published": False,
+            "locked": False,
+        })
+
+        # Employees and HODs CANNOT publish or override payroll (403)
+        pub_guard = core.require_roles("org_admin", "hr_admin")
+        with self.assertRaises(HTTPException) as ctx_emp:
+            await pub_guard(user=self.emp_a1)
+        self.assertEqual(ctx_emp.exception.status_code, 403)
+        with self.assertRaises(HTTPException) as ctx_hod:
+            await pub_guard(user=self.hod_a)
+        self.assertEqual(ctx_hod.exception.status_code, 403)
+
+        # HR Admin blocked (409) without explicit acknowledgement
+        with self.assertRaises(HTTPException) as ctx_409:
+            await hr_router.publish_payroll_run(run_id, demo_mode=False, acknowledge_hr_review=False, acknowledge_reason=None, user=self.hr_a)
+        self.assertEqual(ctx_409.exception.status_code, 409)
+
+        # HR Admin blocked (400) if acknowledge_hr_review=True but acknowledge_reason is missing
+        with self.assertRaises(HTTPException) as ctx_400:
+            await hr_router.publish_payroll_run(run_id, demo_mode=False, acknowledge_hr_review=True, acknowledge_reason="", user=self.hr_a)
+        self.assertEqual(ctx_400.exception.status_code, 400)
+
+        # HR Admin with explicit acknowledgement + reason succeeds and writes full audit trail
+        pub_res = await hr_router.publish_payroll_run(
+            run_id, demo_mode=False, acknowledge_hr_review=True,
+            acknowledge_reason="Approved short hours by Principal memo #104",
+            user=self.hr_a,
+        )
+        self.assertTrue(pub_res["ok"])
+        saved_run = await self.tdb.payroll_runs.find_one({"id": run_id, "org_id": self.oid_a})
+        self.assertTrue(saved_run["hr_review_acknowledged"])
+        self.assertEqual(saved_run["hr_review_acknowledged_by"], self.hr_a["id"])
+        self.assertIsNotNone(saved_run["hr_review_acknowledged_at"])
+        self.assertEqual(saved_run["hr_review_acknowledged_count"], 1)
+        self.assertEqual(saved_run["hr_review_acknowledge_reason"], "Approved short hours by Principal memo #104")
+        audit_entry = await self.tdb.audit_logs.find_one({"org_id": self.oid_a, "action": "payroll_publish", "entity_id": run_id})
+        self.assertIsNotNone(audit_entry)
+        self.assertEqual(audit_entry["meta"]["acknowledge_reason"], "Approved short hours by Principal memo #104")
+        self.assertEqual(audit_entry["meta"]["pending_hr_review_count"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

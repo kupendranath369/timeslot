@@ -53,15 +53,12 @@ export default function OrgAdminPortal() {
   const [bulkReport, setBulkReport] = useState<any>(null);
   const [bulkBusy, setBulkBusy] = useState(false);
 
-  // Branch / Dept / Shift forms
+  // Branch / Dept forms
   const [brName, setBrName] = useState("");
   const [brCity, setBrCity] = useState("");
   const [brLat, setBrLat] = useState("12.9352");
   const [brLng, setBrLng] = useState("77.6245");
   const [deptName, setDeptName] = useState("");
-  const [shiftName, setShiftName] = useState("");
-  const [shiftStart, setShiftStart] = useState("09:00");
-  const [shiftEnd, setShiftEnd] = useState("18:00");
 
   // Geofence form
   const [gfName, setGfName] = useState("");
@@ -79,7 +76,6 @@ export default function OrgAdminPortal() {
   const empsQ = useQuery({ queryKey: ["org-admin-emps"], queryFn: () => api<any[]>("/hr/accounts"), enabled: allowed && (section === "employees" || section === "biometric" || section === "hr_payroll" || section === "structure") });
   const branchesQ = useQuery({ queryKey: ["org-admin-branches"], queryFn: () => api<any[]>("/org-admin/branches"), enabled: allowed && (section === "structure" || section === "geofences") });
   const deptsQ = useQuery({ queryKey: ["org-admin-depts"], queryFn: () => api<any[]>("/org-admin/departments"), enabled: allowed && section === "structure" });
-  const shiftsQ = useQuery({ queryKey: ["org-admin-shifts"], queryFn: () => api<any[]>("/org-admin/shifts"), enabled: allowed && section === "structure" });
   const gfQ = useQuery({ queryKey: ["org-admin-geofences"], queryFn: () => api<any[]>("/org-admin/geofences"), enabled: allowed && section === "geofences" });
   const qrQ = useQuery({ queryKey: ["org-admin-qr"], queryFn: () => api<any>("/org-admin/qr-token"), enabled: allowed && section === "geofences", refetchInterval: 45000 });
   const offlineQ = useQuery({ queryKey: ["org-admin-offline"], queryFn: () => api<any[]>("/org-admin/offline-reviews"), enabled: allowed && section === "reviews" });
@@ -125,15 +121,6 @@ export default function OrgAdminPortal() {
       setDeptName("");
       qc.invalidateQueries({ queryKey: ["org-admin-depts"] });
       toast("Department added");
-    },
-  });
-
-  const addShift = useMutation({
-    mutationFn: () => api("/org-admin/shifts", { method: "POST", body: { name: shiftName, shift_start: shiftStart, shift_end: shiftEnd } }),
-    onSuccess: () => {
-      setShiftName("");
-      qc.invalidateQueries({ queryKey: ["org-admin-shifts"] });
-      toast("Shift added");
     },
   });
 
@@ -673,41 +660,6 @@ export default function OrgAdminPortal() {
     onError: (e: any) => toast(e.message ?? "Could not onboard employee", "error"),
   });
 
-  // --- Stage 3E.1 Part B: Employee & Department Roster Assignment ---
-  const rostersQ = useQuery({
-    queryKey: ["org-rosters"],
-    queryFn: () => api<any[]>("/rosters"),
-    enabled: allowed && section === "structure",
-  });
-  const shiftTemplatesQ = useQuery({
-    queryKey: ["org-shift-templates"],
-    queryFn: () => api<any[]>("/shifts/templates"),
-    enabled: allowed && section === "structure",
-  });
-  const [rosScope, setRosScope] = useState<"employee" | "department">("employee");
-  const [rosEmpId, setRosEmpId] = useState("");
-  const [rosDept, setRosDept] = useState("");
-  const [rosShiftId, setRosShiftId] = useState("");
-  const [rosFrom, setRosFrom] = useState(() => new Date().toISOString().slice(0, 10));
-  const assignRoster = useMutation({
-    mutationFn: () =>
-      api("/rosters", {
-        method: "POST",
-        body: {
-          scope: rosScope,
-          user_id: rosScope === "employee" ? (rosEmpId || empsQ.data?.[0]?.id) : undefined,
-          department: rosScope === "department" ? (rosDept || deptsQ.data?.[0]?.name || "General") : undefined,
-          shift_id: rosShiftId || (shiftTemplatesQ.data?.[0]?.id ?? shiftsQ.data?.[0]?.id ?? ""),
-          effective_from: rosFrom,
-        },
-      }),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["org-rosters"] });
-      toast("Roster assignment saved");
-    },
-    onError: (e: any) => toast(e.message ?? "Could not assign roster", "error"),
-  });
-
   const bioDashQ = useQuery({
     queryKey: ["org-bio-dash"],
     queryFn: () => api<any>("/biometric/dashboard"),
@@ -790,16 +742,6 @@ export default function OrgAdminPortal() {
     queryFn: () => api<any>("/org-admin/attendance-policy"),
     enabled: allowed,
   });
-  const updateAttPolicy = useMutation({
-    mutationFn: (body: Record<string, any>) =>
-      api("/org-admin/attendance-policy", { method: "PUT", body }),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["org-att-policy"] });
-      qc.invalidateQueries({ queryKey: ["org-admin-org"] });
-      toast("Working days & attendance policy saved");
-    },
-    onError: (e: any) => toast(e.message ?? "Could not update policy", "error"),
-  });
   const toggleEduMode = useMutation({
     mutationFn: (education_mode: boolean) =>
       api("/org-admin/education-config", { method: "PUT", body: { education_mode } }),
@@ -818,23 +760,6 @@ export default function OrgAdminPortal() {
   const methods = org?.attendance_methods ?? {};
   const attCfg = attConfigQ.data?.attendance_config ?? {};
   const eduMode = !!attConfigQ.data?.education_mode;
-  const workingDays: string[] = attPolicyQ.data?.working_days ?? ["mon", "tue", "wed", "thu", "fri"];
-  const ALL_DAYS = [
-    { key: "mon", label: "Mon" },
-    { key: "tue", label: "Tue" },
-    { key: "wed", label: "Wed" },
-    { key: "thu", label: "Thu" },
-    { key: "fri", label: "Fri" },
-    { key: "sat", label: "Sat" },
-    { key: "sun", label: "Sun" },
-  ];
-  function toggleWorkingDay(dayKey: string) {
-    const nextWorking = workingDays.includes(dayKey)
-      ? workingDays.filter((d) => d !== dayKey)
-      : [...workingDays, dayKey];
-    const nextHolidays = ALL_DAYS.map((d) => d.key).filter((k) => !nextWorking.includes(k));
-    updateAttPolicy.mutate({ working_days: nextWorking, weekly_holidays: nextHolidays });
-  }
 
   const NAV: { key: Section; label: string; icon: string }[] = [
     { key: "policies", label: "Org & Methods", icon: "settings-outline" },

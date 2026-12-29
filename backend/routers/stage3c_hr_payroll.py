@@ -825,6 +825,7 @@ async def publish_payroll_run(
     run_id: str,
     demo_mode: bool = Query(default=False),
     acknowledge_hr_review: bool = Query(default=False),
+    acknowledge_reason: Optional[str] = Query(default=None, max_length=300),
     user: dict = Depends(require_roles("org_admin", "hr_admin")),
 ):
     oid = org_id_of(user)
@@ -833,8 +834,8 @@ async def publish_payroll_run(
         raise HTTPException(404, "Payroll run not found")
     if run.get("status") not in ("approved", "published"):
         raise HTTPException(400, "Payroll run must be approved before publication")
-    # Stage 5F.2E.3B + 3C: Always count HR-review-pending attendance (both short/insufficient hours
-    # AND unresolved missed checkouts) for strict gate & audit trail before payroll finalization.
+    # Stage 5F.2E.3B + 3C + 3D.1: Always count HR-review-pending attendance (both short/insufficient hours
+    # AND unresolved missed checkouts) for strict gate, override reason & audit trail before finalization.
     pending_hr_cnt = await db.attendance.count_documents(
         {
             "org_id": oid,
@@ -846,12 +847,19 @@ async def publish_payroll_run(
             ],
         }
     )
-    if pending_hr_cnt > 0 and not acknowledge_hr_review:
-        raise HTTPException(
-            409,
-            f"{pending_hr_cnt} HR-review-pending attendance record(s) exist for {run['month']}. "
-            "Resolve them or pass acknowledge_hr_review=true to finalize payroll.",
-        )
+    clean_ack_reason = (acknowledge_reason or "").strip() or None
+    if pending_hr_cnt > 0:
+        if not acknowledge_hr_review:
+            raise HTTPException(
+                409,
+                f"{pending_hr_cnt} HR-review-pending attendance record(s) exist for {run['month']}. "
+                "Resolve them or pass acknowledge_hr_review=true with acknowledge_reason to finalize payroll.",
+            )
+        if not clean_ack_reason or len(clean_ack_reason) < 3:
+            raise HTTPException(
+                400,
+                "An explicit acknowledge_reason (at least 3 characters) is required when publishing payroll with HR-review-pending attendance.",
+            )
     # Part D: Enforce versioned statutory validation gate & restrict demonstration payroll to isolated test/demo orgs
     org = await db.organisations.find_one({"id": oid}, NO_ID) or {}
     stat_cfg = org.get("payroll_statutory_config") or {}
@@ -871,6 +879,8 @@ async def publish_payroll_run(
                 400,
                 "Real payroll publication is blocked until the current statutory payroll configuration version is professionally reviewed and validated.",
             )
+    pub_ts = now_utc().isoformat()
+    ack_applied = bool(acknowledge_hr_review and pending_hr_cnt > 0)
     await db.payroll_runs.update_one(
         {"id": run_id, "org_id": oid},
         {
@@ -883,10 +893,12 @@ async def publish_payroll_run(
                 "validated_config_version": stat_cfg.get("validated_config_version") if not demo_mode else None,
                 "validated_config_version_hash": stat_cfg.get("validated_config_version_hash") if not demo_mode else None,
                 "published_by": user["id"],
-                "published_at": now_utc().isoformat(),
-                "hr_review_acknowledged": bool(acknowledge_hr_review and pending_hr_cnt > 0),
-                "hr_review_acknowledged_by": user["id"] if (acknowledge_hr_review and pending_hr_cnt > 0) else None,
-                "hr_review_acknowledged_count": pending_hr_cnt if (acknowledge_hr_review and pending_hr_cnt > 0) else 0,
+                "published_at": pub_ts,
+                "hr_review_acknowledged": ack_applied,
+                "hr_review_acknowledged_by": user["id"] if ack_applied else None,
+                "hr_review_acknowledged_at": pub_ts if ack_applied else None,
+                "hr_review_acknowledged_count": pending_hr_cnt if ack_applied else 0,
+                "hr_review_acknowledge_reason": clean_ack_reason if ack_applied else None,
             }
         },
     )
@@ -902,8 +914,10 @@ async def publish_payroll_run(
         run_id,
         meta={
             "demo_mode": demo_mode,
-            "acknowledge_hr_review": bool(acknowledge_hr_review),
+            "acknowledge_hr_review": ack_applied,
             "pending_hr_review_count": pending_hr_cnt,
+            "acknowledge_reason": clean_ack_reason if ack_applied else None,
+            "acknowledged_at": pub_ts if ack_applied else None,
         },
     )
     return {"ok": True, "id": run_id, "status": "published", "demo_mode": demo_mode, "is_demonstration": demo_mode}
