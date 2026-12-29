@@ -62,6 +62,8 @@ export function TopNotificationBar() {
       router.push("/(tabs)/announcements");
     } else if (latest.kind === "missed_checkout") {
       router.push((latest.action_link as any) || "/(tabs)/attendance");
+    } else if (latest.kind === "shift_change" || latest.kind === "roster_assigned") {
+      router.push("/(tabs)?open_shifts=1" as any);
     }
   };
 

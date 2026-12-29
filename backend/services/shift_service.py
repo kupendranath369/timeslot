@@ -1465,7 +1465,9 @@ async def preview_attendance_calculation(
     early_grace = int(eff_pol.get("early_departure_grace_min", 15))
 
     is_late = first_in_dt > (win["shift_start_dt"] + timedelta(minutes=grace))
+    late_minutes = max(0, int((first_in_dt - win["shift_start_dt"]).total_seconds() // 60)) if is_late else 0
     early_dep = last_out_dt < (win["shift_end_dt"] - timedelta(minutes=early_grace))
+    early_departure_minutes = max(0, int((win["shift_end_dt"] - last_out_dt).total_seconds() // 60)) if early_dep else 0
     net_h, break_h, ot_h, gross_h, ded_break_h = _compute_metrics(sessions, eff_pol, eff_shift)
     cls_res = classify_attendance_hours(
         work_h=net_h,
@@ -1485,9 +1487,12 @@ async def preview_attendance_calculation(
         "shift_end_12h": format_time_12h(eff_shift.get("shift_end")),
         "is_overnight": win["is_overnight"],
         "is_saturday_short_shift": bool(eff_shift.get("is_saturday_short_shift", False)),
+        "saturday_rule": eff_pol.get("saturday_rule", "all_off"),
         "is_weekly_off": is_off,
         "is_late": is_late,
+        "late_minutes": late_minutes,
         "early_departure": early_dep,
+        "early_departure_minutes": early_departure_minutes,
         "gross_hours": gross_h,
         "recorded_break_hours": break_h,
         "deducted_break_hours": ded_break_h,

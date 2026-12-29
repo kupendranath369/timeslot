@@ -833,22 +833,25 @@ async def publish_payroll_run(
         raise HTTPException(404, "Payroll run not found")
     if run.get("status") not in ("approved", "published"):
         raise HTTPException(400, "Payroll run must be approved before publication")
-    # Stage 5F.2E.3B: HR-review-pending attendance must be explicitly handled before payroll finalization
-    if not acknowledge_hr_review:
-        pending_hr_cnt = await db.attendance.count_documents(
-            {
-                "org_id": oid,
-                "date": {"$regex": f"^{run['month']}"},
-                "hr_review_required": True,
-                "verification_status": {"$ne": "verified"},
-            }
+    # Stage 5F.2E.3B + 3C: Always count HR-review-pending attendance (both short/insufficient hours
+    # AND unresolved missed checkouts) for strict gate & audit trail before payroll finalization.
+    pending_hr_cnt = await db.attendance.count_documents(
+        {
+            "org_id": oid,
+            "date": {"$regex": f"^{run['month']}"},
+            "verification_status": {"$ne": "verified"},
+            "$or": [
+                {"hr_review_required": True},
+                {"missed_checkout": True, "punch_out": None},
+            ],
+        }
+    )
+    if pending_hr_cnt > 0 and not acknowledge_hr_review:
+        raise HTTPException(
+            409,
+            f"{pending_hr_cnt} HR-review-pending attendance record(s) exist for {run['month']}. "
+            "Resolve them or pass acknowledge_hr_review=true to finalize payroll.",
         )
-        if pending_hr_cnt > 0:
-            raise HTTPException(
-                409,
-                f"{pending_hr_cnt} HR-review-pending attendance record(s) exist for {run['month']}. "
-                "Resolve them or pass acknowledge_hr_review=true to finalize payroll.",
-            )
     # Part D: Enforce versioned statutory validation gate & restrict demonstration payroll to isolated test/demo orgs
     org = await db.organisations.find_one({"id": oid}, NO_ID) or {}
     stat_cfg = org.get("payroll_statutory_config") or {}
@@ -881,6 +884,9 @@ async def publish_payroll_run(
                 "validated_config_version_hash": stat_cfg.get("validated_config_version_hash") if not demo_mode else None,
                 "published_by": user["id"],
                 "published_at": now_utc().isoformat(),
+                "hr_review_acknowledged": bool(acknowledge_hr_review and pending_hr_cnt > 0),
+                "hr_review_acknowledged_by": user["id"] if (acknowledge_hr_review and pending_hr_cnt > 0) else None,
+                "hr_review_acknowledged_count": pending_hr_cnt if (acknowledge_hr_review and pending_hr_cnt > 0) else 0,
             }
         },
     )
@@ -888,7 +894,18 @@ async def publish_payroll_run(
         {"org_id": oid, "run_id": run_id},
         {"$set": {"published": True, "status": "published", "demo_mode": demo_mode, "is_demonstration": demo_mode}},
     )
-    await record_audit(oid, user["id"], "payroll_publish", "payroll_run", run_id, meta={"demo_mode": demo_mode})
+    await record_audit(
+        oid,
+        user["id"],
+        "payroll_publish",
+        "payroll_run",
+        run_id,
+        meta={
+            "demo_mode": demo_mode,
+            "acknowledge_hr_review": bool(acknowledge_hr_review),
+            "pending_hr_review_count": pending_hr_cnt,
+        },
+    )
     return {"ok": True, "id": run_id, "status": "published", "demo_mode": demo_mode, "is_demonstration": demo_mode}
 
 

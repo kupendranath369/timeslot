@@ -8,6 +8,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { API_BASE, api, authHeaders, buildAuthorizedUrl } from "@/src/api";
 import { useAuth } from "@/src/auth";
 import { AttendancePoliciesCard } from "@/src/components/AttendancePoliciesCard";
+import { ShiftManagementPanel } from "@/src/components/ShiftManagementPanel";
 import { StackHeader } from "@/src/components/StackHeader";
 import {
   AttendancePoliciesPanel,
@@ -21,7 +22,7 @@ import { fmtDate } from "@/src/format";
 import { radius, spacing, useTheme } from "@/src/theme";
 import { useToast } from "@/src/toast";
 
-type Section = "policies" | "attendance_policies" | "missed_checkouts" | "privacy_dpdp" | "audit_logs" | "biometric" | "hr_payroll" | "employees" | "structure" | "geofences" | "reviews";
+type Section = "policies" | "shift_management" | "attendance_policies" | "missed_checkouts" | "privacy_dpdp" | "audit_logs" | "biometric" | "hr_payroll" | "employees" | "structure" | "geofences" | "reviews";
 
 const METHOD_LABELS: { key: string; label: string; desc: string }[] = [
   { key: "gps", label: "GPS Attendance", desc: "Capture location coordinates on check-in" },
@@ -837,6 +838,7 @@ export default function OrgAdminPortal() {
 
   const NAV: { key: Section; label: string; icon: string }[] = [
     { key: "policies", label: "Org & Methods", icon: "settings-outline" },
+    { key: "shift_management", label: "Shift Management", icon: "calendar-outline" },
     { key: "attendance_policies", label: "Attendance Policies", icon: "time-outline" },
     { key: "missed_checkouts", label: "Missed Checkouts", icon: "alert-circle-outline" },
     { key: "privacy_dpdp", label: "Privacy & DPDP", icon: "lock-closed-outline" },
@@ -844,7 +846,7 @@ export default function OrgAdminPortal() {
     { key: "biometric", label: "Biometric Devices", icon: "hardware-chip-outline" },
     { key: "hr_payroll", label: "HR, Payroll & Reports", icon: "cash-outline" },
     { key: "employees", label: "Employees & Bulk", icon: "people-outline" },
-    { key: "structure", label: "Branches & Shifts", icon: "git-network-outline" },
+    { key: "structure", label: "Branches & Depts", icon: "git-network-outline" },
     { key: "geofences", label: "Geo-fences & QR", icon: "map-outline" },
     { key: "reviews", label: "Offline & Face Reviews", icon: "shield-checkmark-outline" },
   ];
@@ -901,6 +903,7 @@ export default function OrgAdminPortal() {
           })}
         </View>
 
+        {section === "shift_management" && <ShiftManagementPanel />}
         {section === "attendance_policies" && <AttendancePoliciesPanel />}
         {section === "missed_checkouts" && <MissedCheckoutsPanel />}
         {section === "privacy_dpdp" && <OrgPrivacyGovernancePanel />}
@@ -1006,29 +1009,16 @@ export default function OrgAdminPortal() {
             </Card>
 
             <Card style={{ gap: spacing.sm }}>
-              <T variant="h3">Working Days &amp; Weekly Holidays</T>
+              <T variant="h3">Shifts, Working Days &amp; Saturday Policies</T>
               <T variant="caption" color="muted">
-                Tap a day to toggle between Working Day (highlighted) and Weekly Holiday. Timezone: {attPolicyQ.data?.timezone ?? org?.timezone ?? "Asia/Kolkata"}.
+                Working days, Saturday policies, shift templates, bulk assignments, and attendance preview are managed centrally under Shift Management to avoid conflicting rules.
               </T>
-              <View style={styles.navRow}>
-                {ALL_DAYS.map((day) => {
-                  const isWorking = workingDays.includes(day.key);
-                  return (
-                    <Pressable
-                      key={day.key}
-                      onPress={() => toggleWorkingDay(day.key)}
-                      style={[
-                        styles.navPill,
-                        { backgroundColor: isWorking ? colors.brandPrimary : colors.surfaceSecondary },
-                      ]}
-                    >
-                      <T variant="caption" color={isWorking ? "#FFFFFF" : "muted"}>
-                        {day.label}
-                      </T>
-                    </Pressable>
-                  );
-                })}
-              </View>
+              <Button
+                title="Open Shift Management"
+                small
+                icon="calendar-outline"
+                onPress={() => setSection("shift_management")}
+              />
             </Card>
 
             <Card style={{ gap: spacing.sm }}>
@@ -1763,59 +1753,16 @@ export default function OrgAdminPortal() {
             </Card>
 
             <Card style={{ gap: spacing.sm }}>
-              <T variant="h3">Shifts ({(shiftsQ.data ?? []).length})</T>
-              {(shiftsQ.data ?? []).map((s) => (
-                <T key={s.id} variant="body">• {s.name}: {s.shift_start} – {s.shift_end} (Grace {s.grace_minutes}m)</T>
-              ))}
-              <View style={styles.navRow}>
-                <View style={{ flex: 2, minWidth: 140 }}><Field label="Shift name" value={shiftName} onChangeText={setShiftName} placeholder="Morning Shift" /></View>
-                <View style={{ flex: 1, minWidth: 90 }}><Field label="Start" value={shiftStart} onChangeText={setShiftStart} placeholder="09:00" /></View>
-                <View style={{ flex: 1, minWidth: 90 }}><Field label="End" value={shiftEnd} onChangeText={setShiftEnd} placeholder="18:00" /></View>
-              </View>
-              <Button title="Add Shift" small disabled={!shiftName.trim()} onPress={() => addShift.mutate()} />
-            </Card>
-
-            <Card style={{ gap: spacing.md }} testID="roster-assignment-card">
-              <T variant="h3">Employee &amp; Department Roster Assignment ({(rostersQ.data ?? []).length})</T>
-              <View style={styles.navRow}>
-                {(["employee", "department"] as const).map((sc) => (
-                  <Pressable key={sc} onPress={() => setRosScope(sc)} style={[styles.navPill, { backgroundColor: rosScope === sc ? colors.brandPrimary : colors.surfaceSecondary }]}>
-                    <T variant="caption" color={rosScope === sc ? "#FFFFFF" : "onSurface"}>{sc.toUpperCase()}</T>
-                  </Pressable>
-                ))}
-              </View>
-              {rosScope === "employee" ? (
-                <View style={styles.navRow}>
-                  {(empsQ.data ?? []).slice(0, 10).map((e: any) => {
-                    const sel = (rosEmpId || empsQ.data?.[0]?.id) === e.id;
-                    return (
-                      <Pressable key={e.id} onPress={() => setRosEmpId(e.id)} style={[styles.navPill, { backgroundColor: sel ? colors.brandPrimary : colors.surfaceSecondary }]}>
-                        <T variant="caption" color={sel ? "#FFFFFF" : "onSurface"}>{e.name}</T>
-                      </Pressable>
-                    );
-                  })}
-                </View>
-              ) : (
-                <Field label="Department" value={rosDept} onChangeText={setRosDept} placeholder="Computer Science" />
-              )}
-              <T variant="label">Shift Template</T>
-              <View style={styles.navRow}>
-                {(shiftTemplatesQ.data ?? shiftsQ.data ?? []).map((s: any) => {
-                  const sel = (rosShiftId || (shiftTemplatesQ.data ?? shiftsQ.data ?? [])[0]?.id) === s.id;
-                  return (
-                    <Pressable key={s.id} onPress={() => setRosShiftId(s.id)} style={[styles.navPill, { backgroundColor: sel ? colors.brandPrimary : colors.surfaceSecondary }]}>
-                      <T variant="caption" color={sel ? "#FFFFFF" : "onSurface"}>{s.name} ({s.shift_start}–{s.shift_end})</T>
-                    </Pressable>
-                  );
-                })}
-              </View>
-              <Field label="Effective From (YYYY-MM-DD)" value={rosFrom} onChangeText={setRosFrom} />
-              <Button small title="Assign Roster" icon="calendar-outline" loading={assignRoster.isPending} onPress={() => assignRoster.mutate()} />
-              {(rostersQ.data ?? []).slice(0, 6).map((r: any) => (
-                <T key={r.id} variant="caption" color="muted">
-                  • [{r.scope}] {r.department ?? r.user_id} → {r.shift_name} (from {r.effective_from})
-                </T>
-              ))}
+              <T variant="h3">Shifts &amp; Roster Assignments</T>
+              <T variant="caption" color="muted">
+                All shift templates, Saturday policies, bulk assignments, and attendance previews are consolidated in Shift Management.
+              </T>
+              <Button
+                title="Manage Shifts & Rosters"
+                small
+                icon="calendar-outline"
+                onPress={() => setSection("shift_management")}
+              />
             </Card>
           </View>
         )}
