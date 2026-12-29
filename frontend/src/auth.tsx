@@ -145,6 +145,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     await queryClient.cancelQueries();
     queryClient.clear();
     setUser(null);
+    // On web, replace current history entry with a clean reload to /login so
+    // browser Back/Forward cannot expose any transient DOM or toast from the prior session.
+    if (Platform.OS === "web" && typeof window !== "undefined" && window.location.pathname !== "/login") {
+      window.location.replace("/login");
+    }
   }, []);
 
   const exchangeGoogleIdToken = useCallback(

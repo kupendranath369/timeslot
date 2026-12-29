@@ -14,6 +14,7 @@ from typing import Any, Literal, Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from pydantic import BaseModel, Field
+from pymongo import ReturnDocument
 
 from core import (
     NO_ID,
@@ -237,65 +238,71 @@ async def update_org_attendance_policy(
     user: dict = Depends(require_roles("org_admin", "hr_admin")),
 ):
     oid = org_id_of(user)
-    async with _policy_lock(oid):
-        org = await db.organisations.find_one({"id": oid}, NO_ID)
-        if not org:
-            raise HTTPException(404, "Organisation not found")
-        before_policy = {**DEFAULT_EXTENDED_POLICY, **(org.get("attendance_policy") or {})}
-        before_cfg = {**DEFAULT_ATTENDANCE_CONFIG, **(org.get("attendance_config") or {})}
-        updates = {k: v for k, v in body.model_dump().items() if v is not None}
-        geofence_val = updates.pop("geofence", None)
+    updates = {k: v for k, v in body.model_dump().items() if v is not None}
+    geofence_val = updates.pop("geofence", None)
 
-        now_iso = now_utc().isoformat()
-        set_doc: dict[str, Any] = {"policy_updated_at": now_iso}
-        for k, v in updates.items():
-            set_doc[f"attendance_policy.{k}"] = v
-        if geofence_val is not None:
-            set_doc["attendance_config.geofence"] = bool(geofence_val)
-        if "timezone" in updates:
-            set_doc["timezone"] = updates["timezone"]
+    now_iso = now_utc().isoformat()
+    set_doc: dict[str, Any] = {"policy_updated_at": now_iso}
+    for k, v in updates.items():
+        set_doc[f"attendance_policy.{k}"] = v
+    if geofence_val is not None:
+        set_doc["attendance_config.geofence"] = bool(geofence_val)
+    if "timezone" in updates:
+        set_doc["timezone"] = updates["timezone"]
 
-        await db.organisations.update_one({"id": oid}, {"$set": set_doc})
-        invalidate_org_cache(oid)
+    # Stage 5F.2E.1: Database-level atomic find_one_and_update(ReturnDocument.BEFORE)
+    # serializes concurrent HR policy updates across independent backend workers with
+    # zero lost updates and linearizable before/after audit history.
+    org_before = await db.organisations.find_one_and_update(
+        {"id": oid},
+        {"$set": set_doc},
+        projection=NO_ID,
+        return_document=ReturnDocument.BEFORE,
+    )
+    if not org_before:
+        raise HTTPException(404, "Organisation not found")
+    invalidate_org_cache(oid)
 
-        after_policy = {**before_policy, **updates}
-        after_geofence = bool(geofence_val) if geofence_val is not None else bool(before_cfg.get("geofence", True))
-        before_snapshot = {**before_policy, "geofence": bool(before_cfg.get("geofence", True))}
-        after_snapshot = {**after_policy, "geofence": after_geofence}
-        logged_changes = dict(updates)
-        if geofence_val is not None:
-            logged_changes["geofence"] = after_geofence
+    before_policy = {**DEFAULT_EXTENDED_POLICY, **(org_before.get("attendance_policy") or {})}
+    before_cfg = {**DEFAULT_ATTENDANCE_CONFIG, **(org_before.get("attendance_config") or {})}
+    after_policy = {**before_policy, **updates}
+    after_geofence = bool(geofence_val) if geofence_val is not None else bool(before_cfg.get("geofence", True))
+    before_snapshot = {**before_policy, "geofence": bool(before_cfg.get("geofence", True))}
+    after_snapshot = {**after_policy, "geofence": after_geofence}
+    logged_changes = dict(updates)
+    if geofence_val is not None:
+        logged_changes["geofence"] = after_geofence
 
-        await db.policy_history.insert_one({
-            "id": new_id(),
-            "org_id": oid,
-            "actor_id": user["id"],
-            "effective_from": updates.get("effective_from") or now_utc().date().isoformat(),
-            "changes": logged_changes,
-            "before": before_snapshot,
-            "after": after_snapshot,
-            "at": now_iso,
-        })
-        await record_audit(
-            oid,
-            user["id"],
-            "update_attendance_policy",
-            "organisation",
-            oid,
-            before=before_snapshot,
-            after=after_snapshot,
-        )
-        campus_count = await count_valid_org_campuses(oid)
-        return {
-            "ok": True,
-            "attendance_policy": {
-                **after_policy,
-                "geofence": after_geofence,
-                "campus_configured": campus_count > 0,
-                "campus_count": campus_count,
-                "gps_defaults": dict(GPS_POLICY_DEFAULTS),
-            },
-        }
+    await db.policy_history.insert_one({
+        "id": new_id(),
+        "org_id": oid,
+        "actor_id": user["id"],
+        "effective_from": updates.get("effective_from") or now_utc().date().isoformat(),
+        "changes": logged_changes,
+        "before": before_snapshot,
+        "after": after_snapshot,
+        "at": now_iso,
+    })
+    await record_audit(
+        oid,
+        user["id"],
+        "update_attendance_policy",
+        "organisation",
+        oid,
+        before=before_snapshot,
+        after=after_snapshot,
+    )
+    campus_count = await count_valid_org_campuses(oid)
+    return {
+        "ok": True,
+        "attendance_policy": {
+            **after_policy,
+            "geofence": after_geofence,
+            "campus_configured": campus_count > 0,
+            "campus_count": campus_count,
+            "gps_defaults": dict(GPS_POLICY_DEFAULTS),
+        },
+    }
 
 
 @router.post("/org-admin/attendance-policy/restore-gps-defaults")
