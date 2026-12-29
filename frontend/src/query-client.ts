@@ -50,7 +50,18 @@ export const queryClient = new QueryClient({
       gcTime: 10 * 60_000,
       refetchOnWindowFocus: false,
       refetchOnReconnect: true,
-      retry: 1,
+      retry: (failureCount, error: any) => {
+        if (failureCount >= 1) return false;
+        const st = Number(error?.status ?? 0);
+        // Never retry deterministic client/auth errors (400, 401, 403, 404, 409, 422, 429)
+        if (st >= 400 && st < 500 && st !== 408) return false;
+        if (typeof navigator !== "undefined" && navigator.onLine === false) return false;
+        return true;
+      },
+    },
+    mutations: {
+      // Never auto-retry mutations (Punch In/Out, password, OTP, payroll)
+      retry: false,
     },
   },
 });

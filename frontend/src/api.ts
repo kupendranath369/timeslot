@@ -1,3 +1,5 @@
+import { connectivity, getFriendlyNetworkError } from "@/src/utils/connectivity";
+
 export const API_BASE = `${process.env.EXPO_PUBLIC_BACKEND_URL}/api`;
 export const TOKEN_KEY = "auth_token";
 
@@ -24,8 +26,13 @@ export class ApiError extends Error {
   }
 }
 
+function isBrowserOnline(): boolean {
+  return typeof navigator !== "undefined" && typeof navigator.onLine === "boolean" ? navigator.onLine : true;
+}
+
 export async function api<T = any>(path: string, opts: { method?: string; body?: unknown; timeoutMs?: number } = {}): Promise<T> {
   let res: Response;
+  const startedAt = Date.now();
   const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
   const timer = controller ? setTimeout(() => controller.abort(), opts.timeoutMs ?? 45_000) : null;
   try {
@@ -39,19 +46,48 @@ export async function api<T = any>(path: string, opts: { method?: string; body?:
       signal: controller?.signal,
     });
   } catch (err: any) {
+    const durationMs = Date.now() - startedAt;
+    const online = isBrowserOnline();
     if (err?.name === "AbortError") {
-      throw new ApiError("Server took too long to respond. Please try again in a moment.", 408);
+      connectivity.reportApiOutcome({ ok: false, status: 408, durationMs });
+      throw new ApiError(getFriendlyNetworkError(408, online), 408);
     }
-    throw new ApiError("You're offline. Check your connection and try again.", 0);
+    connectivity.reportApiOutcome({ ok: false, status: 0, durationMs });
+    throw new ApiError(getFriendlyNetworkError(0, online), 0);
   } finally {
     if (timer) clearTimeout(timer);
   }
+
+  const durationMs = Date.now() - startedAt;
+  const contentType = String(res.headers?.get?.("content-type") || "").toLowerCase();
+  const retryAfterHeader = res.headers?.get?.("Retry-After") ?? null;
+
   let data: any = null;
+  let isHtml = contentType.includes("text/html");
   try {
-    data = await res.json();
+    const rawText = await res.text();
+    const trimmed = rawText.trim();
+    if (trimmed.startsWith("<!") || trimmed.startsWith("<html")) {
+      isHtml = true;
+    } else if (trimmed) {
+      data = JSON.parse(trimmed);
+    }
   } catch {
     data = null;
   }
+
+  connectivity.reportApiOutcome({
+    ok: res.ok && !isHtml,
+    status: res.status,
+    durationMs,
+    retryAfterHeader,
+    isHtmlResponse: isHtml,
+  });
+
+  if (isHtml) {
+    throw new ApiError(getFriendlyNetworkError(res.status >= 400 ? res.status : 503, isBrowserOnline()), res.status >= 400 ? res.status : 503);
+  }
+
   if (!res.ok) {
     if (res.status === 401 && token && onUnauthorized) onUnauthorized();
     const d = data?.detail;
@@ -68,7 +104,9 @@ export async function api<T = any>(path: string, opts: { method?: string; body?:
             ? d.message
             : typeof data?.message === "string"
               ? data.message
-              : "Something went wrong";
+              : res.status === 429 || res.status >= 500
+                ? getFriendlyNetworkError(res.status, isBrowserOnline())
+                : "Something went wrong";
     const structured = d && typeof d === "object" && !Array.isArray(d) ? d : data;
     throw new ApiError(msg, res.status, structured);
   }

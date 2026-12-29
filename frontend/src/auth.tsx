@@ -3,8 +3,9 @@ import * as WebBrowser from "expo-web-browser";
 import { createContext, ReactNode, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import { Platform } from "react-native";
 
-import { api, clearResourceTokenCache, setApiToken, setUnauthorizedHandler, TOKEN_KEY } from "@/src/api";
+import { api, clearResourceTokenCache, getApiToken, setApiToken, setUnauthorizedHandler, TOKEN_KEY } from "@/src/api";
 import { queryClient } from "@/src/query-client";
+import { connectivity } from "@/src/utils/connectivity";
 import { storage } from "@/src/utils/storage";
 
 WebBrowser.maybeCompleteAuthSession();
@@ -221,12 +222,24 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }
       setReady(true);
     })();
-    if (Platform.OS === "web") return;
+    const unsubRecovery = connectivity.onRecovered(() => {
+      if (getApiToken()) {
+        api<User>("/auth/me")
+          .then((u) => setUser(u))
+          .catch(() => {});
+      }
+    });
+    if (Platform.OS === "web") {
+      return () => unsubRecovery();
+    }
     const sub = Linking.addEventListener("url", ({ url }) => {
       const id = extractSessionId(url);
       if (id) exchange(id);
     });
-    return () => sub.remove();
+    return () => {
+      unsubRecovery();
+      sub.remove();
+    };
   }, [logout, exchange]);
 
   const login = useCallback(
