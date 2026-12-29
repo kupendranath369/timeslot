@@ -585,15 +585,26 @@ async def get_organisation_logo(org_id: str, request: Request):
     user = await resolve_user_or_rt(request, scope="org_logo", resource_id=org_id)
     if user.get("role") != "super_admin" and org_id_of(user) != org_id:
         raise HTTPException(403, "Forbidden: you cannot access another organisation's logo")
-    org = await db.organisations.find_one({"id": org_id}, {"_id": 0, "logo_key": 1, "logo_mime": 1})
+    org = await db.organisations.find_one({"id": org_id}, {"_id": 0, "logo_key": 1, "logo_mime": 1, "logo_version": 1})
     if not org or not org.get("logo_key"):
         raise HTTPException(404, "Organisation logo not found")
+    import hashlib as _hl
+    etag = f'"{_hl.sha256(f"logo:{org_id}:{org["logo_key"]}:{org.get("logo_version") or ""}".encode()).hexdigest()[:24]}"'
+    cache_headers = {
+        "ETag": etag,
+        "Cache-Control": "private, max-age=300, must-revalidate",
+        "Vary": "Authorization",
+        "X-Content-Type-Options": "nosniff",
+    }
+    inm = (request.headers.get("if-none-match") or "").strip()
+    if inm and (inm == etag or inm == f"W/{etag}"):
+        return Response(status_code=304, headers=cache_headers)
     store = get_storage()
     data = await run_in_threadpool(store.get_bytes, org["logo_key"])
     return Response(
         content=data,
         media_type=org.get("logo_mime") or "image/png",
-        headers={"Cache-Control": "private, max-age=300", "X-Content-Type-Options": "nosniff"},
+        headers=cache_headers,
     )
 
 

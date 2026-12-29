@@ -6,7 +6,9 @@ import { Pressable, StyleSheet, Text, View } from "react-native";
 import Svg, { Circle, Path, Rect } from "react-native-svg";
 
 import { api } from "@/src/api";
+import { useAuth } from "@/src/auth";
 import { Sheet, T } from "@/src/components/ui";
+import { POLL_INTERVAL, QUERY_STALE } from "@/src/query-client";
 import { serifFont, spacing, useTheme } from "@/src/theme";
 
 function NotificationsBannerIllustration() {
@@ -21,14 +23,19 @@ function NotificationsBannerIllustration() {
 }
 
 export function NotificationBell() {
+  const { user } = useAuth();
   const { colors } = useTheme();
   const qc = useQueryClient();
   const [open, setOpen] = useState(false);
 
   const q = useQuery({
-    queryKey: ["notifications"],
+    queryKey: ["notifications", user?.id ?? null, user?.org_id ?? null],
     queryFn: () => api<{ unread_count: number; items: any[] }>("/notifications"),
-    refetchInterval: 30000,
+    enabled: !!user,
+    staleTime: QUERY_STALE.NOTIFICATIONS,
+    refetchInterval: POLL_INTERVAL.NOTIFICATIONS,
+    refetchIntervalInBackground: false,
+    refetchOnWindowFocus: true,
   });
 
   const markRead = useMutation({

@@ -16,6 +16,7 @@ import { RegularizeSheet } from "@/src/components/RegularizeSheet";
 import { Avatar, Button, Card, ErrorCard, Field, Skeleton, StatusBadge, T } from "@/src/components/ui";
 import { fmtShort, greeting, roleLabel } from "@/src/format";
 import { useDashboard } from "@/src/hooks";
+import { POLL_INTERVAL, QUERY_STALE } from "@/src/query-client";
 import { formatTime12h } from "@/src/utils/short-leave";
 import { usesNativeTabs } from "@/src/navigation";
 import { font, radius, serifFont, spacing, useBreakpoint, useTheme } from "@/src/theme";
@@ -34,10 +35,13 @@ export default function Home() {
   const q = useDashboard();
   const isHodOrPrincipal = user?.role === "hod" || user?.role === "principal";
   const pendingLeavesQ = useQuery({
-    queryKey: ["workflow-pending-leaves", user?.role],
+    queryKey: ["workflow-pending-leaves", user?.id ?? null, user?.org_id ?? null, user?.role],
     queryFn: () => api<any[]>("/workflow/leaves/pending"),
     enabled: isHodOrPrincipal,
-    refetchInterval: 15000,
+    staleTime: QUERY_STALE.NOTIFICATIONS,
+    refetchInterval: POLL_INTERVAL.PENDING_LEAVES,
+    refetchIntervalInBackground: false,
+    refetchOnWindowFocus: true,
   });
   const [popupForceOpen, setPopupForceOpen] = useState(false);
   const [dismissedIds, setDismissedIds] = useState<string[]>([]);
@@ -70,24 +74,30 @@ export default function Home() {
     onError: (e: any) => toast(e.message ?? "Could not process leave decision", "error"),
   });
   const monthKey = dayjs().format("YYYY-MM");
-  const monthQ = useQuery({
-    queryKey: ["attendance", monthKey],
-    queryFn: () => api<any>(`/attendance/month?month=${monthKey}`),
-  });
-  const schedQ = useQuery({
-    queryKey: ["my-weekly-shift"],
-    queryFn: () => api<any>("/rosters/schedule?period=weekly"),
-    enabled: !!user,
-  });
   const [regOpen, setRegOpen] = useState(false);
   const [regDate, setRegDate] = useState<string | undefined>(undefined);
   const [shiftModalOpen, setShiftModalOpen] = useState(false);
-  const [clock, setClock] = useState(dayjs());
+  const monthQ = useQuery({
+    queryKey: ["attendance", monthKey, user?.id ?? null, user?.org_id ?? null],
+    queryFn: () => api<any>(`/attendance/month?month=${monthKey}`),
+    enabled: !!user,
+    staleTime: QUERY_STALE.ATTENDANCE,
+  });
+  const schedQ = useQuery({
+    queryKey: ["my-weekly-shift", user?.id ?? null, user?.org_id ?? null],
+    queryFn: () => api<any>("/rosters/schedule?period=weekly"),
+    enabled: !!user && shiftModalOpen,
+    staleTime: QUERY_STALE.STATIC_POLICY,
+  });
+  const [clock, setClock] = useState(() => dayjs());
 
+  // Schedule a single midnight rollover timer instead of a 30s full-screen re-render interval
   useEffect(() => {
-    const t = setInterval(() => setClock(dayjs()), 30000);
-    return () => clearInterval(t);
-  }, []);
+    const now = dayjs();
+    const msUntilMidnight = Math.max(1000, now.add(1, "day").startOf("day").diff(now) + 1000);
+    const t = setTimeout(() => setClock(dayjs()), msUntilMidnight);
+    return () => clearTimeout(t);
+  }, [clock]);
 
   const d = q.data;
   const todayIso = dayjs().format("YYYY-MM-DD");

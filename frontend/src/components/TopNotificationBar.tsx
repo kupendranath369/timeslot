@@ -9,6 +9,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { api } from "@/src/api";
 import { useAuth } from "@/src/auth";
 import { T } from "@/src/components/ui";
+import { POLL_INTERVAL, QUERY_STALE } from "@/src/query-client";
 import { radius, spacing, useTheme } from "@/src/theme";
 import { useToastVisible } from "@/src/toast";
 
@@ -32,10 +33,13 @@ export function TopNotificationBar() {
   };
 
   const q = useQuery({
-    queryKey: ["notifications"],
+    queryKey: ["notifications", user?.id ?? null, user?.org_id ?? null],
     queryFn: () => api<{ unread_count: number; items: any[] }>("/notifications"),
     enabled: !!user,
-    refetchInterval: 10000,
+    staleTime: QUERY_STALE.NOTIFICATIONS,
+    refetchInterval: POLL_INTERVAL.NOTIFICATIONS,
+    refetchIntervalInBackground: false,
+    refetchOnWindowFocus: true,
   });
 
   const markRead = useMutation({

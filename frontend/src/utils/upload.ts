@@ -90,18 +90,26 @@ export async function toFormDataPart(file: LocalFile): Promise<Blob> {
   return file.mimeType && file.mimeType !== blob.type ? new Blob([blob], { type: file.mimeType }) : blob;
 }
 
+const DEFAULT_UPLOAD_TIMEOUT_MS = 45_000;
+
 export async function uploadForm(url: string, opts: UploadOptions): Promise<Response> {
   const form = new FormData();
   for (const [k, v] of Object.entries(opts.fields ?? {})) form.append(k, v);
   for (const [field, file] of Object.entries(opts.files)) {
     form.append(field, await toFormDataPart(file), fileNameFor(file));
   }
+  const ownController = !opts.signal && typeof AbortController !== "undefined" ? new AbortController() : null;
+  const timer = ownController ? setTimeout(() => ownController.abort(), DEFAULT_UPLOAD_TIMEOUT_MS) : null;
   const init = {
     method: opts.method ?? "POST",
     body: form,
     headers: opts.headers, // the runtime adds the multipart boundary
-    signal: opts.signal,
+    signal: opts.signal ?? ownController?.signal,
   };
-  // Branch the call, not the function reference: the two fetches have different RequestInit types.
-  return Platform.OS === "web" ? fetch(url, init) : expoFetch(url, init);
+  try {
+    // Branch the call, not the function reference: the two fetches have different RequestInit types.
+    return await (Platform.OS === "web" ? fetch(url, init) : expoFetch(url, init));
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }

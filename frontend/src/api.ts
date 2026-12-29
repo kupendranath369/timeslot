@@ -86,9 +86,11 @@ export function authHeaders(): Record<string, string> {
 export type ResourceScope = "photo" | "file" | "attendance_report" | "hr_report" | "bulk_template" | "org_logo";
 
 const _rtCache = new Map<string, { rt: string; exp: number }>();
+const _rtInflight = new Map<string, Promise<string | null>>();
 
 export function clearResourceTokenCache() {
   _rtCache.clear();
+  _rtInflight.clear();
 }
 
 export async function getResourceToken(scope: ResourceScope, resourceId = "", forceRefresh = false): Promise<string | null> {
@@ -96,17 +98,27 @@ export async function getResourceToken(scope: ResourceScope, resourceId = "", fo
   const cacheKey = `${token.slice(-12)}:${scope}:${resourceId}`;
   const cached = _rtCache.get(cacheKey);
   if (!forceRefresh && cached && cached.exp > Date.now() + 15_000) return cached.rt;
-  try {
-    const res = await api<{ rt: string; expires_in?: number; expires_in_sec?: number }>("/auth/resource-token", {
-      method: "POST",
-      body: { scope, resource_id: resourceId },
-    });
-    const ttl = res.expires_in_sec ?? res.expires_in ?? 120;
-    _rtCache.set(cacheKey, { rt: res.rt, exp: Date.now() + ttl * 1000 });
-    return res.rt;
-  } catch {
-    return null;
+  if (!forceRefresh) {
+    const inflight = _rtInflight.get(cacheKey);
+    if (inflight) return inflight;
   }
+  const req = (async () => {
+    try {
+      const res = await api<{ rt: string; expires_in?: number; expires_in_sec?: number }>("/auth/resource-token", {
+        method: "POST",
+        body: { scope, resource_id: resourceId },
+      });
+      const ttl = res.expires_in_sec ?? res.expires_in ?? 120;
+      _rtCache.set(cacheKey, { rt: res.rt, exp: Date.now() + ttl * 1000 });
+      return res.rt;
+    } catch {
+      return null;
+    } finally {
+      _rtInflight.delete(cacheKey);
+    }
+  })();
+  _rtInflight.set(cacheKey, req);
+  return req;
 }
 
 export async function buildAuthorizedUrl(url: string, scope: ResourceScope, resourceId = "", forceRefresh = false): Promise<string | null> {

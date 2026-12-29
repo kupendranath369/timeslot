@@ -47,16 +47,29 @@ async function getCurrentCoords(): Promise<{ lat: number; lng: number; accuracy_
             lng: pos.coords.longitude,
             accuracy_m: typeof pos.coords.accuracy === "number" ? Math.round(pos.coords.accuracy) : undefined,
           }),
-        (err) => reject(new Error(err.message || "Location permission denied. Please allow location access.")),
+        (err) => {
+          if (err?.code === 1) {
+            reject(new Error("Location permission denied. Enable location access in your browser settings and try again."));
+          } else if (err?.code === 3) {
+            reject(new Error("Location request timed out. Move to an open area or check GPS and try again."));
+          } else {
+            reject(new Error(err.message || "Unable to read your location. Please check GPS and try again."));
+          }
+        },
         { enableHighAccuracy: true, timeout: 12000, maximumAge: 15000 },
       );
     });
   }
   const { status } = await Location.requestForegroundPermissionsAsync();
   if (status !== "granted") {
-    throw new Error("Location permission is required for Geo Punch");
+    throw new Error("Location permission is required for Geo Punch. Enable location in device settings and retry.");
   }
-  const pos = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.High });
+  const pos = await Promise.race([
+    Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.High }),
+    new Promise<never>((_, reject) =>
+      setTimeout(() => reject(new Error("GPS timed out. Move to an open area and try again.")), 12000),
+    ),
+  ]);
   return {
     lat: pos.coords.latitude,
     lng: pos.coords.longitude,

@@ -1,7 +1,7 @@
 import { Ionicons } from "@react-native-vector-icons/ionicons";
 import { Image } from "expo-image";
 import { router } from "expo-router";
-import { ComponentProps, ReactNode, useEffect, useState } from "react";
+import { ComponentProps, ReactNode, useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Modal,
@@ -378,30 +378,40 @@ export function Avatar({ name, email, photoUrl, size = 40 }: { name?: string; em
   const { colors } = useTheme();
   const isDirect = !!photoUrl && (photoUrl.startsWith("http") || photoUrl.startsWith("blob:") || photoUrl.startsWith("data:") || photoUrl.startsWith("file:"));
   const [signedUri, setSignedUri] = useState<string | undefined>(undefined);
+  const retriedUrlRef = useRef<string>("");
+
+  const pathNoQuery = photoUrl ? photoUrl.split("?")[0] : "";
+  const isPhotoEndpoint = pathNoQuery.startsWith("/me/photo/");
+  const resourceId = isPhotoEndpoint ? pathNoQuery.slice("/me/photo/".length) : pathNoQuery.replace(/^\/files\//, "");
+  const scope = isPhotoEndpoint ? "photo" : "file";
 
   useEffect(() => {
     let active = true;
     if (!photoUrl || isDirect) return;
-    const pathNoQuery = photoUrl.split("?")[0];
-    const isPhotoEndpoint = pathNoQuery.startsWith("/me/photo/");
-    const resourceId = isPhotoEndpoint ? pathNoQuery.slice("/me/photo/".length) : pathNoQuery.replace(/^\/files\//, "");
-    const scope = isPhotoEndpoint ? "photo" : "file";
     buildAuthorizedUrl(`${API_BASE}${photoUrl}`, scope, resourceId).then((url) => {
       if (active && url) setSignedUri(url);
     });
     return () => {
       active = false;
     };
-  }, [photoUrl, isDirect]);
+  }, [photoUrl, isDirect, scope, resourceId]);
+
+  const handleImageError = async () => {
+    if (!photoUrl || isDirect || retriedUrlRef.current === photoUrl) return;
+    retriedUrlRef.current = photoUrl;
+    const fresh = await buildAuthorizedUrl(`${API_BASE}${photoUrl}`, scope, resourceId, true);
+    if (fresh) setSignedUri(fresh);
+  };
 
   const resolved = photoUrl ? (isDirect ? photoUrl : signedUri) : email ? AVATARS[email] : undefined;
   return (
     <View style={{ width: size, height: size, borderRadius: size / 2, backgroundColor: colors.brandTertiary, alignItems: "center", justifyContent: "center", overflow: "hidden" }}>
       {resolved ? (
         <Image
-          key={resolved}
+          key={photoUrl || resolved}
           source={{ uri: resolved }}
-          cachePolicy="none"
+          cachePolicy="memory-disk"
+          onError={handleImageError}
           style={{ width: size, height: size, borderRadius: size / 2 }}
           contentFit="cover"
           transition={150}

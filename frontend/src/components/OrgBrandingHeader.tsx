@@ -11,16 +11,17 @@
  *   auto-refreshed on app foreground / tab visibility, and cleared on logout/account switch.
  */
 import { Ionicons } from "@react-native-vector-icons/ionicons";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import { Image } from "expo-image";
 import { router } from "expo-router";
 import { ReactNode, useEffect, useRef, useState } from "react";
-import { AppState, Platform, Pressable, StyleSheet, Text, View } from "react-native";
+import { Pressable, StyleSheet, Text, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { api, API_BASE, buildAuthorizedUrl } from "@/src/api";
 import { useAuth } from "@/src/auth";
 import { ClockInLogo } from "@/src/components/BrandMark";
+import { QUERY_STALE } from "@/src/query-client";
 import { font, spacing, useTheme } from "@/src/theme";
 
 export type OrgBrandingData = {
@@ -41,42 +42,19 @@ export function resolveBackendAssetUrl(pathOrUrl: string): string {
   return `${backendOrigin}/${pathOrUrl}`;
 }
 
-export function useOrgBranding() {
+export function useOrgBranding(enabled = true) {
   const { user } = useAuth();
-  const qc = useQueryClient();
   const userId = user?.id ?? null;
   const orgId = user?.org_id ?? null;
 
-  const q = useQuery<OrgBrandingData>({
+  return useQuery<OrgBrandingData>({
     queryKey: ["org-branding", userId, orgId],
     queryFn: () => api<OrgBrandingData>("/branding/me"),
-    enabled: !!userId,
-    staleTime: 60_000,
+    enabled: enabled && !!userId,
+    staleTime: QUERY_STALE.BRANDING,
     refetchOnWindowFocus: true,
     refetchOnReconnect: true,
   });
-
-  // Automatically sync branding when app returns to foreground (native) or tab becomes visible (web)
-  useEffect(() => {
-    if (!userId) return;
-    if (Platform.OS === "web" && typeof document !== "undefined") {
-      const onVis = () => {
-        if (document.visibilityState === "visible") {
-          qc.invalidateQueries({ queryKey: ["org-branding", userId, orgId] });
-        }
-      };
-      document.addEventListener("visibilitychange", onVis);
-      return () => document.removeEventListener("visibilitychange", onVis);
-    }
-    const sub = AppState.addEventListener("change", (state) => {
-      if (state === "active") {
-        qc.invalidateQueries({ queryKey: ["org-branding", userId, orgId] });
-      }
-    });
-    return () => sub.remove();
-  }, [userId, orgId, qc]);
-
-  return q;
 }
 
 export function OrgLogoMark({
@@ -96,10 +74,9 @@ export function OrgLogoMark({
 }) {
   const { colors } = useTheme();
   const { user } = useAuth();
-  const brandingQ = useOrgBranding();
-  const data = brandingQ.data;
-
   const isOverride = overrideOrgId !== undefined || overrideOrgName !== undefined || overrideLogoUrl !== undefined;
+  const brandingQ = useOrgBranding(!isOverride);
+  const data = brandingQ.data;
   const orgId = isOverride ? (overrideOrgId ?? null) : (data?.org_id ?? user?.org_id ?? null);
   const orgName = isOverride ? (overrideOrgName || "Organisation") : (data?.org_name || (user?.role === "super_admin" ? "Clock-In" : ""));
   const rawLogoUrl = isOverride ? (overrideLogoUrl ?? null) : (data?.has_logo ? data?.logo_url : null);

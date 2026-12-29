@@ -81,8 +81,8 @@ export function OfflineBanner() {
       />
       <T variant="caption" color="#FFFFFF" style={{ flex: 1 }}>
         {offline
-          ? "You're offline — punches will be saved locally and synced automatically"
-          : "Back online — syncing saved offline punches..."}
+          ? "You're offline — attendance requires an active internet connection. Reconnect and retry."
+          : "Back online — refreshing attendance status..."}
       </T>
     </View>
   );
