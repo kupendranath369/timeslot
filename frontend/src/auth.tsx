@@ -110,11 +110,25 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [authError, setAuthError] = useState("");
   const [googleBusy, setGoogleBusy] = useState(false);
 
+  const clearWebPendingPunchAttempts = () => {
+    if (Platform.OS !== "web" || typeof window === "undefined" || !window.sessionStorage) return;
+    try {
+      const toRemove: string[] = [];
+      for (let i = 0; i < window.sessionStorage.length; i++) {
+        const k = window.sessionStorage.key(i);
+        if (k && k.startsWith("clockin_pending_punch_attempt_")) toRemove.push(k);
+      }
+      for (const k of toRemove) window.sessionStorage.removeItem(k);
+    } catch {}
+  };
+
   const saveSession = useCallback(async (res: AuthResponse) => {
     clearResourceTokenCache();
+    clearWebPendingPunchAttempts();
+    await queryClient.cancelQueries();
+    queryClient.clear();
     setApiToken(res.access_token);
     await storage.secureSet(TOKEN_KEY, res.access_token);
-    queryClient.clear();
     setAuthError("");
     setUser(res.user);
     return res.user;
@@ -125,8 +139,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       await api("/auth/logout", { method: "POST" });
     } catch {}
     clearResourceTokenCache();
+    clearWebPendingPunchAttempts();
     setApiToken(null);
     await storage.secureRemove(TOKEN_KEY);
+    await queryClient.cancelQueries();
     queryClient.clear();
     setUser(null);
   }, []);

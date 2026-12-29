@@ -560,8 +560,11 @@ async def _check_approved_leave(oid: str, user_id: str, biz_date: str) -> dict:
 
 # No-op lifecycle hook for isolated staging crash-injection tests only.
 # Never mutates production behavior unless explicitly monkeypatched in a test harness.
-def _durability_hook(stage: str) -> None:
+def _noop_durability_hook(stage: str) -> None:
     return None
+
+
+_durability_hook = _noop_durability_hook
 
 
 async def _flush_outbox_and_pointer(
@@ -579,19 +582,31 @@ async def _flush_outbox_and_pointer(
     with zero duplicates and zero orphaned multi-document transaction locks.
     """
     _durability_hook("after_attendance_write_before_audit")
+    tasks = []
     if audit_doc:
-        await db.audit_logs.update_one(
-            {"id": audit_doc["id"]},
-            {"$setOnInsert": dict(audit_doc)},
-            upsert=True,
+        tasks.append(
+            db.audit_logs.update_one(
+                {"id": audit_doc["id"]},
+                {"$setOnInsert": dict(audit_doc)},
+                upsert=True,
+            )
         )
-    _durability_hook("after_audit_before_retry_pointer")
     if dedup_key and punch_req_doc is not None:
-        await db.punch_requests.update_one(
-            {"org_id": oid, "request_id": dedup_key},
-            {"$setOnInsert": dict(punch_req_doc)},
-            upsert=True,
+        tasks.append(
+            db.punch_requests.update_one(
+                {"org_id": oid, "request_id": dedup_key},
+                {"$setOnInsert": dict(punch_req_doc)},
+                upsert=True,
+            )
         )
+    if len(tasks) == 2 and _durability_hook is _noop_durability_hook:
+        await asyncio.gather(*tasks)
+    else:
+        if audit_doc:
+            await tasks[0]
+        _durability_hook("after_audit_before_retry_pointer")
+        if dedup_key and punch_req_doc is not None:
+            await tasks[-1]
     _durability_hook("after_retry_pointer_before_commit")
     # Clear pending outbox marker once both audit_logs and punch_requests are durably persisted
     await db.attendance.update_one(

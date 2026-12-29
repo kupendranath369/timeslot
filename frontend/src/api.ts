@@ -87,14 +87,17 @@ export type ResourceScope = "photo" | "file" | "attendance_report" | "hr_report"
 
 const _rtCache = new Map<string, { rt: string; exp: number }>();
 const _rtInflight = new Map<string, Promise<string | null>>();
+let _rtEpoch = 0;
 
 export function clearResourceTokenCache() {
+  _rtEpoch += 1;
   _rtCache.clear();
   _rtInflight.clear();
 }
 
 export async function getResourceToken(scope: ResourceScope, resourceId = "", forceRefresh = false): Promise<string | null> {
   if (!token) return null;
+  const epochAtStart = _rtEpoch;
   const cacheKey = `${token.slice(-12)}:${scope}:${resourceId}`;
   const cached = _rtCache.get(cacheKey);
   if (!forceRefresh && cached && cached.exp > Date.now() + 15_000) return cached.rt;
@@ -108,13 +111,14 @@ export async function getResourceToken(scope: ResourceScope, resourceId = "", fo
         method: "POST",
         body: { scope, resource_id: resourceId },
       });
+      if (_rtEpoch !== epochAtStart) return null;
       const ttl = res.expires_in_sec ?? res.expires_in ?? 120;
       _rtCache.set(cacheKey, { rt: res.rt, exp: Date.now() + ttl * 1000 });
       return res.rt;
     } catch {
       return null;
     } finally {
-      _rtInflight.delete(cacheKey);
+      if (_rtEpoch === epochAtStart) _rtInflight.delete(cacheKey);
     }
   })();
   _rtInflight.set(cacheKey, req);

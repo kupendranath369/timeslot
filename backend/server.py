@@ -18,7 +18,7 @@ from fastapi import APIRouter, Depends, FastAPI, File, HTTPException, Query, Req
 from fastapi.responses import JSONResponse, Response
 from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel, EmailStr, Field
-from pymongo import ASCENDING, DESCENDING, IndexModel
+from pymongo import ASCENDING, DESCENDING, IndexModel, ReturnDocument
 from pymongo.errors import DuplicateKeyError
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.cors import CORSMiddleware
@@ -108,9 +108,15 @@ INDEXES: dict[str, list[IndexModel]] = {
     ],
     "attendance": [
         IndexModel([("user_id", ASCENDING), ("date", ASCENDING)], name="user_date", unique=True),
+        IndexModel([("org_id", ASCENDING), ("id", ASCENDING)], name="org_id_lookup"),
         IndexModel([("org_id", ASCENDING), ("date", ASCENDING)], name="org_date"),
         IndexModel([("date", ASCENDING)], name="date_global_lookup"),
         IndexModel([("org_id", ASCENDING), ("user_id", ASCENDING), ("punch_out", ASCENDING), ("date", DESCENDING)], name="org_user_open_date"),
+        IndexModel(
+            [("org_id", ASCENDING), ("user_id", ASCENDING), ("last_request_id", ASCENDING)],
+            name="org_user_last_req",
+            partialFilterExpression={"last_request_id": {"$type": "string"}},
+        ),
         IndexModel(
             [("punch_out", ASCENDING), ("missed_checkout_processed_at", ASCENDING), ("org_id", ASCENDING), ("_id", ASCENDING)],
             name="missed_checkout_open_partial",
@@ -163,6 +169,10 @@ INDEXES: dict[str, list[IndexModel]] = {
     "auth_rate_limits": [
         IndexModel([("key", ASCENDING), ("at", DESCENDING)], name="key_at"),
         IndexModel([("created_at_dt", ASCENDING)], name="auth_rate_limits_ttl", expireAfterSeconds=3600),
+    ],
+    "api_rate_limits": [
+        IndexModel([("key", ASCENDING), ("window", ASCENDING)], name="key_window_unique", unique=True),
+        IndexModel([("expires_at_dt", ASCENDING)], name="api_rate_limits_ttl", expireAfterSeconds=0),
     ],
     "email_outbox": [
         IndexModel([("org_id", ASCENDING), ("created_at", DESCENDING)], name="org_created_desc"),
@@ -2363,14 +2373,28 @@ app.add_middleware(
     allow_headers=["Authorization", "Content-Type", "X-Biometric-Key"],
 )
 
-# Stage 5F.2B: Campus-Wi-Fi-safe rate limiter
+# Stage 5F.2B / 5F.2D.1: Campus-Wi-Fi-safe rate limiter with optional MongoDB atomic multi-worker store.
 # - Verified authenticated JWT traffic is keyed per user (`user:{org}:{sub}`) with a high
 #   per-IP safety-net cap so hundreds of employees sharing one campus NAT IP never hit 429.
 # - Unauthenticated or invalid-token traffic remains strictly IP-rate-limited.
+# - RATE_LIMIT_STORE: "auto" (default: "mongo" if WEB_CONCURRENCY > 1 else "memory"), "mongo", or "memory".
+# - If the shared MongoDB store fails, gracefully falls back to the local sliding-window limiter.
 _rate_buckets: dict[str, list[float]] = {}
 RATE_LIMIT_USER_PER_MIN = max(30, int(os.environ.get("RATE_LIMIT_USER_PER_MIN", "120")))
 RATE_LIMIT_UNAUTH_IP_PER_MIN = max(30, int(os.environ.get("RATE_LIMIT_UNAUTH_IP_PER_MIN", "120")))
 RATE_LIMIT_AUTH_IP_PER_MIN = max(300, int(os.environ.get("RATE_LIMIT_AUTH_IP_PER_MIN", "3000")))
+
+
+def _use_shared_mongo_rate_limit() -> bool:
+    mode = (os.environ.get("RATE_LIMIT_STORE") or "auto").strip().lower()
+    if mode == "mongo":
+        return True
+    if mode == "memory":
+        return False
+    try:
+        return int(os.environ.get("WEB_CONCURRENCY", "1")) > 1
+    except ValueError:
+        return False
 
 
 def _verified_rate_limit_user_key(request: Request) -> Optional[str]:
@@ -2405,6 +2429,35 @@ def _check_sliding_window(bucket_key: str, limit: int, now_ts: float) -> bool:
     return True
 
 
+async def _check_rate_limit(bucket_key: str, limit: int, now_ts: float) -> bool:
+    if not _use_shared_mongo_rate_limit():
+        return _check_sliding_window(bucket_key, limit, now_ts)
+    window_id = int(now_ts // 60)
+    expires_dt = datetime.fromtimestamp((window_id + 2) * 60, tz=timezone.utc)
+    try:
+        doc = await db.api_rate_limits.find_one_and_update(
+            {"key": bucket_key, "window": window_id},
+            {"$inc": {"count": 1}, "$setOnInsert": {"expires_at_dt": expires_dt}},
+            upsert=True,
+            return_document=ReturnDocument.AFTER,
+        )
+        return int((doc or {}).get("count", 1)) <= limit
+    except DuplicateKeyError:
+        # Rare race on simultaneous first upsert in a fresh window: retry increment once
+        try:
+            doc = await db.api_rate_limits.find_one_and_update(
+                {"key": bucket_key, "window": window_id},
+                {"$inc": {"count": 1}},
+                return_document=ReturnDocument.AFTER,
+            )
+            return int((doc or {}).get("count", 1)) <= limit
+        except Exception:
+            return _check_sliding_window(bucket_key, limit, now_ts)
+    except Exception as exc:
+        logger.warning("Shared MongoDB rate-limit fallback to local memory: %s", type(exc).__name__)
+        return _check_sliding_window(bucket_key, limit, now_ts)
+
+
 @app.middleware("http")
 async def rate_limit_middleware(request: Request, call_next):
     if request.url.path not in ("/health", "/api/health"):
@@ -2413,12 +2466,14 @@ async def rate_limit_middleware(request: Request, call_next):
         user_key = _verified_rate_limit_user_key(request)
         if user_key:
             # Per-user limit + high-ceiling campus IP abuse safety net
-            if not _check_sliding_window(user_key, RATE_LIMIT_USER_PER_MIN, now_ts) or not _check_sliding_window(
-                f"authip:{ip}", RATE_LIMIT_AUTH_IP_PER_MIN, now_ts
-            ):
+            ok_user, ok_ip = await asyncio.gather(
+                _check_rate_limit(user_key, RATE_LIMIT_USER_PER_MIN, now_ts),
+                _check_rate_limit(f"authip:{ip}", RATE_LIMIT_AUTH_IP_PER_MIN, now_ts),
+            )
+            if not ok_user or not ok_ip:
                 return Response(content='{"detail":"Rate limit exceeded. Try again shortly."}', status_code=429, media_type="application/json")
         else:
-            if not _check_sliding_window(f"ip:{ip}", RATE_LIMIT_UNAUTH_IP_PER_MIN, now_ts):
+            if not (await _check_rate_limit(f"ip:{ip}", RATE_LIMIT_UNAUTH_IP_PER_MIN, now_ts)):
                 return Response(content='{"detail":"Rate limit exceeded. Try again shortly."}', status_code=429, media_type="application/json")
     import time as _t
     from utils.monitoring import record_request_latency, record_system_error
