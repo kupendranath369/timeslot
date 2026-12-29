@@ -43,7 +43,7 @@ from core import (
     current_user,
     db,
     get_client_ip,
-    hash_pw,
+    hash_pw_async,
     make_token,
     new_id,
     now_utc,
@@ -921,7 +921,7 @@ async def register_employee_complete(body: RegisterCompleteIn, request: Request)
             eligibility_filter,
             {
                 "$set": {
-                    "password_hash": hash_pw(body.password),
+                    "password_hash": await hash_pw_async(body.password),
                     "account_status": "active",
                     "auth_activated": True,
                     "email_verified": True,
@@ -1146,7 +1146,7 @@ async def reset_password(body: ResetPasswordIn, request: Request):
     await db.users.update_one(
         {"id": user["id"], "org_id": tok_doc["org_id"]},
         {
-            "$set": {"password_hash": hash_pw(body.new_password), "account_status": "active", "auth_activated": True, "password_updated_at": now_iso},
+            "$set": {"password_hash": await hash_pw_async(body.new_password), "account_status": "active", "auth_activated": True, "password_updated_at": now_iso},
             "$inc": {"token_version": 1},
         },
     )

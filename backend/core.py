@@ -1,4 +1,6 @@
+import asyncio
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import hmac
 import json
@@ -25,7 +27,15 @@ ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / ".env")
 
 mongo_url = os.environ["MONGO_URL"]
-client = AsyncIOMotorClient(mongo_url)
+client = AsyncIOMotorClient(
+    mongo_url,
+    maxPoolSize=max(5, int(os.environ.get("MONGO_MAX_POOL_SIZE", "25"))),
+    minPoolSize=max(0, int(os.environ.get("MONGO_MIN_POOL_SIZE", "2"))),
+    maxIdleTimeMS=max(10000, int(os.environ.get("MONGO_MAX_IDLE_MS", "60000"))),
+    connectTimeoutMS=max(1000, int(os.environ.get("MONGO_CONNECT_TIMEOUT_MS", "5000"))),
+    serverSelectionTimeoutMS=max(1000, int(os.environ.get("MONGO_SERVER_SELECTION_TIMEOUT_MS", "5000"))),
+    socketTimeoutMS=max(5000, int(os.environ.get("MONGO_SOCKET_TIMEOUT_MS", "20000"))),
+)
 db = client[os.environ["DB_NAME"]]
 
 JWT_SECRET = os.environ["JWT_SECRET"]
@@ -135,12 +145,35 @@ def new_activation_code() -> str:
     return f"{random.SystemRandom().randint(0, 999999):06d}"
 
 
+_BCRYPT_MAX_CONCURRENCY = max(1, int(os.environ.get("BCRYPT_MAX_CONCURRENCY", "4")))
+_BCRYPT_EXECUTOR = ThreadPoolExecutor(max_workers=_BCRYPT_MAX_CONCURRENCY, thread_name_prefix="clockin-bcrypt")
+
+
 def hash_pw(pw: str) -> str:
     return bcrypt.hashpw(pw.encode(), bcrypt.gensalt()).decode()
 
 
 def verify_pw(pw: str, hashed: Optional[str]) -> bool:
-    return bool(hashed) and bcrypt.checkpw(pw.encode(), hashed.encode())
+    if not hashed:
+        return False
+    try:
+        return bcrypt.checkpw(pw.encode(), hashed.encode())
+    except Exception:
+        return False
+
+
+async def hash_pw_async(pw: str) -> str:
+    """Offload CPU-bound bcrypt hashing to a bounded thread pool without blocking the event loop."""
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(_BCRYPT_EXECUTOR, hash_pw, pw)
+
+
+async def verify_pw_async(pw: str, hashed: Optional[str]) -> bool:
+    """Offload CPU-bound bcrypt verification to a bounded thread pool without blocking the event loop."""
+    if not hashed:
+        return False
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(_BCRYPT_EXECUTOR, verify_pw, pw, hashed)
 
 
 DEFAULT_LEAVE_WORKFLOW = ["hod", "principal"]

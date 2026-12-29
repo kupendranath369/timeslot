@@ -40,6 +40,7 @@ from core import (
     db,
     get_client_ip,
     hash_pw,
+    hash_pw_async,
     haversine_m,
     logger,
     make_token,
@@ -59,6 +60,7 @@ from core import (
     validate_jwt_secret_config,
     validate_new_password,
     verify_pw,
+    verify_pw_async,
 )
 from routers import biometric_hw, employee_auth, employees_ext, organisations, phase_a_hrms, privacy_monitoring, role_dashboards, smart_attendance, stage3_institutional, stage3c_hr_payroll, stage3d_education, super_admin
 from services.attendance_service import (
@@ -88,16 +90,26 @@ ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / ".env")
 
 INDEXES: dict[str, list[IndexModel]] = {
-    "organisations": [IndexModel([("id", ASCENDING)], name="id", unique=True), IndexModel([("joining_code", ASCENDING)], name="joining_code", unique=True)],
+    "organisations": [
+        IndexModel([("id", ASCENDING)], name="id", unique=True),
+        IndexModel([("joining_code", ASCENDING)], name="joining_code", unique=True),
+        IndexModel([("official_email", ASCENDING)], name="official_email"),
+        IndexModel([("status", ASCENDING), ("created_at", DESCENDING)], name="status_created_desc"),
+    ],
     "users": [
         IndexModel([("email", ASCENDING)], name="email", unique=True),
         IndexModel([("id", ASCENDING)], name="id", unique=True),
         IndexModel([("org_id", ASCENDING), ("employee_code", ASCENDING)], name="org_employee_code_unique", unique=True, partialFilterExpression={"org_id": {"$type": "string"}}),
+        IndexModel([("employee_code", ASCENDING)], name="employee_code_lookup"),
+        IndexModel([("org_id", ASCENDING), ("active", ASCENDING), ("role", ASCENDING)], name="org_active_role"),
+        IndexModel([("org_id", ASCENDING), ("department", ASCENDING), ("active", ASCENDING)], name="org_dept_active"),
+        IndexModel([("org_id", ASCENDING), ("manager_id", ASCENDING), ("active", ASCENDING)], name="org_mgr_active"),
         IndexModel([("google_email", ASCENDING)], name="google_email"),
     ],
     "attendance": [
         IndexModel([("user_id", ASCENDING), ("date", ASCENDING)], name="user_date", unique=True),
         IndexModel([("org_id", ASCENDING), ("date", ASCENDING)], name="org_date"),
+        IndexModel([("date", ASCENDING)], name="date_global_lookup"),
         IndexModel([("org_id", ASCENDING), ("user_id", ASCENDING), ("punch_out", ASCENDING), ("date", DESCENDING)], name="org_user_open_date"),
         IndexModel(
             [("punch_out", ASCENDING), ("missed_checkout_processed_at", ASCENDING), ("org_id", ASCENDING), ("_id", ASCENDING)],
@@ -111,13 +123,30 @@ INDEXES: dict[str, list[IndexModel]] = {
         ),
     ],
     "leaves": [
+        IndexModel([("org_id", ASCENDING), ("id", ASCENDING)], name="org_id_lookup"),
         IndexModel([("org_id", ASCENDING), ("user_id", ASCENDING), ("created_at", DESCENDING)], name="org_user_created"),
+        IndexModel([("org_id", ASCENDING), ("status", ASCENDING), ("created_at", DESCENDING)], name="org_status_created_desc"),
+        IndexModel([("org_id", ASCENDING), ("department", ASCENDING), ("status", ASCENDING)], name="org_dept_status"),
         IndexModel([("org_id", ASCENDING), ("user_id", ASCENDING), ("status", ASCENDING), ("from_date", ASCENDING), ("to_date", ASCENDING)], name="org_user_status_dates"),
         IndexModel([("approver_id", ASCENDING), ("status", ASCENDING)], name="approver_status"),
     ],
-    "regularizations": [IndexModel([("org_id", ASCENDING), ("user_id", ASCENDING), ("created_at", DESCENDING)], name="org_user_created"), IndexModel([("approver_id", ASCENDING), ("status", ASCENDING)], name="approver_status")],
-    "claims": [IndexModel([("org_id", ASCENDING), ("user_id", ASCENDING), ("created_at", DESCENDING)], name="org_user_created"), IndexModel([("approver_id", ASCENDING), ("status", ASCENDING)], name="approver_status")],
-    "payslips": [IndexModel([("user_id", ASCENDING), ("month", DESCENDING)], name="user_month", unique=True)],
+    "regularizations": [
+        IndexModel([("org_id", ASCENDING), ("id", ASCENDING)], name="org_id_lookup"),
+        IndexModel([("org_id", ASCENDING), ("user_id", ASCENDING), ("created_at", DESCENDING)], name="org_user_created"),
+        IndexModel([("org_id", ASCENDING), ("status", ASCENDING), ("created_at", DESCENDING)], name="org_status_created_desc"),
+        IndexModel([("approver_id", ASCENDING), ("status", ASCENDING)], name="approver_status"),
+    ],
+    "claims": [
+        IndexModel([("org_id", ASCENDING), ("id", ASCENDING)], name="org_id_lookup"),
+        IndexModel([("org_id", ASCENDING), ("user_id", ASCENDING), ("created_at", DESCENDING)], name="org_user_created"),
+        IndexModel([("org_id", ASCENDING), ("status", ASCENDING), ("created_at", DESCENDING)], name="org_status_created_desc"),
+        IndexModel([("approver_id", ASCENDING), ("status", ASCENDING)], name="approver_status"),
+    ],
+    "payslips": [
+        IndexModel([("user_id", ASCENDING), ("month", DESCENDING)], name="user_month", unique=True),
+        IndexModel([("org_id", ASCENDING), ("month", DESCENDING)], name="org_month_desc"),
+        IndexModel([("org_id", ASCENDING), ("id", ASCENDING)], name="org_id_lookup"),
+    ],
     "announcements": [IndexModel([("org_id", ASCENDING), ("created_at", DESCENDING)], name="org_created_desc")],
     "auth_attempts": [
         IndexModel([("key", ASCENDING)], name="key", unique=True),
@@ -125,7 +154,6 @@ INDEXES: dict[str, list[IndexModel]] = {
     ],
     "auth_tokens": [
         IndexModel([("kind", ASCENDING), ("token_hash", ASCENDING)], name="kind_token_hash"),
-        IndexModel([("user_id", ASCENDING), ("kind", ASCENDING)], name="user_kind"),
         IndexModel([("user_id", ASCENDING), ("kind", ASCENDING), ("created_at", DESCENDING)], name="user_kind_created_desc"),
         IndexModel([("expires_at_dt", ASCENDING)], name="auth_tokens_ttl", expireAfterSeconds=0),
     ],
@@ -148,6 +176,7 @@ INDEXES: dict[str, list[IndexModel]] = {
     "punch_requests": [IndexModel([("org_id", ASCENDING), ("request_id", ASCENDING)], name="org_punch_req", unique=True)],
     "notifications": [
         IndexModel([("user_id", ASCENDING), ("created_at", DESCENDING)], name="user_created_desc"),
+        IndexModel([("org_id", ASCENDING), ("user_id", ASCENDING), ("created_at", DESCENDING)], name="org_user_created_desc"),
         IndexModel([("org_id", ASCENDING), ("user_id", ASCENDING), ("read", ASCENDING)], name="org_user_read"),
         IndexModel(
             [("org_id", ASCENDING), ("dedup_key", ASCENDING)],
@@ -160,8 +189,13 @@ INDEXES: dict[str, list[IndexModel]] = {
         IndexModel([("id", ASCENDING)], name="audit_id_unique", unique=True, sparse=True),
         IndexModel([("org_id", ASCENDING), ("created_at", DESCENDING)], name="org_created_desc"),
         IndexModel([("org_id", ASCENDING), ("at", DESCENDING)], name="org_at_desc"),
+        IndexModel([("created_at", DESCENDING)], name="created_at_desc"),
+        IndexModel([("org_id", ASCENDING), ("entity_type", ASCENDING), ("entity_id", ASCENDING)], name="org_entity_lookup"),
     ],
-    "rosters": [IndexModel([("org_id", ASCENDING), ("scope", ASCENDING), ("user_id", ASCENDING), ("effective_from", DESCENDING)], name="org_scope_user_eff")],
+    "rosters": [
+        IndexModel([("org_id", ASCENDING), ("scope", ASCENDING), ("user_id", ASCENDING), ("effective_from", DESCENDING)], name="org_scope_user_eff"),
+        IndexModel([("org_id", ASCENDING), ("scope", ASCENDING), ("effective_from", DESCENDING)], name="org_scope_eff"),
+    ],
     "policy_history": [IndexModel([("org_id", ASCENDING), ("at", DESCENDING)], name="org_at_desc")],
     "designations": [IndexModel([("org_id", ASCENDING), ("name", ASCENDING)], name="org_name")],
     "departments": [IndexModel([("org_id", ASCENDING), ("name", ASCENDING)], name="org_name")],
@@ -170,7 +204,6 @@ INDEXES: dict[str, list[IndexModel]] = {
     "settings": [IndexModel([("org_id", ASCENDING), ("id", ASCENDING)], name="org_setting_id")],
     "files": [IndexModel([("storage_path", ASCENDING)], name="storage_path", unique=True), IndexModel([("org_id", ASCENDING), ("owner_id", ASCENDING)], name="org_owner")],
     "privacy_purge_locks": [IndexModel([("expires_at", ASCENDING)], name="expires_at")],
-    "rosters": [IndexModel([("org_id", ASCENDING), ("scope", ASCENDING), ("effective_from", DESCENDING)], name="org_scope_eff")],
     "biometric_devices": [IndexModel([("org_id", ASCENDING), ("id", ASCENDING)], name="org_dev_id", unique=True)],
     "biometric_mappings": [IndexModel([("org_id", ASCENDING), ("device_id", ASCENDING), ("device_employee_code", ASCENDING)], name="org_dev_emp", unique=True)],
     "biometric_sync_logs": [IndexModel([("org_id", ASCENDING), ("created_at", DESCENDING)], name="org_bio_sync_desc")],
@@ -201,17 +234,62 @@ INDEXES: dict[str, list[IndexModel]] = {
         IndexModel([("id", ASCENDING)], name="id", unique=True),
         IndexModel([("token_hash", ASCENDING)], name="token_hash", unique=True),
         IndexModel([("org_id", ASCENDING), ("status", ASCENDING), ("created_at", DESCENDING)], name="org_status_created"),
+        IndexModel([("expires_at_dt", ASCENDING)], name="hr_invitations_ttl", expireAfterSeconds=0),
+        IndexModel([("status", ASCENDING), ("expires_at", ASCENDING)], name="status_expires_at"),
     ],
 }
 
 
+async def ensure_pending_regularization_unique_index() -> bool:
+    """
+    Non-destructive pre-audit before creating the unique partial index on
+    regularizations(org_id, user_id, date) where status='pending'.
+    Never deletes existing duplicate documents; skips index creation and logs a
+    warning if duplicates already exist so HR/ops can reconcile them safely.
+    """
+    try:
+        dups = await db.regularizations.aggregate([
+            {"$match": {"status": "pending"}},
+            {"$group": {"_id": {"org_id": "$org_id", "user_id": "$user_id", "date": "$date"}, "count": {"$sum": 1}}},
+            {"$match": {"count": {"$gt": 1}}},
+            {"$limit": 20},
+        ]).to_list(20)
+        if dups:
+            logger.warning(
+                "Skipping reg_pending_org_user_date_unique creation: %d duplicate pending regularization group(s) exist (non-destructive audit; manual cleanup required)",
+                len(dups),
+            )
+            return False
+        await db.regularizations.create_indexes([
+            IndexModel(
+                [("org_id", ASCENDING), ("user_id", ASCENDING), ("date", ASCENDING)],
+                name="reg_pending_org_user_date_unique",
+                unique=True,
+                partialFilterExpression={"status": "pending"},
+            )
+        ])
+        return True
+    except Exception as exc:
+        logger.error("ensure_pending_regularization_unique_index: %s", exc)
+        return False
+
+
 async def ensure_indexes() -> None:
-    for collection, models in INDEXES.items():
-        for model in models:
-            try:
-                await db[collection].create_indexes([model])
-            except Exception as exc:
-                logger.error("ensure_indexes(%s.%s): %s", collection, model.document["name"], exc)
+    async def _ensure_coll(collection: str, models: list[IndexModel]) -> None:
+        try:
+            await db[collection].create_indexes(models)
+        except Exception:
+            for model in models:
+                try:
+                    await db[collection].create_indexes([model])
+                except Exception as exc:
+                    logger.error("ensure_indexes(%s.%s): %s", collection, model.document["name"], exc)
+
+    items = list(INDEXES.items())
+    batch_size = 8
+    for i in range(0, len(items), batch_size):
+        await asyncio.gather(*(_ensure_coll(c, m) for c, m in items[i:i + batch_size]))
+    await ensure_pending_regularization_unique_index()
 
 
 from utils.sentry_config import capture_exception_safe, init_sentry
@@ -278,17 +356,7 @@ def new_id() -> str:
     return str(uuid.uuid4())
 
 
-def hash_pw(pw: str) -> str:
-    return bcrypt.hashpw(pw.encode(), bcrypt.gensalt()).decode()
-
-
-def verify_pw(pw: str, hashed: Optional[str]) -> bool:
-    if not hashed:
-        return False
-    try:
-        return bcrypt.checkpw(pw.encode(), hashed.encode())
-    except ValueError:
-        return False
+# hash_pw / verify_pw / hash_pw_async / verify_pw_async are imported from core.py
 
 
 # make_token and public_user are imported from core.py (single source of truth with token_version & roles)
@@ -574,9 +642,10 @@ async def check_lock(key: str):
 async def record_failure(key: str):
     rec = await db.auth_attempts.find_one({"key": key}, NO_ID) or {"count": 0}
     count = rec.get("count", 0) + 1
-    upd = {"key": key, "count": count, "updated_at": now_utc().isoformat()}
+    now_dt = now_utc()
+    upd = {"key": key, "count": count, "updated_at": now_dt.isoformat(), "updated_at_dt": now_dt}
     if count >= MAX_ATTEMPTS:
-        upd.update({"count": 0, "locked_until": (now_utc() + timedelta(minutes=LOCK_MINUTES)).isoformat()})
+        upd.update({"count": 0, "locked_until": (now_dt + timedelta(minutes=LOCK_MINUTES)).isoformat()})
     await db.auth_attempts.update_one({"key": key}, {"$set": upd}, upsert=True)
 
 
@@ -620,7 +689,7 @@ async def login(body: LoginIn):
             raise HTTPException(403, "Your organisation account is inactive. Please contact your HR administrator.")
     if user and str(user.get("account_status") or "").lower() in ("suspended", "deactivated"):
         raise HTTPException(403, "Your account is suspended or deactivated. Please contact your HR administrator.")
-    if not user or not verify_pw(body.password, user.get("password_hash")) or not user.get("active", True):
+    if not user or not (await verify_pw_async(body.password, user.get("password_hash"))) or not user.get("active", True):
         await record_failure(key)
         raise HTTPException(401, "Incorrect Employee ID or password")
     await clear_failures(key)
@@ -695,7 +764,7 @@ async def activate(body: ActivateIn):
         {"id": user["id"], "org_id": user["org_id"]},
         {
             "$set": {
-                "password_hash": hash_pw(body.password),
+                "password_hash": await hash_pw_async(body.password),
                 "account_status": "active",
                 "auth_activated": True,
                 "email_verified": True,
@@ -732,14 +801,14 @@ async def change_password(body: ChangePasswordIn, user: dict = Depends(current_u
     user_q = {"id": user["id"]} if is_sa else org_filter(user, {"id": user["id"]})
     oid = None if is_sa else org_id_of(user)
     full_user = await db.users.find_one(user_q, NO_ID)
-    if not full_user or not verify_pw(body.current_password, full_user.get("password_hash")):
+    if not full_user or not (await verify_pw_async(body.current_password, full_user.get("password_hash"))):
         raise HTTPException(401, "Current password is incorrect")
     now_iso = now_utc().isoformat()
     await db.users.update_one(
         user_q,
         {
             "$set": {
-                "password_hash": hash_pw(body.new_password),
+                "password_hash": await hash_pw_async(body.new_password),
                 "must_change_password": False,
                 "password_updated_at": now_iso,
             },
@@ -1069,7 +1138,10 @@ async def regularize(body: RegularizeIn, user: dict = Depends(current_user)):
         ],
         "created_at": now_iso,
     }
-    await db.regularizations.insert_one(dict(doc))
+    try:
+        await db.regularizations.insert_one(dict(doc))
+    except DuplicateKeyError:
+        raise HTTPException(400, "A pending regularization request already exists for this date.")
     await record_audit(oid, user["id"], "regularization_submitted", "regularization", doc["id"], before=original_rec, after=body.model_dump())
     return {k: v for k, v in doc.items() if k != "_id"}
 
@@ -2087,6 +2159,12 @@ async def migrate_multitenant_v2():
     # Secure Super Admin bootstrapping via environment variables only (never hardcode production credentials)
     await bootstrap_superadmin_from_env()
 
+    # Stage 5F.2B: Skip repeated full-collection migration scans on subsequent boots once completed
+    force_mig = os.environ.get("FORCE_STARTUP_MIGRATION", "").strip().lower() == "true"
+    mig_marker = await db.meta.find_one({"id": "multitenant_v2_migrated"}, {"_id": 0, "id": 1})
+    if mig_marker and not force_mig:
+        return
+
     # Quarantine any legacy orphan records missing org_id (NEVER auto-assign unknown ownership)
     for coll_name in ("users", "attendance", "leaves", "regularizations", "claims", "payslips", "announcements", "holidays", "offices", "settings", "files"):
         q: dict = {"org_id": {"$exists": False}}
@@ -2156,6 +2234,11 @@ async def migrate_multitenant_v2():
     if await db.departments.count_documents({"org_id": DEFAULT_ORG_ID}) == 0:
         for dname, dcode in [("Engineering", "ENG"), ("People Ops", "HR"), ("Design", "DES")]:
             await db.departments.insert_one({"id": new_id(), "org_id": DEFAULT_ORG_ID, "name": dname, "code": dcode, "head_user_id": None, "created_at": now_utc().isoformat()})
+    await db.meta.update_one(
+        {"id": "multitenant_v2_migrated"},
+        {"$set": {"id": "multitenant_v2_migrated", "version": 2, "completed_at": now_utc().isoformat()}},
+        upsert=True,
+    )
 
 
 async def seed_sunrise_demo():
@@ -2280,8 +2363,46 @@ app.add_middleware(
     allow_headers=["Authorization", "Content-Type", "X-Biometric-Key"],
 )
 
-# Lightweight per-IP API rate limiter (240 requests / 60s)
+# Stage 5F.2B: Campus-Wi-Fi-safe rate limiter
+# - Verified authenticated JWT traffic is keyed per user (`user:{org}:{sub}`) with a high
+#   per-IP safety-net cap so hundreds of employees sharing one campus NAT IP never hit 429.
+# - Unauthenticated or invalid-token traffic remains strictly IP-rate-limited.
 _rate_buckets: dict[str, list[float]] = {}
+RATE_LIMIT_USER_PER_MIN = max(30, int(os.environ.get("RATE_LIMIT_USER_PER_MIN", "120")))
+RATE_LIMIT_UNAUTH_IP_PER_MIN = max(30, int(os.environ.get("RATE_LIMIT_UNAUTH_IP_PER_MIN", "120")))
+RATE_LIMIT_AUTH_IP_PER_MIN = max(300, int(os.environ.get("RATE_LIMIT_AUTH_IP_PER_MIN", "3000")))
+
+
+def _verified_rate_limit_user_key(request: Request) -> Optional[str]:
+    auth = request.headers.get("authorization") or ""
+    if not auth.lower().startswith("bearer "):
+        return None
+    tok = auth[7:].strip()
+    if not tok:
+        return None
+    try:
+        payload = jwt.decode(tok, JWT_SECRET, algorithms=[JWT_ALG])
+        sub = payload.get("sub")
+        if not sub:
+            return None
+        oid = payload.get("org_id") or "global"
+        return f"user:{oid}:{sub}"
+    except Exception:
+        return None
+
+
+def _check_sliding_window(bucket_key: str, limit: int, now_ts: float) -> bool:
+    if len(_rate_buckets) > 10000:
+        stale = [k for k, v in _rate_buckets.items() if not v or now_ts - v[-1] >= 60.0]
+        for k in stale:
+            _rate_buckets.pop(k, None)
+    bucket = [t for t in _rate_buckets.get(bucket_key, []) if now_ts - t < 60.0]
+    if len(bucket) >= limit:
+        _rate_buckets[bucket_key] = bucket
+        return False
+    bucket.append(now_ts)
+    _rate_buckets[bucket_key] = bucket
+    return True
 
 
 @app.middleware("http")
@@ -2289,16 +2410,16 @@ async def rate_limit_middleware(request: Request, call_next):
     if request.url.path not in ("/health", "/api/health"):
         ip = get_client_ip(request)
         now_ts = now_utc().timestamp()
-        # Bound in-memory rate-limit dict to prevent unbounded memory growth
-        if len(_rate_buckets) > 5000:
-            stale = [k for k, v in _rate_buckets.items() if not v or now_ts - v[-1] >= 60.0]
-            for k in stale:
-                _rate_buckets.pop(k, None)
-        bucket = [t for t in _rate_buckets.get(ip, []) if now_ts - t < 60.0]
-        if len(bucket) >= 240:
-            return Response(content='{"detail":"Rate limit exceeded. Try again shortly."}', status_code=429, media_type="application/json")
-        bucket.append(now_ts)
-        _rate_buckets[ip] = bucket
+        user_key = _verified_rate_limit_user_key(request)
+        if user_key:
+            # Per-user limit + high-ceiling campus IP abuse safety net
+            if not _check_sliding_window(user_key, RATE_LIMIT_USER_PER_MIN, now_ts) or not _check_sliding_window(
+                f"authip:{ip}", RATE_LIMIT_AUTH_IP_PER_MIN, now_ts
+            ):
+                return Response(content='{"detail":"Rate limit exceeded. Try again shortly."}', status_code=429, media_type="application/json")
+        else:
+            if not _check_sliding_window(f"ip:{ip}", RATE_LIMIT_UNAUTH_IP_PER_MIN, now_ts):
+                return Response(content='{"detail":"Rate limit exceeded. Try again shortly."}', status_code=429, media_type="application/json")
     import time as _t
     from utils.monitoring import record_request_latency, record_system_error
     t0 = _t.perf_counter()

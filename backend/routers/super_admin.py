@@ -15,7 +15,7 @@ from core import (
     NO_ID,
     current_user,
     db,
-    hash_pw,
+    hash_pw_async,
     make_token,
     new_id,
     new_joining_code,
@@ -868,7 +868,7 @@ async def accept_hr_invitation(body: AcceptHrInvitationIn):
         {"id": inv["user_id"], "org_id": inv["org_id"]},
         {
             "$set": {
-                "password_hash": hash_pw(body.password),
+                "password_hash": await hash_pw_async(body.password),
                 "account_status": "active",
                 "auth_activated": True,
                 "email_verified": True,
