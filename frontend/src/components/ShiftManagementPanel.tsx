@@ -1,14 +1,22 @@
 /**
- * Stage 5F.2E.3C — Consolidated HR Admin Shift Management Workspace (Aqua Crystal Design).
+ * Stage 5F.2E.4 — Simplified Aqua Crystal HR Admin Shift Management & Summary Dashboard.
  * Located under HR Admin > Settings > Shift Management.
- * Four sections: Shifts | Assignments | Shift History | Attendance Preview.
+ *
+ * Features:
+ * - 4 clickable institution-scoped Summary Cards (Total, Assigned, Unassigned, Active Shifts)
+ * - Paginated, searchable Employee Shift Overview (desktop table / mobile cards)
+ * - Shift Templates CRUD (with AM/PM TimePicker12h & CalendarDatePicker)
+ * - Plain-language Assign Shift (Employees, Temporary Shift, By Designation, By Department)
+ * - Bulk assignment with existing-shift preview & detailed confirmation summary
+ * - Shift History & Dry-Run Attendance Preview
  */
 import { Ionicons } from "@react-native-vector-icons/ionicons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useMemo, useState } from "react";
-import { Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, View } from "react-native";
+import { Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, useWindowDimensions, View } from "react-native";
 
 import { api } from "@/src/api";
+import { CalendarDatePicker } from "@/src/components/CalendarDatePicker";
 import { TimePicker12h } from "@/src/components/TimePicker12h";
 import { Button, Card, Field, T } from "@/src/components/ui";
 import { spacing, useTheme } from "@/src/theme";
@@ -16,6 +24,7 @@ import { useToast } from "@/src/toast";
 import {
   buildShiftApiPayload,
   createDefaultShiftForm,
+  formatDateDDMMYYYY,
   formatSaturdayRuleLabel,
   formatTime12h,
   formatWorkingDaysSummary,
@@ -24,21 +33,34 @@ import {
   SATURDAY_RULE_OPTIONS,
   ShiftFormState,
   TEMPLATE_TYPE_OPTIONS,
+  todayInTimezone,
   validateShiftForm,
   WEEKDAY_OPTIONS,
 } from "@/src/utils/shift-helpers";
 
-type SubTab = "shifts" | "assignments" | "history" | "preview";
-type AssignMode = "employees" | "department" | "designation" | "override";
+type SubTab = "employees" | "shifts" | "assignments" | "history" | "preview";
+type AssignMode = "employees" | "override" | "designation" | "department";
+type OverviewStatus = "all" | "assigned" | "unassigned" | "default_shift";
 
 export function ShiftManagementPanel() {
   const { colors } = useTheme();
+  const { width } = useWindowDimensions();
+  const isDesktop = width >= 900;
+  const isTabletUp = width >= 768;
   const qc = useQueryClient();
   const toast = useToast();
 
-  const [subTab, setSubTab] = useState<SubTab>("shifts");
+  const [subTab, setSubTab] = useState<SubTab>("employees");
   const [searchText, setSearchText] = useState("");
   const [statusFilter, setStatusFilter] = useState<"all" | "active" | "inactive">("all");
+
+  // Employee Shift Overview filters & pagination
+  const [ovSearch, setOvSearch] = useState("");
+  const [ovStatus, setOvStatus] = useState<OverviewStatus>("all");
+  const [ovDept, setOvDept] = useState<string>("all");
+  const [ovDesig, setOvDesig] = useState<string>("all");
+  const [ovShiftId, setOvShiftId] = useState<string>("all");
+  const [ovPage, setOvPage] = useState<number>(1);
 
   // Create / Edit Shift Form state
   const [formOpen, setFormOpen] = useState(false);
@@ -46,18 +68,26 @@ export function ShiftManagementPanel() {
   const [form, setForm] = useState<ShiftFormState>(() => createDefaultShiftForm());
   const [formError, setFormError] = useState<string | null>(null);
 
+  // Summary query (powers top 4 cards + org timezone)
+  const summaryQ = useQuery({
+    queryKey: ["shift-summary"],
+    queryFn: () => api<any>("/shifts/summary"),
+  });
+  const orgTz = summaryQ.data?.timezone || "Asia/Kolkata";
+  const todayIso = summaryQ.data?.as_of_date || todayInTimezone(orgTz);
+
   // Assignments state
   const [assignMode, setAssignMode] = useState<AssignMode>("employees");
   const [assignShiftId, setAssignShiftId] = useState<string>("");
-  const [assignEffFrom, setAssignEffFrom] = useState<string>(() => new Date().toISOString().slice(0, 10));
+  const [assignEffFrom, setAssignEffFrom] = useState<string>(() => todayInTimezone("Asia/Kolkata"));
   const [assignEffTo, setAssignEffTo] = useState<string>("");
-  const [assignAutoClose, setAssignAutoClose] = useState<boolean>(true);
+  const [assignReplaceExisting, setAssignReplaceExisting] = useState<boolean>(true);
   const [assignNotes, setAssignNotes] = useState<string>("");
   const [assignDeptId, setAssignDeptId] = useState<string>("");
   const [assignDesig, setAssignDesig] = useState<string>("");
   const [empSearch, setEmpSearch] = useState<string>("");
   const [empDeptFilter, setEmpDeptFilter] = useState<string>("all");
-  const [selectedEmpIds, setSelectedEmpIds] = useState<string[]>([]);
+  const [selectedEmpMap, setSelectedEmpMap] = useState<Record<string, any>>({});
   const [confirmOpen, setConfirmOpen] = useState<boolean>(false);
   const [lastAssignReport, setLastAssignReport] = useState<any>(null);
 
@@ -66,7 +96,7 @@ export function ShiftManagementPanel() {
 
   // Attendance Preview state
   const [prevShiftId, setPrevShiftId] = useState<string>("");
-  const [prevDate, setPrevDate] = useState<string>(() => new Date().toISOString().slice(0, 10));
+  const [prevDate, setPrevDate] = useState<string>(() => todayInTimezone("Asia/Kolkata"));
   const [prevIn, setPrevIn] = useState<string>("09:10");
   const [prevOut, setPrevOut] = useState<string>("17:30");
   const [useMultiSession, setUseMultiSession] = useState<boolean>(false);
@@ -79,15 +109,41 @@ export function ShiftManagementPanel() {
     queryKey: ["shift-templates"],
     queryFn: () => api<any[]>("/shifts/templates?include_inactive=true&include_counts=true"),
   });
-  const empsQ = useQuery({
-    queryKey: ["shift-mgmt-emps"],
-    queryFn: () => api<any[]>("/hr/accounts"),
+
+  const overviewQ = useQuery({
+    queryKey: ["shift-employees-overview", ovSearch, ovStatus, ovDept, ovDesig, ovShiftId, ovPage],
+    queryFn: () => {
+      const params = new URLSearchParams();
+      params.set("page", String(ovPage));
+      params.set("page_size", "20");
+      params.set("status", ovStatus);
+      if (ovSearch.trim()) params.set("search", ovSearch.trim());
+      if (ovDept !== "all") params.set("department", ovDept);
+      if (ovDesig !== "all") params.set("designation", ovDesig);
+      if (ovShiftId !== "all") params.set("shift_id", ovShiftId);
+      return api<any>(`/shifts/employees?${params.toString()}`);
+    },
+    enabled: subTab === "employees",
+  });
+
+  const assignPickerQ = useQuery({
+    queryKey: ["shift-employees-assign", empSearch, empDeptFilter],
+    queryFn: () => {
+      const params = new URLSearchParams();
+      params.set("page", "1");
+      params.set("page_size", "100");
+      params.set("status", "all");
+      if (empSearch.trim()) params.set("search", empSearch.trim());
+      if (empDeptFilter !== "all") params.set("department", empDeptFilter);
+      return api<any>(`/shifts/employees?${params.toString()}`);
+    },
     enabled: subTab === "assignments",
   });
+
   const deptsQ = useQuery({
     queryKey: ["shift-mgmt-depts"],
     queryFn: () => api<any[]>("/org-admin/departments"),
-    enabled: subTab === "assignments",
+    enabled: subTab === "assignments" || subTab === "employees",
   });
   const rostersQ = useQuery({
     queryKey: ["shift-mgmt-rosters"],
@@ -115,34 +171,23 @@ export function ShiftManagementPanel() {
     });
   }, [shifts, searchText, statusFilter]);
 
-  const employees = useMemo(() => empsQ.data ?? [], [empsQ.data]);
-  const departments = deptsQ.data ?? [];
-  const uniqueDesignations = useMemo(() => {
-    const set = new Set<string>();
-    for (const e of employees) {
-      if (e.designation && String(e.designation).trim()) set.add(String(e.designation).trim());
-    }
-    return Array.from(set).sort();
-  }, [employees]);
+  const departments = useMemo(() => deptsQ.data ?? [], [deptsQ.data]);
+  const assignEmployees = useMemo(() => assignPickerQ.data?.items ?? [], [assignPickerQ.data]);
+  const selectedEmpList = useMemo(() => Object.values(selectedEmpMap), [selectedEmpMap]);
+  const selectedEmpIds = useMemo(() => Object.keys(selectedEmpMap), [selectedEmpMap]);
 
-  const filteredEmployees = useMemo(() => {
-    const q = empSearch.trim().toLowerCase();
-    return employees.filter((e) => {
-      if (e.active === false) return false;
-      if (empDeptFilter !== "all" && (e.department || "") !== empDeptFilter) return false;
-      if (q) {
-        const hay = `${e.name || ""} ${e.employee_code || ""} ${e.department || ""} ${e.designation || ""}`.toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
-    });
-  }, [employees, empSearch, empDeptFilter]);
+  const uniqueDesignations = useMemo(() => {
+    const fromFacets = assignPickerQ.data?.facets?.designations ?? overviewQ.data?.facets?.designations ?? [];
+    return Array.from(new Set(fromFacets as string[])).sort();
+  }, [assignPickerQ.data, overviewQ.data]);
 
   const invalidateAllShiftQueries = () => {
+    qc.invalidateQueries({ queryKey: ["shift-summary"] });
+    qc.invalidateQueries({ queryKey: ["shift-employees-overview"] });
+    qc.invalidateQueries({ queryKey: ["shift-employees-assign"] });
     qc.invalidateQueries({ queryKey: ["shift-templates"] });
     qc.invalidateQueries({ queryKey: ["shift-mgmt-rosters"] });
     qc.invalidateQueries({ queryKey: ["shift-mgmt-history"] });
-    qc.invalidateQueries({ queryKey: ["org-admin-shifts"] });
     qc.invalidateQueries({ queryKey: ["dashboard"] });
     qc.invalidateQueries({ queryKey: ["my-today-shift"] });
     qc.invalidateQueries({ queryKey: ["roster-schedule"] });
@@ -195,9 +240,9 @@ export function ShiftManagementPanel() {
     mutationFn: async () => {
       const sid = assignShiftId || activeShifts[0]?.id;
       if (!sid) throw new Error("Please select an active shift.");
-      if (!/^\d{4}-\d{2}-\d{2}$/.test(assignEffFrom.trim())) throw new Error("Effective From date must be YYYY-MM-DD.");
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(assignEffFrom.trim())) throw new Error("Please choose a valid Start Date.");
       if (assignEffTo.trim() && assignEffTo.trim() < assignEffFrom.trim()) {
-        throw new Error("Effective To date cannot precede Effective From date.");
+        throw new Error("End Date cannot be earlier than Start Date.");
       }
       if (assignMode === "employees" || assignMode === "override") {
         if (selectedEmpIds.length === 0) throw new Error("Select at least one employee.");
@@ -210,7 +255,7 @@ export function ShiftManagementPanel() {
               shift_id: sid,
               effective_from: assignEffFrom.trim(),
               effective_to: assignEffTo.trim() || null,
-              auto_close_previous: assignAutoClose,
+              auto_close_previous: assignReplaceExisting,
               notes: assignNotes.trim(),
             },
           });
@@ -224,7 +269,7 @@ export function ShiftManagementPanel() {
             shift_id: sid,
             effective_from: assignEffFrom.trim(),
             effective_to: assignEffTo.trim() || null,
-            auto_close_previous: assignAutoClose,
+            auto_close_previous: assignReplaceExisting,
             notes: assignNotes.trim(),
           },
         });
@@ -239,7 +284,7 @@ export function ShiftManagementPanel() {
             shift_id: sid,
             effective_from: assignEffFrom.trim(),
             effective_to: assignEffTo.trim() || null,
-            auto_close_previous: assignAutoClose,
+            auto_close_previous: assignReplaceExisting,
             notes: assignNotes.trim(),
           },
         });
@@ -254,7 +299,7 @@ export function ShiftManagementPanel() {
           shift_id: sid,
           effective_from: assignEffFrom.trim(),
           effective_to: assignEffTo.trim() || null,
-          auto_close_previous: assignAutoClose,
+          auto_close_previous: assignReplaceExisting,
           notes: assignNotes.trim(),
         },
       });
@@ -263,12 +308,12 @@ export function ShiftManagementPanel() {
     onSuccess: (report) => {
       setConfirmOpen(false);
       setLastAssignReport(report);
-      setSelectedEmpIds([]);
+      setSelectedEmpMap({});
       invalidateAllShiftQueries();
       if ((report.failed_count ?? 0) > 0) {
-        toast(`Assigned ${report.assigned_count}, ${report.failed_count} failed`, "error");
+        toast(`Assigned ${report.assigned_count}, ${report.failed_count} needed attention`, "error");
       } else {
-        toast(`Successfully assigned ${report.assigned_count} roster(s)`);
+        toast(`Successfully assigned ${report.assigned_count} shift(s)`);
       }
     },
     onError: (e: any) => {
@@ -281,9 +326,9 @@ export function ShiftManagementPanel() {
     mutationFn: (rid: string) => api(`/rosters/${rid}`, { method: "DELETE" }),
     onSuccess: () => {
       invalidateAllShiftQueries();
-      toast("Roster assignment cancelled");
+      toast("Shift assignment removed");
     },
-    onError: (e: any) => toast(e?.message || "Cancel failed", "error"),
+    onError: (e: any) => toast(e?.message || "Could not remove assignment", "error"),
   });
 
   const previewMut = useMutation({
@@ -311,6 +356,7 @@ export function ShiftManagementPanel() {
     setEditingShiftId(null);
     setForm(createDefaultShiftForm());
     setFormError(null);
+    setSubTab("shifts");
     setFormOpen(true);
   };
 
@@ -319,6 +365,14 @@ export function ShiftManagementPanel() {
     setForm(createDefaultShiftForm(s));
     setFormError(null);
     setFormOpen(true);
+  };
+
+  const openChangeShiftForEmployee = (emp: any) => {
+    setAssignMode("employees");
+    setSelectedEmpMap({ [emp.user_id]: emp });
+    setConfirmOpen(false);
+    setLastAssignReport(null);
+    setSubTab("assignments");
   };
 
   const toggleWorkingDay = (dayKey: string) => {
@@ -337,44 +391,179 @@ export function ShiftManagementPanel() {
     });
   };
 
-  const toggleSelectEmp = (uid: string) => {
-    setSelectedEmpIds((prev) => (prev.includes(uid) ? prev.filter((id) => id !== uid) : [...prev, uid]));
+  const toggleSelectEmp = (emp: any) => {
+    setSelectedEmpMap((prev) => {
+      const copy = { ...prev };
+      if (copy[emp.user_id]) {
+        delete copy[emp.user_id];
+      } else {
+        copy[emp.user_id] = emp;
+      }
+      return copy;
+    });
   };
 
   const selectAllMatching = () => {
-    const ids = filteredEmployees.map((e) => e.id);
-    setSelectedEmpIds((prev) => Array.from(new Set([...prev, ...ids])));
+    setSelectedEmpMap((prev) => {
+      const copy = { ...prev };
+      for (const e of assignEmployees) {
+        copy[e.user_id] = e;
+      }
+      return copy;
+    });
   };
 
   const overnightDetected = isOvernightShift(form.shift_start, form.shift_end);
+  const selectedTargetShift = activeShifts.find((s) => s.id === (assignShiftId || activeShifts[0]?.id));
+  const affectedPrevShifts = useMemo(() => {
+    const names = new Set<string>();
+    for (const e of selectedEmpList) {
+      if (e.current_shift_name) names.add(`${e.current_shift_name} (${e.assignment_source})`);
+    }
+    return Array.from(names);
+  }, [selectedEmpList]);
+  const existingExplicitCount = useMemo(
+    () => selectedEmpList.filter((e) => e.assignment_status === "assigned").length,
+    [selectedEmpList],
+  );
+
+  const summary = summaryQ.data ?? {
+    total_employees: 0,
+    assigned_employees: 0,
+    unassigned_employees: 0,
+    default_shift_employees: 0,
+    active_shifts: activeShifts.length,
+  };
+
+  const scopeFriendlyLabel = (sc: string) => {
+    if (sc === "override") return "Temporary Shift";
+    if (sc === "employee") return "Individual";
+    if (sc === "designation") return "By Designation";
+    if (sc === "department") return "By Department";
+    return "Shift";
+  };
 
   return (
     <View testID="shift-management-dashboard" style={{ gap: spacing.md }}>
-      {/* Aqua Crystal Header Banner */}
+      {/* Clean Aqua Crystal Header */}
       <View style={styles.heroBanner}>
         <View style={{ flex: 1, gap: 4 }}>
           <Text style={styles.heroTitle}>Shift Management</Text>
           <Text style={styles.heroSub}>
-            Configure institutional working hours, Saturday rules, 5-tier roster assignments, and preview attendance calculations.
+            Manage institutional shifts, assign staff effortlessly, and preview working hours.
           </Text>
         </View>
-        {subTab === "shifts" && !formOpen && (
-          <Button
-            testID="create-new-shift-btn"
-            title="+ Create New Shift"
-            onPress={openCreateForm}
-          />
-        )}
+        <Button
+          testID="create-new-shift-btn"
+          title="+ Create New Shift"
+          onPress={openCreateForm}
+        />
       </View>
 
-      {/* 4 Sub-Tab Pills */}
+      {/* 4 Clickable Summary Cards (2x2 Mobile, 4-Column Desktop) */}
+      <View testID="shift-summary-cards" style={styles.summaryGrid}>
+        {[
+          {
+            key: "total",
+            testID: "summary-card-total",
+            title: "Total Employees",
+            value: summary.total_employees,
+            sub: "Active institutional staff",
+            bg: "#EFF6FF",
+            border: "#BFDBFE",
+            accent: "#2563EB",
+            icon: "people-outline" as const,
+            onPress: () => {
+              setOvStatus("all");
+              setOvPage(1);
+              setSubTab("employees");
+              setFormOpen(false);
+            },
+          },
+          {
+            key: "assigned",
+            testID: "summary-card-assigned",
+            title: "Assigned Employees",
+            value: summary.assigned_employees,
+            sub: "Explicit shift assigned",
+            bg: "#ECFDF5",
+            border: "#A7F3D0",
+            accent: "#059669",
+            icon: "checkmark-circle-outline" as const,
+            onPress: () => {
+              setOvStatus("assigned");
+              setOvPage(1);
+              setSubTab("employees");
+              setFormOpen(false);
+            },
+          },
+          {
+            key: "unassigned",
+            testID: "summary-card-unassigned",
+            title: "Unassigned Employees",
+            value: summary.unassigned_employees,
+            sub: "Using Default Shift",
+            bg: "#FFFBEB",
+            border: "#FDE68A",
+            accent: "#D97706",
+            icon: "alert-circle-outline" as const,
+            onPress: () => {
+              setOvStatus("unassigned");
+              setOvPage(1);
+              setSubTab("employees");
+              setFormOpen(false);
+            },
+          },
+          {
+            key: "active_shifts",
+            testID: "summary-card-active-shifts",
+            title: "Active Shifts",
+            value: summary.active_shifts,
+            sub: "Configured templates",
+            bg: "#DDF8F5",
+            border: "#99F6E4",
+            accent: "#0F766E",
+            icon: "time-outline" as const,
+            onPress: () => {
+              setStatusFilter("active");
+              setSubTab("shifts");
+              setFormOpen(false);
+            },
+          },
+        ].map((card) => (
+          <Pressable
+            key={card.key}
+            testID={card.testID}
+            onPress={card.onPress}
+            style={({ pressed }) => [
+              styles.summaryCard,
+              {
+                width: isTabletUp ? "23.8%" : "48.2%",
+                backgroundColor: card.bg,
+                borderColor: card.border,
+                opacity: pressed ? 0.88 : 1,
+              },
+            ]}
+          >
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+              <Text style={{ fontSize: 12, fontWeight: "700", color: "#334155" }}>{card.title}</Text>
+              <Ionicons name={card.icon} size={18} color={card.accent} />
+            </View>
+            <Text style={{ fontSize: 26, fontWeight: "800", color: card.accent }}>{card.value}</Text>
+            <Text style={{ fontSize: 11, color: "#475569" }}>{card.sub}</Text>
+          </Pressable>
+        ))}
+      </View>
+
+      {/* Navigation Sub-Tabs */}
       <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.subTabRow}>
         {(
           [
+            { key: "employees", label: "Employee Overview", icon: "people-outline" },
             { key: "shifts", label: "Shifts", icon: "time-outline" },
-            { key: "assignments", label: "Assignments", icon: "people-outline" },
-            { key: "history", label: "Shift History", icon: "document-text-outline" },
-            { key: "preview", label: "Attendance Preview", icon: "calculator-outline" },
+            { key: "assignments", label: "Assign Shift", icon: "swap-horizontal-outline" },
+            { key: "history", label: "History", icon: "document-text-outline" },
+            { key: "preview", label: "Preview", icon: "calculator-outline" },
           ] as { key: SubTab; label: string; icon: any }[]
         ).map((t) => {
           const active = subTab === t.key;
@@ -402,6 +591,269 @@ export function ShiftManagementPanel() {
           );
         })}
       </ScrollView>
+
+      {/* ============================================================
+          SUB-TAB 0: EMPLOYEE SHIFT OVERVIEW (PAGINATED TABLE / CARDS)
+         ============================================================ */}
+      {subTab === "employees" && (
+        <View testID="employee-shift-overview" style={{ gap: spacing.md }}>
+          <Card style={{ gap: spacing.sm }}>
+            <View style={styles.filterRow}>
+              <View style={[styles.searchBox, { borderColor: colors.border }]}>
+                <Ionicons name="search-outline" size={17} color={colors.muted} />
+                <TextInput
+                  testID="overview-search-input"
+                  value={ovSearch}
+                  onChangeText={(v) => {
+                    setOvSearch(v);
+                    setOvPage(1);
+                  }}
+                  placeholder="Search by employee name, ID, department, or designation..."
+                  placeholderTextColor={colors.muted}
+                  style={{ flex: 1, fontSize: 14, color: colors.onSurface }}
+                />
+              </View>
+            </View>
+
+            {/* Status filter pills */}
+            <View style={styles.chipWrap}>
+              {(
+                [
+                  { key: "all", label: "All Employees" },
+                  { key: "assigned", label: "Assigned" },
+                  { key: "unassigned", label: "Unassigned" },
+                  { key: "default_shift", label: "Default Shift" },
+                ] as { key: OverviewStatus; label: string }[]
+              ).map((st) => {
+                const active = ovStatus === st.key;
+                return (
+                  <Pressable
+                    key={st.key}
+                    testID={`overview-filter-${st.key}`}
+                    onPress={() => {
+                      setOvStatus(st.key);
+                      setOvPage(1);
+                    }}
+                    style={[
+                      styles.chip,
+                      {
+                        backgroundColor: active ? "#2563EB" : "#F8FAFC",
+                        borderColor: active ? "#2563EB" : "#CBD5E1",
+                      },
+                    ]}
+                  >
+                    <Text style={{ fontSize: 12, fontWeight: "700", color: active ? "#FFFFFF" : "#334155" }}>
+                      {st.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+
+            {/* Department & Shift filters */}
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 6 }}>
+              <Pressable
+                onPress={() => { setOvDept("all"); setOvPage(1); }}
+                style={[styles.chip, { backgroundColor: ovDept === "all" ? "#EFF6FF" : "#FFFFFF", borderColor: ovDept === "all" ? "#2563EB" : "#E2E8F0" }]}
+              >
+                <Text style={{ fontSize: 12, fontWeight: "600", color: ovDept === "all" ? "#2563EB" : "#475569" }}>All Departments</Text>
+              </Pressable>
+              {departments.map((d) => (
+                <Pressable
+                  key={d.id}
+                  onPress={() => { setOvDept(d.name); setOvPage(1); }}
+                  style={[styles.chip, { backgroundColor: ovDept === d.name ? "#EFF6FF" : "#FFFFFF", borderColor: ovDept === d.name ? "#2563EB" : "#E2E8F0" }]}
+                >
+                  <Text style={{ fontSize: 12, fontWeight: "600", color: ovDept === d.name ? "#2563EB" : "#475569" }}>{d.name}</Text>
+                </Pressable>
+              ))}
+              <Pressable
+                onPress={() => { setOvShiftId("all"); setOvPage(1); }}
+                style={[styles.chip, { backgroundColor: ovShiftId === "all" ? "#DDF8F5" : "#FFFFFF", borderColor: ovShiftId === "all" ? "#0F766E" : "#E2E8F0" }]}
+              >
+                <Text style={{ fontSize: 12, fontWeight: "600", color: ovShiftId === "all" ? "#0F766E" : "#475569" }}>All Shifts</Text>
+              </Pressable>
+              {activeShifts.map((s) => (
+                <Pressable
+                  key={s.id}
+                  onPress={() => { setOvShiftId(s.id); setOvPage(1); }}
+                  style={[styles.chip, { backgroundColor: ovShiftId === s.id ? "#DDF8F5" : "#FFFFFF", borderColor: ovShiftId === s.id ? "#0F766E" : "#E2E8F0" }]}
+                >
+                  <Text style={{ fontSize: 12, fontWeight: "600", color: ovShiftId === s.id ? "#0F766E" : "#475569" }}>{s.name}</Text>
+                </Pressable>
+              ))}
+              {uniqueDesignations.length > 0 && (
+                <>
+                  <Pressable
+                    onPress={() => { setOvDesig("all"); setOvPage(1); }}
+                    style={[styles.chip, { backgroundColor: ovDesig === "all" ? "#EDE9FE" : "#FFFFFF", borderColor: ovDesig === "all" ? "#7C3AED" : "#E2E8F0" }]}
+                  >
+                    <Text style={{ fontSize: 12, fontWeight: "600", color: ovDesig === "all" ? "#6D28D9" : "#475569" }}>All Designations</Text>
+                  </Pressable>
+                  {uniqueDesignations.map((dg) => (
+                    <Pressable
+                      key={dg}
+                      onPress={() => { setOvDesig(dg); setOvPage(1); }}
+                      style={[styles.chip, { backgroundColor: ovDesig === dg ? "#EDE9FE" : "#FFFFFF", borderColor: ovDesig === dg ? "#7C3AED" : "#E2E8F0" }]}
+                    >
+                      <Text style={{ fontSize: 12, fontWeight: "600", color: ovDesig === dg ? "#6D28D9" : "#475569" }}>{dg}</Text>
+                    </Pressable>
+                  ))}
+                </>
+              )}
+            </ScrollView>
+          </Card>
+
+          {/* Employee List: Desktop Table vs Mobile Cards */}
+          {(() => {
+            const rows: any[] = overviewQ.data?.items ?? [];
+            const total: number = overviewQ.data?.total ?? 0;
+            const totalPages: number = overviewQ.data?.total_pages ?? 1;
+            if (rows.length === 0) {
+              return (
+                <Card style={{ alignItems: "center", paddingVertical: 28, gap: 6 }}>
+                  <Ionicons name="people-outline" size={30} color="#94A3B8" />
+                  <T variant="bodyMedium">No matching employees found</T>
+                  <T variant="caption" color="muted">Try adjusting your search or filter selection.</T>
+                </Card>
+              );
+            }
+            return (
+              <Card style={{ gap: 10 }}>
+                <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
+                  <Text style={{ fontSize: 14, fontWeight: "700", color: "#0F172A" }}>
+                    Showing {rows.length} of {total} employee(s)
+                  </Text>
+                  <Text style={{ fontSize: 12, color: "#64748B" }}>
+                    Page {ovPage} of {totalPages}
+                  </Text>
+                </View>
+
+                {isDesktop ? (
+                  <View style={styles.tableWrap}>
+                    <View style={styles.tableHeader}>
+                      <Text style={[styles.th, { flex: 2 }]}>Employee</Text>
+                      <Text style={[styles.th, { flex: 1.5 }]}>Department &amp; Role</Text>
+                      <Text style={[styles.th, { flex: 1.8 }]}>Current Shift</Text>
+                      <Text style={[styles.th, { flex: 1.1 }]}>Source</Text>
+                      <Text style={[styles.th, { flex: 1.2 }]}>Effective Dates</Text>
+                      <Text style={[styles.th, { width: 112, textAlign: "right" }]}>Action</Text>
+                    </View>
+                    {rows.map((emp) => {
+                      const isAssigned = emp.assignment_status === "assigned";
+                      return (
+                        <View key={emp.user_id} style={styles.tableRow}>
+                          <View style={{ flex: 2 }}>
+                            <Text style={{ fontSize: 13, fontWeight: "700", color: "#0F172A" }}>{emp.name}</Text>
+                            <Text style={{ fontSize: 11, color: "#64748B" }}>{emp.employee_code || emp.user_id}</Text>
+                          </View>
+                          <View style={{ flex: 1.5 }}>
+                            <Text style={{ fontSize: 12, color: "#0F172A" }}>{emp.department || "—"}</Text>
+                            <Text style={{ fontSize: 11, color: "#64748B" }}>{emp.designation || "—"}</Text>
+                          </View>
+                          <View style={{ flex: 1.8 }}>
+                            <Text style={{ fontSize: 13, fontWeight: "700", color: "#2563EB" }}>{emp.current_shift_name}</Text>
+                            <Text style={{ fontSize: 11, color: "#475569" }}>
+                              {emp.shift_start_12h || formatTime12h(emp.shift_start)} – {emp.shift_end_12h || formatTime12h(emp.shift_end)}
+                            </Text>
+                          </View>
+                          <View style={{ flex: 1.1 }}>
+                            <View style={[styles.badge, { alignSelf: "flex-start", backgroundColor: isAssigned ? "#ECFDF5" : "#FFFBEB" }]}>
+                              <Text style={{ fontSize: 11, fontWeight: "700", color: isAssigned ? "#047857" : "#B45309" }}>
+                                {emp.assignment_source}
+                              </Text>
+                            </View>
+                          </View>
+                          <View style={{ flex: 1.2 }}>
+                            <Text style={{ fontSize: 11, color: "#475569" }}>
+                              {emp.effective_from
+                                ? `${formatDateDDMMYYYY(emp.effective_from)}${emp.effective_to ? ` – ${formatDateDDMMYYYY(emp.effective_to)}` : " onwards"}`
+                                : "Institution Default"}
+                            </Text>
+                          </View>
+                          <View style={{ width: 112, alignItems: "flex-end" }}>
+                            <Pressable
+                              testID={`change-shift-${emp.user_id}`}
+                              onPress={() => openChangeShiftForEmployee(emp)}
+                              style={styles.actionBtn}
+                            >
+                              <Text style={styles.actionBtnText}>Change Shift</Text>
+                            </Pressable>
+                          </View>
+                        </View>
+                      );
+                    })}
+                  </View>
+                ) : (
+                  <View style={{ gap: 8 }}>
+                    {rows.map((emp) => {
+                      const isAssigned = emp.assignment_status === "assigned";
+                      return (
+                        <View key={emp.user_id} style={styles.mobileEmpCard}>
+                          <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "flex-start", gap: 8 }}>
+                            <View style={{ flex: 1 }}>
+                              <Text style={{ fontSize: 14, fontWeight: "700", color: "#0F172A" }}>{emp.name}</Text>
+                              <Text style={{ fontSize: 12, color: "#64748B" }}>
+                                {emp.employee_code || emp.user_id} · {emp.department || "No Dept"} · {emp.designation || "Staff"}
+                              </Text>
+                            </View>
+                            <View style={[styles.badge, { backgroundColor: isAssigned ? "#ECFDF5" : "#FFFBEB" }]}>
+                              <Text style={{ fontSize: 11, fontWeight: "700", color: isAssigned ? "#047857" : "#B45309" }}>
+                                {emp.assignment_source}
+                              </Text>
+                            </View>
+                          </View>
+                          <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                            <View style={{ flex: 1 }}>
+                              <Text style={{ fontSize: 13, fontWeight: "700", color: "#2563EB" }}>
+                                {emp.current_shift_name} ({emp.shift_start_12h || formatTime12h(emp.shift_start)} – {emp.shift_end_12h || formatTime12h(emp.shift_end)})
+                              </Text>
+                              <Text style={{ fontSize: 11, color: "#64748B" }}>
+                                {emp.effective_from
+                                  ? `From ${formatDateDDMMYYYY(emp.effective_from)}${emp.effective_to ? ` to ${formatDateDDMMYYYY(emp.effective_to)}` : ""}`
+                                  : "Using Institution Default Shift"}
+                              </Text>
+                            </View>
+                            <Pressable
+                              testID={`change-shift-${emp.user_id}`}
+                              onPress={() => openChangeShiftForEmployee(emp)}
+                              style={styles.actionBtn}
+                            >
+                              <Text style={styles.actionBtnText}>Change Shift</Text>
+                            </Pressable>
+                          </View>
+                        </View>
+                      );
+                    })}
+                  </View>
+                )}
+
+                {totalPages > 1 && (
+                  <View style={styles.paginationRow}>
+                    <Pressable
+                      disabled={ovPage <= 1}
+                      onPress={() => setOvPage((p) => Math.max(1, p - 1))}
+                      style={[styles.actionBtn, { opacity: ovPage <= 1 ? 0.45 : 1 }]}
+                    >
+                      <Text style={styles.actionBtnText}>Previous</Text>
+                    </Pressable>
+                    <Text style={{ fontSize: 12, fontWeight: "600", color: "#475569" }}>
+                      Page {ovPage} / {totalPages}
+                    </Text>
+                    <Pressable
+                      disabled={ovPage >= totalPages}
+                      onPress={() => setOvPage((p) => Math.min(totalPages, p + 1))}
+                      style={[styles.actionBtn, { opacity: ovPage >= totalPages ? 0.45 : 1 }]}
+                    >
+                      <Text style={styles.actionBtnText}>Next</Text>
+                    </Pressable>
+                  </View>
+                )}
+              </Card>
+            );
+          })()}
+        </View>
+      )}
 
       {/* ============================================================
           SUB-TAB 1: SHIFTS LIST & CREATE/EDIT FORM
@@ -551,7 +1003,7 @@ export function ShiftManagementPanel() {
                 {editingShiftId ? "Edit Shift" : "Create New Shift"}
               </Text>
               <Text style={{ fontSize: 12, color: "#64748B" }}>
-                Changes apply to future punches only; historical attendance snapshots remain preserved.
+                Changes apply to future punches only; historical attendance records remain unchanged.
               </Text>
             </View>
             <Pressable onPress={() => setFormOpen(false)} hitSlop={8}>
@@ -612,22 +1064,24 @@ export function ShiftManagementPanel() {
               <View style={[styles.infoBanner, { backgroundColor: "#EDE9FE", borderColor: "#C4B5FD" }]}>
                 <Ionicons name="moon-outline" size={16} color="#6D28D9" />
                 <Text style={{ flex: 1, fontSize: 12, color: "#5B21B6", fontWeight: "600" }}>
-                  Overnight shift detected — crosses midnight and anchors attendance to the shift-start business date.
+                  Overnight shift detected — crosses midnight and anchors attendance to the shift-start day.
                 </Text>
               </View>
             )}
 
-            <Field
-              label="Effective Date (Optional, YYYY-MM-DD)"
+            <CalendarDatePicker
+              testID="shift-effective-picker"
+              label="Effective Date (Optional)"
               value={form.effective_from}
-              onChangeText={(v) => setForm((p) => ({ ...p, effective_from: v }))}
-              placeholder="2026-12-30"
+              onChange={(v) => setForm((p) => ({ ...p, effective_from: v }))}
+              allowClear
+              timezone={orgTz}
             />
 
             <View style={styles.switchRow}>
               <View style={{ flex: 1 }}>
                 <Text style={styles.fieldLabel}>Set as Institution Default Shift</Text>
-                <Text style={styles.helperText}>Used as Tier 5 fallback when no specific roster applies.</Text>
+                <Text style={styles.helperText}>Applies automatically to employees without a specific shift assignment.</Text>
               </View>
               <Switch value={form.is_default} onValueChange={(v) => setForm((p) => ({ ...p, is_default: v }))} />
             </View>
@@ -800,7 +1254,7 @@ export function ShiftManagementPanel() {
               keyboardType="decimal-pad"
             />
             <View style={{ gap: 6 }}>
-              <Text style={styles.fieldLabel}>Short Working Hours Action (Half-Day to Full-Day Range)</Text>
+              <Text style={styles.fieldLabel}>Short Working Hours Action</Text>
               <View style={styles.twoCol}>
                 {(
                   [
@@ -914,21 +1368,21 @@ export function ShiftManagementPanel() {
       )}
 
       {/* ============================================================
-          SUB-TAB 2: ASSIGNMENTS & BULK ROSTER MANAGEMENT
+          SUB-TAB 2: SIMPLIFIED ASSIGN SHIFT
          ============================================================ */}
       {subTab === "assignments" && (
         <View testID="shift-assignments-tab" style={{ gap: spacing.md }}>
           <Card style={{ gap: spacing.md }}>
-            <Text style={styles.sectionHeading}>Assign Shift (5-Tier Priority)</Text>
+            <Text style={styles.sectionHeading}>Assign Shift</Text>
 
-            {/* Assignment Scope Mode */}
+            {/* Plain-English Assignment Scope */}
             <View style={styles.chipWrap}>
               {(
                 [
-                  { key: "employees", label: "Individual / Bulk (Tier 2)" },
-                  { key: "override", label: "Temporary Override (Tier 1)" },
-                  { key: "designation", label: "Designation (Tier 3)" },
-                  { key: "department", label: "Department (Tier 4)" },
+                  { key: "employees", label: "Employees" },
+                  { key: "override", label: "Temporary Shift" },
+                  { key: "designation", label: "By Designation" },
+                  { key: "department", label: "By Department" },
                 ] as { key: AssignMode; label: string }[]
               ).map((m) => {
                 const active = assignMode === m.key;
@@ -936,10 +1390,13 @@ export function ShiftManagementPanel() {
                   <Pressable
                     key={m.key}
                     testID={`assign-mode-${m.key}`}
-                    onPress={() => setAssignMode(m.key)}
+                    onPress={() => {
+                      setAssignMode(m.key);
+                      setConfirmOpen(false);
+                    }}
                     style={[styles.chip, { backgroundColor: active ? "#2563EB" : "#F8FAFC", borderColor: active ? "#2563EB" : "#CBD5E1" }]}
                   >
-                    <Text style={{ fontSize: 12, fontWeight: "700", color: active ? "#FFFFFF" : "#334155" }}>{m.label}</Text>
+                    <Text style={{ fontSize: 13, fontWeight: "700", color: active ? "#FFFFFF" : "#334155" }}>{m.label}</Text>
                   </Pressable>
                 );
               })}
@@ -947,7 +1404,7 @@ export function ShiftManagementPanel() {
 
             {/* Target Shift Selector */}
             <View style={{ gap: 6 }}>
-              <Text style={styles.fieldLabel}>Select Active Shift</Text>
+              <Text style={styles.fieldLabel}>Select Shift</Text>
               <View style={styles.chipWrap}>
                 {activeShifts.map((s) => {
                   const active = (assignShiftId || activeShifts[0]?.id) === s.id;
@@ -966,35 +1423,47 @@ export function ShiftManagementPanel() {
               </View>
             </View>
 
-            {/* Effective Date Range */}
+            {/* Calendar Date Pickers (DD/MM/YYYY display, YYYY-MM-DD internal) */}
             <View style={styles.twoCol}>
-              <View style={{ flex: 1 }}>
-                <Field
-                  label="Effective From (YYYY-MM-DD)"
-                  value={assignEffFrom}
-                  onChangeText={setAssignEffFrom}
-                  placeholder="2026-12-30"
-                />
-              </View>
-              <View style={{ flex: 1 }}>
-                <Field
-                  label="Effective To (Optional)"
-                  value={assignEffTo}
-                  onChangeText={setAssignEffTo}
-                  placeholder="Ongoing if blank"
-                />
-              </View>
+              <CalendarDatePicker
+                testID="assign-start-date-picker"
+                label="Start Date"
+                value={assignEffFrom}
+                onChange={(v) => {
+                  setAssignEffFrom(v);
+                  if (assignEffTo && v && assignEffTo < v) {
+                    setAssignEffTo("");
+                  }
+                }}
+                timezone={orgTz}
+              />
+              <CalendarDatePicker
+                testID="assign-end-date-picker"
+                label="End Date (Optional)"
+                value={assignEffTo}
+                onChange={setAssignEffTo}
+                minDate={assignEffFrom || undefined}
+                allowClear
+                placeholder="Ongoing"
+                timezone={orgTz}
+              />
             </View>
 
             <View style={styles.switchRow}>
               <View style={{ flex: 1 }}>
-                <Text style={styles.fieldLabel}>Auto-Close Earlier Open-Ended Assignment</Text>
-                <Text style={styles.helperText}>Automatically ends prior ongoing assignments the day before Effective From to prevent conflicts.</Text>
+                <Text style={styles.fieldLabel}>Replace Existing Shift</Text>
+                <Text style={styles.helperText}>
+                  Ends any ongoing shift on the day before Start Date so the new shift takes effect cleanly without date conflicts.
+                </Text>
               </View>
-              <Switch value={assignAutoClose} onValueChange={setAssignAutoClose} />
+              <Switch
+                testID="replace-existing-shift-switch"
+                value={assignReplaceExisting}
+                onValueChange={setAssignReplaceExisting}
+              />
             </View>
 
-            {/* Target Picker per Scope */}
+            {/* Employee Selection with Existing Effective Shift Displayed */}
             {(assignMode === "employees" || assignMode === "override") && (
               <View style={{ gap: spacing.sm }}>
                 <View style={styles.filterRow}>
@@ -1004,14 +1473,13 @@ export function ShiftManagementPanel() {
                       testID="bulk-emp-search"
                       value={empSearch}
                       onChangeText={setEmpSearch}
-                      placeholder="Search employees by name, code, dept..."
+                      placeholder="Search employees by name, ID, or department..."
                       placeholderTextColor={colors.muted}
                       style={{ flex: 1, fontSize: 13, color: colors.onSurface }}
                     />
                   </View>
                 </View>
 
-                {/* Department filter pills */}
                 <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 6 }}>
                   <Pressable
                     onPress={() => setEmpDeptFilter("all")}
@@ -1032,28 +1500,29 @@ export function ShiftManagementPanel() {
 
                 <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
                   <Text testID="selected-emp-count" style={{ fontSize: 13, fontWeight: "700", color: "#2563EB" }}>
-                    Selected: {selectedEmpIds.length} / {filteredEmployees.length} matching employee(s)
+                    Selected: {selectedEmpIds.length} employee(s)
                   </Text>
                   <View style={{ flexDirection: "row", gap: 8 }}>
                     <Pressable testID="select-all-matching-btn" onPress={selectAllMatching} style={styles.actionBtn}>
-                      <Text style={styles.actionBtnText}>Select All Matching ({filteredEmployees.length})</Text>
+                      <Text style={styles.actionBtnText}>Select All Matching ({assignEmployees.length})</Text>
                     </Pressable>
                     {selectedEmpIds.length > 0 && (
-                      <Pressable onPress={() => setSelectedEmpIds([])} style={styles.actionBtn}>
+                      <Pressable onPress={() => setSelectedEmpMap({})} style={styles.actionBtn}>
                         <Text style={[styles.actionBtnText, { color: "#64748B" }]}>Clear</Text>
                       </Pressable>
                     )}
                   </View>
                 </View>
 
-                <ScrollView style={{ maxHeight: 260, borderWidth: 1, borderColor: "#E2E8F0", borderRadius: 12 }} contentContainerStyle={{ padding: 6, gap: 4 }}>
-                  {filteredEmployees.map((emp) => {
-                    const checked = selectedEmpIds.includes(emp.id);
+                <ScrollView style={{ maxHeight: 280, borderWidth: 1, borderColor: "#E2E8F0", borderRadius: 12 }} contentContainerStyle={{ padding: 6, gap: 4 }}>
+                  {assignEmployees.map((emp: any) => {
+                    const checked = Boolean(selectedEmpMap[emp.user_id]);
+                    const isAssigned = emp.assignment_status === "assigned";
                     return (
                       <Pressable
-                        key={emp.id}
-                        testID={`emp-row-${emp.id}`}
-                        onPress={() => toggleSelectEmp(emp.id)}
+                        key={emp.user_id}
+                        testID={`emp-row-${emp.user_id}`}
+                        onPress={() => toggleSelectEmp(emp)}
                         style={[
                           styles.empRow,
                           { backgroundColor: checked ? "#EFF6FF" : "#FFFFFF", borderColor: checked ? "#93C5FD" : "#F1F5F9" },
@@ -1070,6 +1539,14 @@ export function ShiftManagementPanel() {
                           </Text>
                           <Text style={{ fontSize: 11, color: "#64748B" }}>
                             {emp.department || "No Dept"} · {emp.designation || "Staff"}
+                          </Text>
+                        </View>
+                        <View style={{ alignItems: "flex-end", gap: 2 }}>
+                          <Text style={{ fontSize: 11, fontWeight: "700", color: isAssigned ? "#047857" : "#B45309" }}>
+                            {emp.current_shift_name}
+                          </Text>
+                          <Text style={{ fontSize: 10, color: "#64748B" }}>
+                            {emp.assignment_source}
                           </Text>
                         </View>
                       </Pressable>
@@ -1133,23 +1610,48 @@ export function ShiftManagementPanel() {
             {!confirmOpen ? (
               <Button
                 testID="review-assignment-btn"
-                title="Review & Apply Assignment"
+                title="Review & Confirm Assignment"
+                disabled={assignMut.isPending}
                 onPress={() => setConfirmOpen(true)}
               />
             ) : (
-              <View style={[styles.infoBanner, { backgroundColor: "#FEF3C7", borderColor: "#F59E0B", flexDirection: "column", alignItems: "stretch", gap: 8 }]}>
-                <Text style={{ fontSize: 13, fontWeight: "700", color: "#92400E" }}>
+              <View
+                testID="bulk-confirm-summary"
+                style={[styles.infoBanner, { backgroundColor: "#FFFBEB", borderColor: "#F59E0B", flexDirection: "column", alignItems: "stretch", gap: 8 }]}
+              >
+                <Text style={{ fontSize: 14, fontWeight: "800", color: "#92400E" }}>
                   Confirm Shift Assignment
                 </Text>
-                <Text style={{ fontSize: 12, color: "#78350F" }}>
-                  This will assign the selected shift effective {assignEffFrom}{assignEffTo ? ` to ${assignEffTo}` : " (ongoing)"} and send deduplicated shift-change notifications to affected employees. Historical attendance records will not be altered.
-                </Text>
-                <View style={{ flexDirection: "row", gap: 8, justifyContent: "flex-end" }}>
-                  <Button title="Cancel" variant="secondary" onPress={() => setConfirmOpen(false)} />
+                <View style={{ gap: 3 }}>
+                  <Text style={styles.confirmRow}>
+                    • Target: {assignMode === "employees" || assignMode === "override" ? `${selectedEmpIds.length} selected employee(s)` : assignMode === "department" ? "Selected Department" : `Designation (${assignDesig || "—"})`}
+                  </Text>
+                  <Text style={styles.confirmRow}>
+                    • New Shift: {selectedTargetShift ? `${selectedTargetShift.name} (${formatTime12h(selectedTargetShift.shift_start)} – ${formatTime12h(selectedTargetShift.shift_end)})` : "—"}
+                  </Text>
+                  <Text style={styles.confirmRow}>
+                    • Dates: {formatDateDDMMYYYY(assignEffFrom)} → {assignEffTo ? formatDateDDMMYYYY(assignEffTo) : "Ongoing"}
+                  </Text>
+                  {affectedPrevShifts.length > 0 && (
+                    <Text style={styles.confirmRow}>
+                      • Previous Shifts Affected: {affectedPrevShifts.join(", ")}
+                    </Text>
+                  )}
+                  <Text style={styles.confirmRow}>
+                    • Replacement Behaviour: {assignReplaceExisting
+                      ? `${existingExplicitCount} existing explicit assignment(s) will be replaced cleanly.`
+                      : existingExplicitCount > 0
+                        ? `Attention: ${existingExplicitCount} employee(s) already have an explicit shift; overlapping dates may be skipped unless "Replace Existing Shift" is turned on.`
+                        : "No existing shift replacements required."}
+                  </Text>
+                </View>
+                <View style={{ flexDirection: "row", gap: 8, justifyContent: "flex-end", paddingTop: 4 }}>
+                  <Button title="Cancel" variant="secondary" disabled={assignMut.isPending} onPress={() => setConfirmOpen(false)} />
                   <Button
                     testID="confirm-assignment-btn"
                     title="Confirm & Assign"
                     loading={assignMut.isPending}
+                    disabled={assignMut.isPending}
                     onPress={() => assignMut.mutate()}
                   />
                 </View>
@@ -1159,7 +1661,7 @@ export function ShiftManagementPanel() {
             {!!lastAssignReport && (
               <View style={[styles.infoBanner, { backgroundColor: lastAssignReport.failed_count > 0 ? "#FEF2F2" : "#ECFDF5", borderColor: lastAssignReport.failed_count > 0 ? "#FCA5A5" : "#6EE7B7", flexDirection: "column", alignItems: "stretch", gap: 4 }]}>
                 <Text style={{ fontSize: 13, fontWeight: "700", color: lastAssignReport.failed_count > 0 ? "#991B1B" : "#065F46" }}>
-                  Assignment Summary: {lastAssignReport.assigned_count} succeeded, {lastAssignReport.failed_count} failed
+                  Assignment Result: {lastAssignReport.assigned_count} assigned, {lastAssignReport.failed_count} needed attention
                 </Text>
                 {(lastAssignReport.failed ?? []).map((f: any) => (
                   <Text key={f.user_id} style={{ fontSize: 12, color: "#B91C1C" }}>
@@ -1170,24 +1672,24 @@ export function ShiftManagementPanel() {
             )}
           </Card>
 
-          {/* Active Roster Assignments */}
+          {/* Active Shift Assignments */}
           <Card style={{ gap: spacing.sm }}>
-            <Text style={styles.sectionHeading}>Active Roster Assignments ({(rostersQ.data ?? []).length})</Text>
+            <Text style={styles.sectionHeading}>Active Shift Assignments ({(rostersQ.data ?? []).length})</Text>
             {(rostersQ.data ?? []).length === 0 ? (
-              <T variant="caption" color="muted">No active roster assignments yet.</T>
+              <T variant="caption" color="muted">No active shift assignments yet.</T>
             ) : (
               (rostersQ.data ?? []).slice(0, 30).map((r: any) => (
                 <View key={r.id} style={styles.rosterRow}>
                   <View style={{ flex: 1 }}>
                     <Text style={{ fontSize: 13, fontWeight: "700", color: "#0F172A" }}>
-                      {r.shift_name} · Tier {r.priority_tier ?? (r.scope === "override" ? 1 : r.scope === "employee" ? 2 : r.scope === "designation" ? 3 : 4)} ({r.scope})
+                      {r.shift_name} · {scopeFriendlyLabel(r.scope)}
                     </Text>
                     <Text style={{ fontSize: 12, color: "#475569" }}>
-                      Target: {r.user_id || r.designation || r.department || "—"} · {r.effective_from} → {r.effective_to || "Ongoing"}
+                      {r.user_id || r.designation || r.department || "—"} · {formatDateDDMMYYYY(r.effective_from)} → {r.effective_to ? formatDateDDMMYYYY(r.effective_to) : "Ongoing"}
                     </Text>
                   </View>
                   <Pressable onPress={() => cancelRosterMut.mutate(r.id)} style={[styles.actionBtn, { borderColor: "#FCA5A5" }]}>
-                    <Text style={[styles.actionBtnText, { color: "#DC2626" }]}>Cancel</Text>
+                    <Text style={[styles.actionBtnText, { color: "#DC2626" }]}>Remove</Text>
                   </Pressable>
                 </View>
               ))
@@ -1202,7 +1704,7 @@ export function ShiftManagementPanel() {
       {subTab === "history" && (
         <Card testID="shift-history-tab" style={{ gap: spacing.sm }}>
           <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
-            <Text style={styles.sectionHeading}>Shift Version &amp; Audit History</Text>
+            <Text style={styles.sectionHeading}>Shift Change History</Text>
             {!!historyShiftId && (
               <Pressable onPress={() => setHistoryShiftId("")} style={styles.actionBtn}>
                 <Text style={styles.actionBtnText}>Show All Shifts</Text>
@@ -1219,7 +1721,7 @@ export function ShiftManagementPanel() {
                     {String(h.action || "update").toUpperCase()} · v{h.version ?? 1} · {h.after?.name || h.before?.name || h.shift_id}
                   </Text>
                   <Text style={{ fontSize: 12, color: "#64748B" }}>
-                    {String(h.at || "").slice(0, 19).replace("T", " ")} UTC · Actor: {h.actor_id}
+                    {String(h.at || "").slice(0, 19).replace("T", " ")} UTC · Updated by {h.actor_id}
                   </Text>
                 </View>
               </View>
@@ -1237,7 +1739,7 @@ export function ShiftManagementPanel() {
             <View>
               <Text style={styles.sectionHeading}>Attendance Calculation Preview</Text>
               <Text style={styles.helperText}>
-                Simulate any shift, date, and punch times using the live backend engine. Dry-run only — never creates attendance records.
+                Simulate any shift, date, and punch times. Preview only — never creates real attendance records.
               </Text>
             </View>
 
@@ -1261,11 +1763,12 @@ export function ShiftManagementPanel() {
               </View>
             </View>
 
-            <Field
-              label="Test Date (YYYY-MM-DD)"
-              value={prevDate}
-              onChangeText={setPrevDate}
-              placeholder="2026-12-29"
+            <CalendarDatePicker
+              testID="preview-date-picker"
+              label="Test Date"
+              value={prevDate || todayIso}
+              onChange={setPrevDate}
+              timezone={orgTz}
             />
 
             <View style={styles.twoCol}>
@@ -1275,8 +1778,8 @@ export function ShiftManagementPanel() {
 
             <View style={styles.switchRow}>
               <View style={{ flex: 1 }}>
-                <Text style={styles.fieldLabel}>Include 2nd Punch Session (Multi-Session Test)</Text>
-                <Text style={styles.helperText}>Verify lunch-break gap handling without double break deduction.</Text>
+                <Text style={styles.fieldLabel}>Include 2nd Punch Session</Text>
+                <Text style={styles.helperText}>Test lunch-break gaps without double break deduction.</Text>
               </View>
               <Switch value={useMultiSession} onValueChange={setUseMultiSession} />
             </View>
@@ -1337,7 +1840,7 @@ export function ShiftManagementPanel() {
               </View>
 
               <Text style={{ fontSize: 12, color: "#475569" }}>
-                Business Date: {prevResult.business_date} · Shift Window: {prevResult.shift_start_12h} – {prevResult.shift_end_12h}
+                Date: {formatDateDDMMYYYY(prevResult.business_date)} · Shift Window: {prevResult.shift_start_12h} – {prevResult.shift_end_12h}
                 {prevResult.is_saturday_short_shift ? " (Saturday Short Shift)" : ""}
                 {prevResult.is_weekly_off ? " · Weekly Off" : ""}
               </Text>
@@ -1364,6 +1867,18 @@ const styles = StyleSheet.create({
   },
   heroTitle: { fontSize: 20, fontWeight: "800", color: "#0F172A" },
   heroSub: { fontSize: 13, color: "#334155", lineHeight: 18 },
+  summaryGrid: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    justifyContent: "space-between",
+    gap: 10,
+  },
+  summaryCard: {
+    borderWidth: 1,
+    borderRadius: 16,
+    padding: 14,
+    gap: 4,
+  },
   subTabRow: { gap: 8, paddingVertical: 2 },
   subTabPill: {
     flexDirection: "row",
@@ -1405,6 +1920,47 @@ const styles = StyleSheet.create({
     alignItems: "center",
     minWidth: 74,
   },
+  tableWrap: {
+    borderWidth: 1,
+    borderColor: "#E2E8F0",
+    borderRadius: 12,
+    overflow: "hidden",
+  },
+  tableHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    backgroundColor: "#F8FAFC",
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderBottomWidth: 1,
+    borderBottomColor: "#E2E8F0",
+    gap: 8,
+  },
+  th: { fontSize: 11, fontWeight: "700", color: "#475569", textTransform: "uppercase" },
+  tableRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: "#E2E8F0",
+    backgroundColor: "#FFFFFF",
+    gap: 8,
+  },
+  mobileEmpCard: {
+    borderWidth: 1,
+    borderColor: "#E2E8F0",
+    borderRadius: 12,
+    padding: 12,
+    backgroundColor: "#FFFFFF",
+    gap: 8,
+  },
+  paginationRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingTop: 8,
+  },
   actionRow: { flexDirection: "row", flexWrap: "wrap", gap: 6, paddingTop: 4 },
   actionBtn: {
     flexDirection: "row",
@@ -1429,6 +1985,7 @@ const styles = StyleSheet.create({
   sectionHeading: { fontSize: 15, fontWeight: "800", color: "#0F172A" },
   fieldLabel: { fontSize: 13, fontWeight: "600", color: "#0F172A" },
   helperText: { fontSize: 11, color: "#64748B" },
+  confirmRow: { fontSize: 12, color: "#78350F", lineHeight: 18 },
   twoCol: { flexDirection: "row", gap: 10, flexWrap: "wrap" },
   switchRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 },
   radioCard: {

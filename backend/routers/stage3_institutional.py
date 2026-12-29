@@ -817,6 +817,41 @@ async def preview_shift_calculation_endpoint(
     )
 
 
+@router.get("/shifts/summary")
+async def get_shift_summary_endpoint(
+    as_of_date: Optional[str] = None,
+    user: dict = Depends(require_roles("org_admin", "hr_admin", "principal")),
+):
+    from services.shift_service import get_shift_summary_dashboard
+    return await get_shift_summary_dashboard(org_id_of(user), as_of_date=as_of_date)
+
+
+@router.get("/shifts/employees")
+async def list_shift_employees_endpoint(
+    search: Optional[str] = None,
+    status: Literal["all", "assigned", "unassigned", "default_shift"] = "all",
+    department: Optional[str] = None,
+    designation: Optional[str] = None,
+    shift_id: Optional[str] = None,
+    page: int = 1,
+    page_size: int = 25,
+    as_of_date: Optional[str] = None,
+    user: dict = Depends(require_roles("org_admin", "hr_admin", "principal")),
+):
+    from services.shift_service import list_employees_shift_overview
+    return await list_employees_shift_overview(
+        org_id_of(user),
+        search=search,
+        status=status,
+        department=department,
+        designation=designation,
+        shift_id=shift_id,
+        page=page,
+        page_size=page_size,
+        as_of_date=as_of_date,
+    )
+
+
 @router.get("/shifts/my-today")
 async def get_my_today_shift(
     target_date: Optional[str] = None,

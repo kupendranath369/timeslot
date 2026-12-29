@@ -1547,3 +1547,295 @@ async def audit_shift_and_roster_integrity(oid: Optional[str] = None) -> dict[st
         "invalid_rosters": invalid_rosters,
         "safe_for_unique_shift_name_index": len(duplicate_shift_names) == 0,
     }
+
+
+# ========================================================================
+# STAGE 5F.2E.4 — O(N) INSTITUTION SHIFT SUMMARY & PAGINATED EMPLOYEE OVERVIEW
+# ========================================================================
+
+SOURCE_FRIENDLY_LABELS: dict[str, str] = {
+    "temporary_override": "Temporary Shift",
+    "employee_roster": "Individual",
+    "employee_direct": "Individual",
+    "designation_roster": "By Designation",
+    "department_roster": "By Department",
+    "org_default": "Default Shift",
+    "legacy_default": "Default Shift",
+    "fallback_general": "Default Shift",
+}
+
+
+def _index_active_rosters_for_date(
+    rosters: list[dict],
+    target_date: str,
+    shifts_by_id: dict[str, dict],
+) -> dict[str, dict[str, tuple[dict, dict]]]:
+    """
+    Pre-index active rosters for target_date into O(1) lookup dicts per tier so
+    resolving 10,000+ employees runs in linear O(N + R) time with zero N+1 queries.
+    """
+    buckets: dict[str, dict[str, list[tuple[dict, dict]]]] = {
+        "override": {},
+        "employee": {},
+        "designation": {},
+        "dept_id": {},
+        "dept_name": {},
+    }
+    for r in rosters:
+        if r.get("status") == "cancelled":
+            continue
+        ef = r.get("effective_from") or ""
+        et = r.get("effective_to") or ""
+        if ef > target_date or (et and et < target_date):
+            continue
+        sdoc = shifts_by_id.get(r.get("shift_id"))
+        if not sdoc or sdoc.get("active") is False:
+            continue
+        sc = r.get("scope")
+        if sc == "override" and r.get("user_id"):
+            buckets["override"].setdefault(r["user_id"], []).append((r, sdoc))
+        elif sc == "employee" and r.get("user_id"):
+            buckets["employee"].setdefault(r["user_id"], []).append((r, sdoc))
+        elif sc == "designation":
+            dk = r.get("designation_key") or normalize_key(r.get("designation"))
+            if dk:
+                buckets["designation"].setdefault(dk, []).append((r, sdoc))
+        elif sc == "department":
+            if r.get("department_id"):
+                buckets["dept_id"].setdefault(r["department_id"], []).append((r, sdoc))
+            dn = normalize_key(r.get("department"))
+            if dn:
+                buckets["dept_name"].setdefault(dn, []).append((r, sdoc))
+
+    def _pick(items: list[tuple[dict, dict]]) -> tuple[dict, dict]:
+        if len(items) == 1:
+            return items[0]
+        items.sort(
+            key=lambda it: (it[0].get("effective_from") or "", it[0].get("created_at") or "", it[0].get("id") or ""),
+            reverse=True,
+        )
+        return items[0]
+
+    return {k: {tk: _pick(tv) for tk, tv in v.items()} for k, v in buckets.items()}
+
+
+def _resolve_indexed_user_shift(
+    emp: dict,
+    idx: dict[str, dict[str, tuple[dict, dict]]],
+    shifts_by_id: dict[str, dict],
+    default_s: Optional[dict],
+    legacy: Optional[dict],
+) -> tuple[dict, str, Optional[dict]]:
+    """O(1) per-employee 5-tier shift resolution returning (shift_doc, source_key, roster_doc_or_none)."""
+    uid = emp.get("id")
+    if uid and uid in idx["override"]:
+        r, s = idx["override"][uid]
+        return s, "temporary_override", r
+    if uid and uid in idx["employee"]:
+        r, s = idx["employee"][uid]
+        return s, "employee_roster", r
+    u_sid = emp.get("shift_id")
+    if u_sid and u_sid in shifts_by_id and shifts_by_id[u_sid].get("active") is not False:
+        return shifts_by_id[u_sid], "employee_direct", None
+    dk = normalize_key(emp.get("designation"))
+    if dk and dk in idx["designation"]:
+        r, s = idx["designation"][dk]
+        return s, "designation_roster", r
+    did = emp.get("department_id")
+    if did and did in idx["dept_id"]:
+        r, s = idx["dept_id"][did]
+        return s, "department_roster", r
+    dn = normalize_key(emp.get("department"))
+    if dn and dn in idx["dept_name"]:
+        r, s = idx["dept_name"][dn]
+        return s, "department_roster", r
+    if default_s and default_s.get("active") is not False:
+        return default_s, "org_default", None
+    if legacy:
+        return {
+            "id": legacy.get("id", "general"),
+            "name": legacy.get("name", "General Shift"),
+            "shift_start": legacy.get("shift_start", "09:30"),
+            "shift_end": legacy.get("shift_end", "18:30"),
+            "is_overnight": bool(legacy.get("is_overnight", False)),
+        }, "legacy_default", None
+    return {
+        "id": "general",
+        "name": "General Shift",
+        "shift_start": "09:30",
+        "shift_end": "18:30",
+        "is_overnight": False,
+    }, "fallback_general", None
+
+
+async def get_shift_summary_dashboard(oid: str, as_of_date: Optional[str] = None) -> dict[str, Any]:
+    """
+    Institution-scoped shift summary counts without double counting (O(N + R), 3 parallel queries):
+    - total_employees: active non-super-admin employees in org
+    - assigned_employees: active employees with an effective explicit shift assignment (Tiers 1-4)
+    - unassigned_employees: active employees without an explicit assignment (relying on Default Shift)
+    - default_shift_employees: active employees currently falling back to Default Shift (Tier 5)
+    - active_shifts: active shift templates in org
+    """
+    from services.attendance_service import _get_org_shifts_cached, get_org_attendance_bundle, get_org_tz
+    _, _, _, org_pol = await get_org_attendance_bundle(oid)
+    tz_name = org_pol.get("timezone", "Asia/Kolkata")
+    today_str = parse_iso_date(as_of_date, "as_of_date").isoformat() if as_of_date else now_utc().astimezone(get_org_tz(tz_name)).date().isoformat()
+
+    (shifts_by_id, default_s, legacy), active_rosters, emps = await asyncio.gather(
+        _get_org_shifts_cached(oid),
+        db.rosters.find(
+            {
+                "org_id": oid,
+                "status": {"$ne": "cancelled"},
+                "effective_from": {"$lte": today_str},
+                "$or": [{"effective_to": None}, {"effective_to": ""}, {"effective_to": {"$gte": today_str}}],
+            },
+            NO_ID,
+        ).to_list(20000),
+        db.users.find(
+            {"org_id": oid, "active": {"$ne": False}, "role": {"$ne": "super_admin"}},
+            {"_id": 0, "id": 1, "shift_id": 1, "department_id": 1, "department": 1, "designation": 1},
+        ).to_list(50000),
+    )
+
+    idx = _index_active_rosters_for_date(active_rosters, today_str, shifts_by_id)
+    assigned_cnt = 0
+    default_cnt = 0
+    for emp in emps:
+        _, src_key, _ = _resolve_indexed_user_shift(emp, idx, shifts_by_id, default_s, legacy)
+        if src_key in ("temporary_override", "employee_roster", "employee_direct", "designation_roster", "department_roster"):
+            assigned_cnt += 1
+        else:
+            default_cnt += 1
+
+    total_emps = len(emps)
+    all_shifts = list(shifts_by_id.values())
+    active_shifts_cnt = sum(1 for s in all_shifts if s.get("active") is not False)
+    return {
+        "total_employees": total_emps,
+        "assigned_employees": assigned_cnt,
+        "unassigned_employees": total_emps - assigned_cnt,
+        "default_shift_employees": default_cnt,
+        "active_shifts": active_shifts_cnt,
+        "inactive_shifts": len(all_shifts) - active_shifts_cnt,
+        "total_shifts": len(all_shifts),
+        "timezone": tz_name,
+        "as_of_date": today_str,
+    }
+
+
+async def list_employees_shift_overview(
+    oid: str,
+    *,
+    search: Optional[str] = None,
+    status: Literal["all", "assigned", "unassigned", "default_shift"] = "all",
+    department: Optional[str] = None,
+    designation: Optional[str] = None,
+    shift_id: Optional[str] = None,
+    page: int = 1,
+    page_size: int = 25,
+    as_of_date: Optional[str] = None,
+) -> dict[str, Any]:
+    """
+    Paginated, searchable, filterable employee shift overview (O(N + R), zero N+1 queries).
+    Designed to handle 10,000+ employees without loading the full dataset into the frontend.
+    """
+    from services.attendance_service import _get_org_shifts_cached, get_org_attendance_bundle, get_org_tz
+    _, _, _, org_pol = await get_org_attendance_bundle(oid)
+    tz_name = org_pol.get("timezone", "Asia/Kolkata")
+    today_str = parse_iso_date(as_of_date, "as_of_date").isoformat() if as_of_date else now_utc().astimezone(get_org_tz(tz_name)).date().isoformat()
+
+    emp_q: dict[str, Any] = {"org_id": oid, "active": {"$ne": False}, "role": {"$ne": "super_admin"}}
+    if department and department.strip() and department.strip().lower() != "all":
+        emp_q["department"] = department.strip()
+    if designation and designation.strip() and designation.strip().lower() != "all":
+        emp_q["designation"] = designation.strip()
+    if search and search.strip():
+        rx = {"$regex": re.escape(search.strip()), "$options": "i"}
+        emp_q["$or"] = [
+            {"name": rx},
+            {"employee_code": rx},
+            {"department": rx},
+            {"designation": rx},
+            {"email": rx},
+        ]
+
+    (shifts_by_id, default_s, legacy), active_rosters, emps = await asyncio.gather(
+        _get_org_shifts_cached(oid),
+        db.rosters.find(
+            {
+                "org_id": oid,
+                "status": {"$ne": "cancelled"},
+                "effective_from": {"$lte": today_str},
+                "$or": [{"effective_to": None}, {"effective_to": ""}, {"effective_to": {"$gte": today_str}}],
+            },
+            NO_ID,
+        ).to_list(20000),
+        db.users.find(
+            emp_q,
+            {"_id": 0, "id": 1, "name": 1, "employee_code": 1, "department": 1, "department_id": 1, "designation": 1, "shift_id": 1},
+        ).sort("name", 1).to_list(50000),
+    )
+
+    idx = _index_active_rosters_for_date(active_rosters, today_str, shifts_by_id)
+    matched: list[dict[str, Any]] = []
+    dept_facets: set[str] = set()
+    desig_facets: set[str] = set()
+
+    for emp in emps:
+        if emp.get("department"):
+            dept_facets.add(str(emp["department"]))
+        if emp.get("designation"):
+            desig_facets.add(str(emp["designation"]))
+        sdoc, src_key, rdoc = _resolve_indexed_user_shift(emp, idx, shifts_by_id, default_s, legacy)
+        is_explicit = src_key in ("temporary_override", "employee_roster", "employee_direct", "designation_roster", "department_roster")
+        if status == "assigned" and not is_explicit:
+            continue
+        if status in ("unassigned", "default_shift") and is_explicit:
+            continue
+        if shift_id and shift_id.strip() and shift_id.strip().lower() != "all":
+            if sdoc.get("id") != shift_id.strip():
+                continue
+        matched.append({
+            "user_id": emp["id"],
+            "name": emp.get("name") or "",
+            "employee_code": emp.get("employee_code") or "",
+            "department": emp.get("department") or "",
+            "department_id": emp.get("department_id"),
+            "designation": emp.get("designation") or "",
+            "current_shift_id": sdoc.get("id"),
+            "current_shift_name": sdoc.get("name") or "General Shift",
+            "shift_start": sdoc.get("shift_start") or "09:30",
+            "shift_end": sdoc.get("shift_end") or "18:30",
+            "shift_start_12h": format_time_12h(sdoc.get("shift_start") or "09:30"),
+            "shift_end_12h": format_time_12h(sdoc.get("shift_end") or "18:30"),
+            "is_overnight": bool(sdoc.get("is_overnight", False)),
+            "assignment_status": "assigned" if is_explicit else "default_shift",
+            "assignment_source_key": src_key,
+            "assignment_source": SOURCE_FRIENDLY_LABELS.get(src_key, "Default Shift"),
+            "effective_from": rdoc.get("effective_from") if rdoc else None,
+            "effective_to": rdoc.get("effective_to") if rdoc else None,
+            "roster_id": rdoc.get("id") if rdoc else None,
+        })
+
+    safe_size = max(1, min(int(page_size), 100))
+    total = len(matched)
+    total_pages = max(1, (total + safe_size - 1) // safe_size)
+    safe_page = max(1, min(int(page), total_pages))
+    start_i = (safe_page - 1) * safe_size
+    page_items = matched[start_i:start_i + safe_size]
+
+    return {
+        "total": total,
+        "page": safe_page,
+        "page_size": safe_size,
+        "total_pages": total_pages,
+        "as_of_date": today_str,
+        "timezone": tz_name,
+        "items": page_items,
+        "facets": {
+            "departments": sorted(dept_facets),
+            "designations": sorted(desig_facets),
+        },
+    }

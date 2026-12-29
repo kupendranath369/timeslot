@@ -73,6 +73,32 @@ export function computeExpectedCheckoutLabel(
   return isOvernight ? `${base} (+1d)` : base;
 }
 
+export function formatDateDDMMYYYY(isoDate?: string | null): string {
+  if (!isoDate || !/^\d{4}-\d{2}-\d{2}$/.test(isoDate.trim())) return "";
+  const [y, m, d] = isoDate.trim().split("-");
+  return `${d}/${m}/${y}`;
+}
+
+export function isDateBefore(a?: string | null, b?: string | null): boolean {
+  if (!a || !b) return false;
+  return a.trim() < b.trim();
+}
+
+export function todayInTimezone(tz?: string | null): string {
+  try {
+    if (tz) {
+      const formatted = new Intl.DateTimeFormat("en-CA", {
+        timeZone: tz,
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+      }).format(new Date());
+      if (/^\d{4}-\d{2}-\d{2}$/.test(formatted)) return formatted;
+    }
+  } catch {}
+  return new Date().toISOString().slice(0, 10);
+}
+
 export interface ShiftFormState {
   name: string;
   template_type: string;
