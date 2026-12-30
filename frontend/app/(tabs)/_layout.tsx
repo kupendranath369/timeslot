@@ -7,7 +7,6 @@ import { Platform, Pressable, ScrollView, StyleSheet, Text, View } from "react-n
 import { useAuth } from "@/src/auth";
 import { ClockInLogo } from "@/src/components/BrandMark";
 import { OrgLogoMark } from "@/src/components/OrgBrandingHeader";
-import { OfflineBanner } from "@/src/components/OfflineBanner";
 import { TopNotificationBar } from "@/src/components/TopNotificationBar";
 import { font, radius, serifFont, spacing, useBreakpoint, useTheme } from "@/src/theme";
 
@@ -116,7 +115,6 @@ export default function TabsLayout() {
 
       <View style={{ flex: 1 }}>
         <TopNotificationBar />
-        <OfflineBanner />
         <Tabs
           screenListeners={{
             tabPress: () => {

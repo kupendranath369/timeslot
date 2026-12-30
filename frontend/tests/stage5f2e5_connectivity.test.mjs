@@ -177,4 +177,8 @@ test("8. Attendance & auth safety invariants preserved across OfflineBanner, que
   const apiSrc = fs.readFileSync(path.join(FRONTEND_ROOT, "src/api.ts"), "utf8");
   assert.match(apiSrc, /connectivity\.reportApiOutcome/);
   assert.match(apiSrc, /getFriendlyNetworkError/);
+
+  // Root layout mounts OfflineBanner globally so /login, /org-admin, /super-admin, and offline launch show status
+  const rootLayoutSrc = fs.readFileSync(path.join(FRONTEND_ROOT, "app/_layout.tsx"), "utf8");
+  assert.match(rootLayoutSrc, /<OfflineBanner\s*\/>/);
 });
