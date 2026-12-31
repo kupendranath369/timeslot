@@ -108,7 +108,16 @@ def compute_record_overtime_breakdown(rec: dict[str, Any], payout_mode: str) -> 
     if raw_approved > recorded:
         raw_approved = recorded
 
-    if raw_status == "approved":
+    if raw_status == "compensated_via_comp_off" or str(rec.get("comp_off_approval_status") or "").strip().lower() == "approved":
+        return {
+            "recorded_hours": recorded,
+            "pending_hours": Decimal("0.00"),
+            "approved_hours": Decimal("0.00"),
+            "rejected_hours": Decimal("0.00"),
+            "payable_hours": Decimal("0.00"),
+            "effective_status": "compensated_via_comp_off",
+        }
+    elif raw_status == "approved":
         approved = raw_approved if raw_approved > Decimal("0.00") else recorded
         pending = Decimal("0.00")
         rejected = Decimal("0.00")
@@ -388,29 +397,33 @@ async def decide_overtime_approval(
     ts = now_utc().isoformat()
     actor_name = str(actor.get("name") or actor.get("employee_code") or actor.get("id"))
 
-    # Atomic CAS prevents duplicate/concurrent approval race conditions
+    # Atomic CAS prevents duplicate/concurrent approval race conditions (including simultaneous OT + Comp-Off)
+    cas_filter: dict[str, Any] = {
+        "id": attendance_id,
+        "org_id": oid,
+        "overtime_approval_status": {"$nin": list(FINALIZED_OT_STATUSES)},
+    }
+    set_doc: dict[str, Any] = {
+        "overtime_approval_status": next_status,
+        "overtime_approved_hours": final_approved,
+        "overtime_remarks": clean_remarks or None,
+        "overtime_decided_by": actor["id"],
+        "overtime_decided_by_name": actor_name,
+        "overtime_decided_at": ts,
+        "updated_at": ts,
+    }
+    if act in ("approve", "partial"):
+        cas_filter["comp_off_approval_status"] = {"$ne": "approved"}
+        cas_filter["compensation_claim"] = {"$ne": "comp_off"}
+        set_doc["compensation_claim"] = "overtime"
     updated = await db.attendance.find_one_and_update(
-        {
-            "id": attendance_id,
-            "org_id": oid,
-            "overtime_approval_status": {"$nin": list(FINALIZED_OT_STATUSES)},
-        },
-        {
-            "$set": {
-                "overtime_approval_status": next_status,
-                "overtime_approved_hours": final_approved,
-                "overtime_remarks": clean_remarks or None,
-                "overtime_decided_by": actor["id"],
-                "overtime_decided_by_name": actor_name,
-                "overtime_decided_at": ts,
-                "updated_at": ts,
-            }
-        },
+        cas_filter,
+        {"$set": set_doc},
         projection=NO_ID,
         return_document=ReturnDocument.AFTER,
     )
     if not updated:
-        raise HTTPException(409, "Concurrent overtime approval detected; decision already finalized")
+        raise HTTPException(409, "Concurrent compensation decision detected; overtime or Comp-Off already finalized")
 
     approval_doc = {
         "id": f"ot_appr:{oid}:{attendance_id}",

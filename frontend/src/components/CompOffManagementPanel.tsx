@@ -41,6 +41,7 @@ export function CompOffManagementPanel({ policy }: { policy?: Record<string, any
   const [expiryDaysOverride, setExpiryDaysOverride] = useState<string | null>(null);
   const [woModeOverride, setWoModeOverride] = useState<CompMode | null>(null);
   const [holModeOverride, setHolModeOverride] = useState<CompMode | null>(null);
+  const [confirmOpen, setConfirmOpen] = useState(false);
 
   const compOffEnabled = enabledOverride ?? Boolean(policy?.comp_off_enabled ?? false);
   const requiresHrApproval =
@@ -50,6 +51,26 @@ export function CompOffManagementPanel({ policy }: { policy?: Record<string, any
   const expiryDays = expiryDaysOverride ?? String(policy?.comp_off_expiry_days ?? 90);
   const weeklyOffMode = woModeOverride ?? asCompMode(policy?.weekly_off_compensation_mode);
   const holidayMode = holModeOverride ?? asCompMode(policy?.holiday_compensation_mode);
+
+  const hasUnsavedChanges =
+    enabledOverride !== null ||
+    reqApprovalOverride !== null ||
+    halfHoursOverride !== null ||
+    fullHoursOverride !== null ||
+    expiryDaysOverride !== null ||
+    woModeOverride !== null ||
+    holModeOverride !== null;
+
+  const discardPolicyChanges = () => {
+    setEnabledOverride(null);
+    setReqApprovalOverride(null);
+    setHalfHoursOverride(null);
+    setFullHoursOverride(null);
+    setExpiryDaysOverride(null);
+    setWoModeOverride(null);
+    setHolModeOverride(null);
+    setConfirmOpen(false);
+  };
 
   const savePolicyMut = useMutation({
     mutationFn: () => {
@@ -79,14 +100,9 @@ export function CompOffManagementPanel({ policy }: { policy?: Record<string, any
       });
     },
     onSuccess: () => {
-      setEnabledOverride(null);
-      setReqApprovalOverride(null);
-      setHalfHoursOverride(null);
-      setFullHoursOverride(null);
-      setExpiryDaysOverride(null);
-      setWoModeOverride(null);
-      setHolModeOverride(null);
+      discardPolicyChanges();
       qc.invalidateQueries({ queryKey: ["org-attendance-policy"] });
+      qc.invalidateQueries({ queryKey: ["org-policy-history"] });
       qc.invalidateQueries({ queryKey: ["comp-off-dashboard"] });
       toast("Compensatory Leave policy saved");
     },
@@ -234,12 +250,76 @@ export function CompOffManagementPanel({ policy }: { policy?: Record<string, any
           </View>
         </View>
 
-        <Button
-          title={savePolicyMut.isPending ? "Saving..." : "Save Comp-Off Policy"}
-          onPress={() => savePolicyMut.mutate()}
-          disabled={savePolicyMut.isPending}
-          testID="save-comp-off-policy-btn"
-        />
+        {hasUnsavedChanges && (
+          <View
+            testID="comp-off-unsaved-banner"
+            style={{
+              backgroundColor: "#FEF3C7",
+              borderColor: "#F59E0B",
+              borderWidth: 1,
+              borderRadius: 10,
+              padding: 10,
+            }}
+          >
+            <Text style={{ fontSize: 12, fontWeight: "700", color: "#92400E" }}>
+              You have unsaved Comp-Off policy changes. Save to apply or Cancel to discard.
+            </Text>
+          </View>
+        )}
+
+        {confirmOpen ? (
+          <View
+            testID="comp-off-confirm-summary"
+            style={{
+              backgroundColor: "#EAF5FF",
+              borderColor: "#2563EB",
+              borderWidth: 1,
+              borderRadius: 12,
+              padding: 12,
+              gap: 8,
+            }}
+          >
+            <Text style={{ fontSize: 13, fontWeight: "700", color: "#1E3A8A" }}>
+              Confirm Comp-Off Policy Update
+            </Text>
+            <Text style={styles.hint}>
+              Comp-Off: {compOffEnabled ? "Enabled" : "Disabled"} · Thresholds: {halfHours}h (0.5d) / {fullHours}h (1.0d) · Expiry: {expiryDays} days. Existing granted credits and published payrolls remain unchanged.
+            </Text>
+            <View style={styles.pillRow}>
+              <Button
+                small
+                title={savePolicyMut.isPending ? "Saving..." : "Confirm & Save Policy"}
+                onPress={() => savePolicyMut.mutate()}
+                disabled={savePolicyMut.isPending}
+                testID="confirm-save-comp-off-policy-btn"
+              />
+              <Button
+                small
+                variant="secondary"
+                title="Cancel"
+                onPress={() => setConfirmOpen(false)}
+                testID="cancel-confirm-comp-off-policy-btn"
+              />
+            </View>
+          </View>
+        ) : (
+          <View style={styles.pillRow}>
+            <Button
+              title={savePolicyMut.isPending ? "Saving..." : "Save Comp-Off Policy"}
+              onPress={() => setConfirmOpen(true)}
+              disabled={savePolicyMut.isPending || !hasUnsavedChanges}
+              testID="save-comp-off-policy-btn"
+            />
+            {hasUnsavedChanges && (
+              <Button
+                variant="secondary"
+                title="Cancel Changes"
+                onPress={discardPolicyChanges}
+                testID="discard-comp-off-policy-btn"
+              />
+            )}
+          </View>
+        )}
       </Card>
 
       {/* HR Comp-Off Approval Dashboard */}

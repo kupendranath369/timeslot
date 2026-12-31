@@ -1505,6 +1505,22 @@ async def preview_attendance_calculation(
         has_working_day_override=False,
     )
 
+    from services.overtime_service import resolve_overtime_payout_mode
+    from services.comp_off_service import evaluate_comp_off_eligibility
+    eff_ot_mode = resolve_overtime_payout_mode(org_pol, target_date=target_date)
+    co_elig = evaluate_comp_off_eligibility(
+        {
+            "punch_in": "preview",
+            "punch_out": "preview",
+            "hours": net_h,
+            "is_weekly_off_work": is_off,
+            "is_holiday_work": bool(holiday_name),
+            "hr_review_required": cls_res["hr_review_required"],
+            "has_working_day_override": False,
+        },
+        org_pol,
+    )
+
     return {
         "date": target_date,
         "business_date": win["business_date"],
@@ -1533,6 +1549,9 @@ async def preview_attendance_calculation(
         "overtime_hours": ot_h,
         "overtime_threshold_hours": ot_threshold,
         "overtime_approval_status": "recorded_unapproved",
+        "effective_overtime_payout_mode": eff_ot_mode,
+        "comp_off_eligible": co_elig["eligible"],
+        "comp_off_eligible_days": co_elig["eligible_days"],
         "status": cls_res["status"],
         "attendance_classification": cls_res["classification"],
         "hr_review_required": cls_res["hr_review_required"],

@@ -1891,6 +1891,16 @@ async def validate_and_prepare_checkout_correction(
     - Genuine concurrent checkout race protection & original_record preservation
     - Recalculated sessions/hours + clearing unresolved missed_checkout flags
     """
+    # Stage 5F.2E.10D Safety Guard #5: Block silent attendance time/hours overwrite after finalized OT or Comp-Off approval
+    if existing_att:
+        ot_st = str(existing_att.get("overtime_approval_status") or "").strip().lower()
+        co_st = str(existing_att.get("comp_off_approval_status") or "").strip().lower()
+        if ot_st in ("approved", "partially_approved") or co_st == "approved":
+            raise HTTPException(
+                409,
+                "Cannot modify attendance hours after Overtime or Comp-Off compensation has already been approved. Reconcile compensation first.",
+            )
+
     _, _, _, pol = await get_org_attendance_bundle(oid)
     tz = get_org_tz(pol.get("timezone"))
     d = date.fromisoformat(target_date)

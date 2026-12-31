@@ -14,6 +14,7 @@ from typing import Any, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
+from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError
 
 from core import (
@@ -1022,12 +1023,19 @@ async def publish_payroll_run(
             )
     pub_ts = now_utc().isoformat()
     ack_applied = bool(acknowledge_hr_review and pending_hr_cnt > 0)
-    await db.payroll_runs.update_one(
-        {"id": run_id, "org_id": oid},
+    pub_updated = await db.payroll_runs.find_one_and_update(
+        {
+            "id": run_id,
+            "org_id": oid,
+            "status": {"$in": ["approved", "published"]},
+            "stale_draft": {"$ne": True},
+        },
         {
             "$set": {
                 "status": "published",
                 "published": True,
+                "governance_schema_version": 2,
+                "overtime_governance_enforced": True,
                 "demo_mode": demo_mode,
                 "is_demonstration": demo_mode,
                 "real_payroll_certified": not demo_mode,
@@ -1042,7 +1050,14 @@ async def publish_payroll_run(
                 "hr_review_acknowledge_reason": clean_ack_reason if ack_applied else None,
             }
         },
+        projection=NO_ID,
+        return_document=ReturnDocument.AFTER,
     )
+    if not pub_updated:
+        raise HTTPException(
+            409,
+            "Payroll run became stale due to a concurrent approval or policy update. Regenerate and re-approve before publishing.",
+        )
     await db.payslips.update_many(
         {"org_id": oid, "run_id": run_id},
         {"$set": {"published": True, "status": "published", "demo_mode": demo_mode, "is_demonstration": demo_mode}},

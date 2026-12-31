@@ -301,12 +301,41 @@ async def update_org_attendance_policy(
         "id": new_id(),
         "org_id": oid,
         "actor_id": user["id"],
-        "effective_from": updates.get("effective_from") or now_utc().date().isoformat(),
+        "effective_from": updates.get("overtime_policy_effective_from") or updates.get("effective_from") or now_utc().date().isoformat(),
         "changes": logged_changes,
         "before": before_snapshot,
         "after": after_snapshot,
         "at": now_iso,
     })
+
+    # Stage 5F.2E.10D: Flag unlocked/unpublished draft payroll runs as stale when payroll-affecting policies change
+    payroll_affecting_keys = {
+        "overtime_payout_mode",
+        "overtime_hourly_multiplier",
+        "overtime_policy_effective_from",
+        "legacy_overtime_payout_mode",
+        "weekly_off_work_exempt_penalties",
+        "holiday_work_exempt_penalties",
+        "comp_off_enabled",
+        "weekly_off_compensation_mode",
+        "holiday_compensation_mode",
+        "overtime_after_hours",
+    }
+    if any(k in logged_changes for k in payroll_affecting_keys):
+        await db.payroll_runs.update_many(
+            {"org_id": oid, "locked": {"$ne": True}, "published": {"$ne": True}},
+            {
+                "$set": {
+                    "stale_draft": True,
+                    "stale_reason": "policy_changed",
+                    "stale_marked_at": now_iso,
+                }
+            },
+        )
+        await db.organisations.update_one(
+            {"id": oid},
+            {"$set": {"overtime_governance_active": True, "governance_schema_version": 2}},
+        )
     await record_audit(
         oid,
         user["id"],

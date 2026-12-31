@@ -34,6 +34,9 @@ export function OvertimeApprovalsPanel({ policy }: { policy?: Record<string, any
   const [multiplierOverride, setMultiplier] = useState<string | null>(null);
   const [weeklyOffExemptOverride, setWeeklyOffExempt] = useState<boolean | null>(null);
   const [holidayExemptOverride, setHolidayExempt] = useState<boolean | null>(null);
+  const [effectiveFromOverride, setEffectiveFrom] = useState<string | null>(null);
+  const [legacyModeOverride, setLegacyMode] = useState<string | null>(null);
+  const [confirmOpen, setConfirmOpen] = useState(false);
 
   const payoutMode: PayoutMode = payoutModeOverride ?? baseMode;
   const multiplier: string = multiplierOverride ?? String(policy?.overtime_hourly_multiplier || "1.50");
@@ -41,24 +44,56 @@ export function OvertimeApprovalsPanel({ policy }: { policy?: Record<string, any
     weeklyOffExemptOverride ?? (typeof policy?.weekly_off_work_exempt_penalties === "boolean" ? policy.weekly_off_work_exempt_penalties : true);
   const holidayExempt: boolean =
     holidayExemptOverride ?? (typeof policy?.holiday_work_exempt_penalties === "boolean" ? policy.holiday_work_exempt_penalties : true);
+  const effectiveFrom: string = effectiveFromOverride ?? String(policy?.overtime_policy_effective_from || "");
+  const legacyMode: string = legacyModeOverride ?? String(policy?.legacy_overtime_payout_mode || "");
+
+  const hasUnsavedChanges =
+    payoutModeOverride !== null ||
+    multiplierOverride !== null ||
+    weeklyOffExemptOverride !== null ||
+    holidayExemptOverride !== null ||
+    effectiveFromOverride !== null ||
+    legacyModeOverride !== null;
+
+  const discardPolicyChanges = () => {
+    setPayoutMode(null);
+    setMultiplier(null);
+    setWeeklyOffExempt(null);
+    setHolidayExempt(null);
+    setEffectiveFrom(null);
+    setLegacyMode(null);
+    setConfirmOpen(false);
+  };
 
   const savePolicyMut = useMutation({
-    mutationFn: () =>
-      api("/org-admin/attendance-policy", {
+    mutationFn: () => {
+      const mVal = parseFloat(multiplier.trim());
+      if (!Number.isFinite(mVal) || mVal < 0.5 || mVal > 5.0) {
+        throw new Error("Overtime hourly multiplier must be between 0.50 and 5.00.");
+      }
+      if (effectiveFrom.trim() && !/^\d{4}-\d{2}-\d{2}$/.test(effectiveFrom.trim())) {
+        throw new Error("Effective From date must use YYYY-MM-DD format.");
+      }
+      const payload: Record<string, any> = {
+        overtime_payout_mode: payoutMode,
+        overtime_hourly_multiplier: multiplier.trim(),
+        weekly_off_work_exempt_penalties: weeklyOffExempt,
+        holiday_work_exempt_penalties: holidayExempt,
+        confirm_overtime_policy_change: true,
+      };
+      if (effectiveFrom.trim()) payload.overtime_policy_effective_from = effectiveFrom.trim();
+      if (legacyMode.trim() && ["disabled", "approved_only", "auto"].includes(legacyMode.trim())) {
+        payload.legacy_overtime_payout_mode = legacyMode.trim();
+      }
+      return api("/org-admin/attendance-policy", {
         method: "PUT",
-        body: {
-          overtime_payout_mode: payoutMode,
-          overtime_hourly_multiplier: multiplier.trim(),
-          weekly_off_work_exempt_penalties: weeklyOffExempt,
-          holiday_work_exempt_penalties: holidayExempt,
-        },
-      }),
+        body: payload,
+      });
+    },
     onSuccess: () => {
-      setPayoutMode(null);
-      setMultiplier(null);
-      setWeeklyOffExempt(null);
-      setHolidayExempt(null);
+      discardPolicyChanges();
       qc.invalidateQueries({ queryKey: ["org-attendance-policy"] });
+      qc.invalidateQueries({ queryKey: ["org-policy-history"] });
       qc.invalidateQueries({ queryKey: ["overtime-approvals"] });
       toast("Overtime & non-working-day policy saved");
     },
@@ -151,6 +186,44 @@ export function OvertimeApprovalsPanel({ policy }: { policy?: Record<string, any
           testID="ot-multiplier-input"
         />
 
+        <View style={styles.filterRow}>
+          <View style={{ flex: 1, minWidth: 140 }}>
+            <Field
+              label="Effective From Date (Optional, YYYY-MM-DD)"
+              value={effectiveFrom}
+              onChangeText={setEffectiveFrom}
+              placeholder="e.g. 2027-01-15"
+              testID="ot-effective-from-input"
+            />
+          </View>
+        </View>
+        <Text style={styles.hint}>
+          Dates before the Effective From date keep the institution&apos;s legacy overtime rule so existing pay periods are never silently altered.
+        </Text>
+
+        <View style={{ gap: 6 }}>
+          <Text style={styles.label}>Legacy Mode (Before Effective Date)</Text>
+          <View style={styles.pillRow}>
+            {[
+              { key: "", label: "Use Current Mode" },
+              { key: "disabled", label: "Track Only" },
+              { key: "approved_only", label: "HR Approval" },
+              { key: "auto", label: "Auto Pay" },
+            ].map((opt) => {
+              const active = legacyMode === opt.key;
+              return (
+                <Pressable
+                  key={opt.key || "none"}
+                  onPress={() => setLegacyMode(opt.key)}
+                  style={[styles.modePill, active && styles.modePillActive]}
+                >
+                  <Text style={[styles.modePillText, active && styles.modePillTextActive]}>{opt.label}</Text>
+                </Pressable>
+              );
+            })}
+          </View>
+        </View>
+
         <View style={styles.toggleRow}>
           <View style={{ flex: 1 }}>
             <Text style={styles.label}>Exempt Weekly-Off Work from Penalties</Text>
@@ -167,12 +240,77 @@ export function OvertimeApprovalsPanel({ policy }: { policy?: Record<string, any
           <Switch value={holidayExempt} onValueChange={setHolidayExempt} testID="toggle-holiday-exempt" />
         </View>
 
-        <Button
-          title={savePolicyMut.isPending ? "Saving..." : "Save Overtime Policy"}
-          onPress={() => savePolicyMut.mutate()}
-          disabled={savePolicyMut.isPending}
-          testID="save-overtime-policy-btn"
-        />
+        {hasUnsavedChanges && (
+          <View
+            testID="ot-unsaved-banner"
+            style={{
+              backgroundColor: "#FEF3C7",
+              borderColor: "#F59E0B",
+              borderWidth: 1,
+              borderRadius: 10,
+              padding: 10,
+            }}
+          >
+            <Text style={{ fontSize: 12, fontWeight: "700", color: "#92400E" }}>
+              You have unsaved Overtime policy changes. Save to apply or Cancel to discard.
+            </Text>
+          </View>
+        )}
+
+        {confirmOpen ? (
+          <View
+            testID="ot-confirm-summary"
+            style={{
+              backgroundColor: "#EAF5FF",
+              borderColor: "#2563EB",
+              borderWidth: 1,
+              borderRadius: 12,
+              padding: 12,
+              gap: 8,
+            }}
+          >
+            <Text style={{ fontSize: 13, fontWeight: "700", color: "#1E3A8A" }}>
+              Confirm Payroll-Affecting Policy Change
+            </Text>
+            <Text style={styles.hint}>
+              Mode: {MODE_OPTIONS.find((o) => o.key === payoutMode)?.label} · Multiplier: {multiplier}x
+              {effectiveFrom.trim() ? ` · Effective: ${effectiveFrom.trim()}` : ""}. Unpublished draft payroll runs will be flagged for regeneration; locked/published payrolls remain unchanged.
+            </Text>
+            <View style={styles.pillRow}>
+              <Button
+                small
+                title={savePolicyMut.isPending ? "Applying..." : "Confirm & Save Policy"}
+                onPress={() => savePolicyMut.mutate()}
+                disabled={savePolicyMut.isPending}
+                testID="confirm-save-overtime-policy-btn"
+              />
+              <Button
+                small
+                variant="secondary"
+                title="Cancel"
+                onPress={() => setConfirmOpen(false)}
+                testID="cancel-confirm-overtime-policy-btn"
+              />
+            </View>
+          </View>
+        ) : (
+          <View style={styles.pillRow}>
+            <Button
+              title={savePolicyMut.isPending ? "Saving..." : "Save Overtime Policy"}
+              onPress={() => setConfirmOpen(true)}
+              disabled={savePolicyMut.isPending || !hasUnsavedChanges}
+              testID="save-overtime-policy-btn"
+            />
+            {hasUnsavedChanges && (
+              <Button
+                variant="secondary"
+                title="Cancel Changes"
+                onPress={discardPolicyChanges}
+                testID="discard-overtime-policy-btn"
+              />
+            )}
+          </View>
+        )}
       </Card>
 
       {/* Overtime Approvals Queue */}

@@ -321,7 +321,7 @@ async def decide_comp_off_approval(
     ts = now_utc().isoformat()
     actor_name = str(actor.get("name") or actor.get("employee_code") or actor.get("id"))
 
-    # Atomic CAS on attendance prevents concurrent duplicate approvals
+    # Atomic CAS on attendance prevents concurrent duplicate approvals (including simultaneous OT + Comp-Off)
     set_fields: dict[str, Any] = {
         "comp_off_approval_status": next_status,
         "comp_off_granted_days": grant_units * 0.5,
@@ -331,21 +331,26 @@ async def decide_comp_off_approval(
         "comp_off_decided_at": ts,
         "updated_at": ts,
     }
-    if next_status == "approved" and float(rec.get("overtime_hours") or 0.0) > 0 and rec.get("overtime_approval_status") in (None, "pending"):
-        set_fields["overtime_approval_status"] = "compensated_via_comp_off"
-        set_fields["overtime_approved_hours"] = 0.0
+    cas_filter: dict[str, Any] = {
+        "id": attendance_id,
+        "org_id": oid,
+        "comp_off_approval_status": {"$nin": list(FINALIZED_CO_STATUSES)},
+    }
+    if next_status == "approved":
+        cas_filter["overtime_approval_status"] = {"$nin": ["approved", "partially_approved", "auto_approved"]}
+        cas_filter["compensation_claim"] = {"$ne": "overtime"}
+        set_fields["compensation_claim"] = "comp_off"
+        if float(rec.get("overtime_hours") or 0.0) > 0 and rec.get("overtime_approval_status") in (None, "pending"):
+            set_fields["overtime_approval_status"] = "compensated_via_comp_off"
+            set_fields["overtime_approved_hours"] = 0.0
     updated = await db.attendance.find_one_and_update(
-        {
-            "id": attendance_id,
-            "org_id": oid,
-            "comp_off_approval_status": {"$nin": list(FINALIZED_CO_STATUSES)},
-        },
+        cas_filter,
         {"$set": set_fields},
         projection=NO_ID,
         return_document=ReturnDocument.AFTER,
     )
     if not updated:
-        raise HTTPException(409, "Concurrent Comp-Off approval detected; decision already finalized")
+        raise HTTPException(409, "Concurrent compensation decision detected; Comp-Off or overtime already finalized")
 
     credit_doc = None
     if next_status == "approved" and grant_units > 0:

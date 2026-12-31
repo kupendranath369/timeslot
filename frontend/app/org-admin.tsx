@@ -10,6 +10,7 @@ import { useAuth } from "@/src/auth";
 import { AttendancePoliciesCard } from "@/src/components/AttendancePoliciesCard";
 import { CompOffManagementPanel } from "@/src/components/CompOffManagementPanel";
 import { OvertimeApprovalsPanel } from "@/src/components/OvertimeApprovalsPanel";
+import { PolicyHistoryCard } from "@/src/components/PolicyHistoryCard";
 import { ShiftManagementPanel } from "@/src/components/ShiftManagementPanel";
 import { StackHeader } from "@/src/components/StackHeader";
 import {
@@ -899,9 +900,22 @@ export default function OrgAdminPortal() {
               })}
             </Card>
 
+            <Card style={{ gap: spacing.sm, backgroundColor: "#EAF5FF", borderColor: "#BFDBFE" }} testID="institutional-policy-hub-nav">
+              <T variant="h3">Institutional Policy &amp; Compensation Settings</T>
+              <T variant="caption" color="muted">
+                Manage GPS attendance rules, shifts, grace periods, overtime payout governance, Comp-Off credits, and audit history from one organised workspace. Saving any section updates only that section.
+              </T>
+              <View style={styles.navRow}>
+                <Button small variant="secondary" title="Shift & Working Days" onPress={() => setSection("shift_management")} />
+                <Button small variant="secondary" title="Grace & Attendance Rules" onPress={() => setSection("attendance_policies")} />
+                <Button small variant="secondary" title="Missed Checkouts" onPress={() => setSection("missed_checkouts")} />
+              </View>
+            </Card>
+
             <AttendancePoliciesCard policy={attPolicyQ.data} />
             <OvertimeApprovalsPanel policy={attPolicyQ.data} />
             <CompOffManagementPanel policy={attPolicyQ.data} />
+            <PolicyHistoryCard policy={attPolicyQ.data} />
 
             <Card style={{ gap: spacing.md }}>
               <T variant="h3">Attendance Channels &amp; Hardware Mode</T>
