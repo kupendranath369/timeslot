@@ -10,7 +10,9 @@ import { useAuth } from "@/src/auth";
 import { AttendancePoliciesCard } from "@/src/components/AttendancePoliciesCard";
 import { CompOffManagementPanel } from "@/src/components/CompOffManagementPanel";
 import { OvertimeApprovalsPanel } from "@/src/components/OvertimeApprovalsPanel";
+import { PayrollReconciliationCard } from "@/src/components/PayrollReconciliationCard";
 import { PolicyHistoryCard } from "@/src/components/PolicyHistoryCard";
+import { SalaryStructureCard } from "@/src/components/SalaryStructureCard";
 import { ShiftManagementPanel } from "@/src/components/ShiftManagementPanel";
 import { StackHeader } from "@/src/components/StackHeader";
 import {
@@ -262,16 +264,28 @@ export default function OrgAdminPortal() {
     mutationFn: () => api("/payroll/runs/generate", { method: "POST", body: { month: payMonth } }),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["hr-payroll-runs"] });
+      qc.invalidateQueries({ queryKey: ["hr-payroll-preview"] });
       qc.invalidateQueries({ queryKey: ["hr-wf-summary"] });
       toast(`Payroll draft generated for ${payMonth}`);
     },
     onError: (e: any) => toast(e.message ?? "Could not generate payroll", "error"),
+  });
+  const regenPayroll = useMutation({
+    mutationFn: (runId: string) =>
+      api(`/payroll/runs/${runId}/regenerate`, { method: "POST", body: { month: payMonth } }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["hr-payroll-runs"] });
+      qc.invalidateQueries({ queryKey: ["hr-payroll-preview"] });
+      toast(`Payroll draft regenerated for ${payMonth}`);
+    },
+    onError: (e: any) => toast(e.message ?? "Could not regenerate payroll", "error"),
   });
   const payrollRunAction = useMutation({
     mutationFn: ({ id, act, demo }: { id: string; act: "approve" | "publish" | "lock"; demo?: boolean }) =>
       api(`/payroll/runs/${id}/${act}${demo ? "?demo_mode=true" : ""}`, { method: "POST" }),
     onSuccess: (_res, vars) => {
       qc.invalidateQueries({ queryKey: ["hr-payroll-runs"] });
+      qc.invalidateQueries({ queryKey: ["hr-payroll-preview"] });
       toast(`Payroll run ${vars.act}d`);
     },
     onError: (e: any) => toast(e.message ?? "Payroll action failed", "error"),
@@ -365,47 +379,6 @@ export default function OrgAdminPortal() {
       toast(`Imported ${res.imported_count ?? res.processed ?? 0} biometric attendance record(s)`);
     },
     onError: (e: any) => toast(e.message ?? "Confirm import failed", "error"),
-  });
-
-  // --- Stage 3E.1 Part B: Individual Salary Structure Editor ---
-  const [salEmpId, setSalEmpId] = useState("");
-  const [salBasic, setSalBasic] = useState("25000.00");
-  const [salHra, setSalHra] = useState("10000.00");
-  const [salDa, setSalDa] = useState("0.00");
-  const [salSpecial, setSalSpecial] = useState("5000.00");
-  const [salEffFrom, setSalEffFrom] = useState(() => new Date().toISOString().slice(0, 10));
-  const [salReason, setSalReason] = useState("Annual structure setup");
-  const [salEpf, setSalEpf] = useState(true);
-  const [salEsi, setSalEsi] = useState(true);
-  const [salPt, setSalPt] = useState(true);
-  const salStructQ = useQuery({
-    queryKey: ["hr-sal-struct", salEmpId],
-    queryFn: () => api<any>(`/payroll/structures/${salEmpId}`),
-    enabled: allowed && section === "hr_payroll" && !!salEmpId,
-  });
-  const saveSalaryStructure = useMutation({
-    mutationFn: () =>
-      api(`/payroll/structures/${salEmpId || (empsQ.data?.[0]?.id ?? "")}`, {
-        method: "PUT",
-        body: {
-          effective_from: salEffFrom,
-          basic: salBasic,
-          hra: salHra,
-          da: salDa,
-          special_allowance: salSpecial,
-          other_earnings: "0.00",
-          epf_applicable: salEpf,
-          esi_applicable: salEsi,
-          pt_applicable: salPt,
-          revision_reason: salReason.trim() || "Salary structure update",
-        },
-      }),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["hr-sal-struct", salEmpId] });
-      qc.invalidateQueries({ queryKey: ["org-admin-emps"] });
-      toast("Individual salary structure saved");
-    },
-    onError: (e: any) => toast(e.message ?? "Could not save salary structure", "error"),
   });
 
   // --- Stage 3E.1 Part B: Leave Policy Configuration ---
@@ -1256,114 +1229,29 @@ export default function OrgAdminPortal() {
               </View>
             </Card>
 
-            <Card style={{ gap: spacing.md }}>
-              <T variant="h3">Configurable Indian Payroll &amp; Leave Accrual</T>
-              <T variant="caption" color="muted">
-                EPF {statCfgQ.data?.epf_employee_pct ?? "12.00"}% (ceiling ₹{statCfgQ.data?.epf_wage_ceiling ?? "15000.00"}) · ESI {statCfgQ.data?.esi_employee_pct ?? "0.75"}% (ceiling ₹{statCfgQ.data?.esi_wage_ceiling ?? "21000.00"}) · OT {statCfgQ.data?.overtime_hourly_multiplier ?? "1.50"}x · Statutory Status: {statCfgQ.data?.statutory_validated ? "VALIDATED" : "UNVALIDATED (Demo Publish Only)"}
-              </T>
-              <Field label="Payroll / Accrual Month (YYYY-MM)" value={payMonth} onChangeText={setPayMonth} placeholder="2026-12" />
-              {payrollPreviewQ.data?.hr_review_required && (
-                <View
-                  testID="payroll-missed-checkout-warning"
-                  style={{
-                    backgroundColor: colors.warningSoft,
-                    borderColor: colors.warning,
-                    borderWidth: 1,
-                    borderRadius: radius.md,
-                    padding: spacing.md,
-                    gap: spacing.xs,
-                  }}
-                >
-                  <T variant="bodyMedium" color="warning">
-                    HR Review Required — {payrollPreviewQ.data.unresolved_missed_checkouts_total} Unresolved Missed Checkout(s)
-                  </T>
-                  <T variant="caption" color="onSurfaceSecondary">
-                    {payrollPreviewQ.data.hr_review_warning} No salary is deducted automatically.
-                  </T>
-                  {(payrollPreviewQ.data.slips ?? [])
-                    .filter((s: any) => s.needs_hr_review)
-                    .slice(0, 5)
-                    .map((s: any) => (
-                      <T key={s.user_id} variant="caption" color="onSurface">
-                        • {s.employee_name} ({s.employee_code}): {s.unresolved_missed_checkouts_count} unresolved ({(s.unresolved_missed_checkout_dates ?? []).join(", ")})
-                      </T>
-                    ))}
-                  <View style={{ alignSelf: "flex-start", marginTop: 4 }}>
-                    <Button small variant="secondary" title="Review Missed Checkouts" icon="alert-circle-outline" onPress={() => setSection("missed_checkouts")} />
-                  </View>
-                </View>
-              )}
-              <View style={styles.navRow}>
-                <Button small title="Generate Draft Payroll" icon="calculator-outline" loading={genPayroll.isPending} onPress={() => genPayroll.mutate()} />
-                <Button small variant="secondary" title="Run Monthly Leave Accrual" icon="calendar-outline" loading={runAccrual.isPending} onPress={() => runAccrual.mutate()} />
-                {!statCfgQ.data?.statutory_validated && (
-                  <Button small variant="secondary" title="Authorise Statutory Config" icon="shield-checkmark-outline" loading={validateStatutory.isPending} onPress={() => validateStatutory.mutate()} />
-                )}
-              </View>
-              {(payrollRunsQ.data ?? []).map((run: any) => (
-                <View key={run.id} style={[styles.toggleRow, { borderBottomColor: colors.divider, flexWrap: "wrap", gap: spacing.xs }]}>
-                  <View style={{ flex: 1, minWidth: 180 }}>
-                    <T variant="bodyMedium">{run.month} · {run.employee_count} employees · Net ₹{run.total_net}</T>
-                    <T variant="caption" color="muted">
-                      Status: {run.status} · {run.locked ? "LOCKED" : "Unlocked"} · Gross ₹{run.total_gross}
-                    </T>
-                  </View>
-                  <View style={{ flexDirection: "row", gap: 6, flexWrap: "wrap" }}>
-                    {run.status === "draft" && (
-                      <Button small variant="secondary" title="Approve" onPress={() => payrollRunAction.mutate({ id: run.id, act: "approve" })} />
-                    )}
-                    {run.status === "approved" && (
-                      <Button small title="Publish" onPress={() => payrollRunAction.mutate({ id: run.id, act: "publish" })} />
-                    )}
-                    {!run.locked && (
-                      <Button small variant="danger" title="Lock" onPress={() => payrollRunAction.mutate({ id: run.id, act: "lock" })} />
-                    )}
-                  </View>
-                </View>
-              ))}
-            </Card>
+            <PayrollReconciliationCard
+              payMonth={payMonth}
+              setPayMonth={setPayMonth}
+              statCfg={statCfgQ.data}
+              payrollPreview={payrollPreviewQ.data}
+              payrollRuns={payrollRunsQ.data ?? []}
+              genPayrollPending={genPayroll.isPending}
+              runAccrualPending={runAccrual.isPending}
+              validateStatutoryPending={validateStatutory.isPending}
+              regeneratePending={regenPayroll.isPending}
+              onGenerateDraft={() => genPayroll.mutate()}
+              onRunAccrual={() => runAccrual.mutate()}
+              onValidateStatutory={() => validateStatutory.mutate()}
+              onRegenerateRun={(runId) => regenPayroll.mutate(runId)}
+              onRunAction={(id, act) => payrollRunAction.mutate({ id, act })}
+              onOpenMissedCheckouts={() => setSection("missed_checkouts")}
+            />
 
-            <Card style={{ gap: spacing.md }} testID="salary-structure-card">
-              <T variant="h3">Individual Employee Salary Structure</T>
-              <T variant="label">Select Employee</T>
-              <View style={styles.navRow}>
-                {(empsQ.data ?? []).slice(0, 12).map((e: any) => {
-                  const sel = (salEmpId || empsQ.data?.[0]?.id) === e.id;
-                  return (
-                    <Pressable key={e.id} onPress={() => setSalEmpId(e.id)} style={[styles.navPill, { backgroundColor: sel ? colors.brandPrimary : colors.surfaceSecondary }]}>
-                      <T variant="caption" color={sel ? "#FFFFFF" : "onSurface"}>{e.name} ({e.employee_code})</T>
-                    </Pressable>
-                  );
-                })}
-              </View>
-              {salStructQ.data?.structure && (
-                <T variant="caption" color="muted">
-                  Current Fixed Gross: ₹{salStructQ.data.structure.fixed_monthly_gross} (Effective {salStructQ.data.structure.effective_from})
-                </T>
-              )}
-              <View style={styles.navRow}>
-                <View style={{ flex: 1, minWidth: 110 }}><Field label="Basic (₹)" value={salBasic} onChangeText={setSalBasic} /></View>
-                <View style={{ flex: 1, minWidth: 110 }}><Field label="HRA (₹)" value={salHra} onChangeText={setSalHra} /></View>
-                <View style={{ flex: 1, minWidth: 110 }}><Field label="DA (₹)" value={salDa} onChangeText={setSalDa} /></View>
-                <View style={{ flex: 1, minWidth: 110 }}><Field label="Special Allow (₹)" value={salSpecial} onChangeText={setSalSpecial} /></View>
-              </View>
-              <View style={styles.navRow}>
-                <View style={{ flex: 1, minWidth: 130 }}><Field label="Effective From" value={salEffFrom} onChangeText={setSalEffFrom} /></View>
-                <View style={{ flex: 2, minWidth: 160 }}><Field label="Revision Reason" value={salReason} onChangeText={setSalReason} /></View>
-              </View>
-              <View style={styles.navRow}>
-                <Pressable onPress={() => setSalEpf(!salEpf)} style={[styles.navPill, { backgroundColor: salEpf ? colors.brandPrimary : colors.surfaceSecondary }]}>
-                  <T variant="caption" color={salEpf ? "#FFFFFF" : "muted"}>EPF {salEpf ? "ON" : "OFF"}</T>
-                </Pressable>
-                <Pressable onPress={() => setSalEsi(!salEsi)} style={[styles.navPill, { backgroundColor: salEsi ? colors.brandPrimary : colors.surfaceSecondary }]}>
-                  <T variant="caption" color={salEsi ? "#FFFFFF" : "muted"}>ESI {salEsi ? "ON" : "OFF"}</T>
-                </Pressable>
-                <Pressable onPress={() => setSalPt(!salPt)} style={[styles.navPill, { backgroundColor: salPt ? colors.brandPrimary : colors.surfaceSecondary }]}>
-                  <T variant="caption" color={salPt ? "#FFFFFF" : "muted"}>PT {salPt ? "ON" : "OFF"}</T>
-                </Pressable>
-              </View>
-              <Button small title="Save Salary Structure" icon="save-outline" loading={saveSalaryStructure.isPending} onPress={() => saveSalaryStructure.mutate()} />
-            </Card>
+            <SalaryStructureCard
+              employees={empsQ.data ?? []}
+              allowed={allowed && section === "hr_payroll"}
+              toast={toast}
+            />
 
             <Card style={{ gap: spacing.md }} testID="leave-policy-card">
               <T variant="h3">Leave Policy Configuration</T>

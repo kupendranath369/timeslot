@@ -4,12 +4,13 @@ Covers Parts B, C, E, F, G, H, J, K.
 """
 from __future__ import annotations
 
+import calendar
 import csv
 import hashlib
 import io
 import json
 from datetime import date, timedelta
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
@@ -479,6 +480,138 @@ class SalaryStructureIn(BaseModel):
     salary_advance_deduction: str = "0.00"
     other_deductions: str = "0.00"
     revision_reason: Optional[str] = None
+    expected_version: Optional[int] = Field(default=None, ge=0)
+
+
+_MAX_SALARY_COMPONENT = Decimal("100000000.00")
+
+
+def _parse_nonneg_money(val: Any, field_name: str) -> Decimal:
+    raw = str(val).strip() if val is not None else "0.00"
+    if raw == "":
+        return Decimal("0.00")
+    try:
+        dec = Decimal(raw)
+    except (InvalidOperation, ValueError):
+        raise HTTPException(400, f"Invalid monetary value for {field_name}")
+    if not dec.is_finite():
+        raise HTTPException(400, f"Invalid monetary value for {field_name}")
+    if dec < Decimal("0.00"):
+        raise HTTPException(400, f"{field_name} cannot be negative")
+    if dec > _MAX_SALARY_COMPONENT:
+        raise HTTPException(400, f"{field_name} exceeds maximum allowed limit")
+    return money(dec)
+
+
+def _month_bounds(month: str) -> tuple[str, str]:
+    y, m = map(int, month.split("-"))
+    last_day = calendar.monthrange(y, m)[1]
+    return f"{y:04d}-{m:02d}-01", f"{y:04d}-{m:02d}-{last_day:02d}"
+
+
+def _resolve_salary_for_month(
+    emp: dict[str, Any],
+    month: str,
+    current_struct: Optional[dict[str, Any]],
+    revisions: list[dict[str, Any]],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """
+    Resolve the authoritative salary structure applicable to a payroll month (YYYY-MM).
+    Respects effective_from dates across historical, current, mid-month, and future revisions.
+    Returns (structure_dict, metadata_dict).
+    """
+    month_start, month_end = _month_bounds(month)
+    snapshot_revs = [
+        r for r in (revisions or [])
+        if r.get("effective_from") and "basic" in r
+    ]
+    eligible = [r for r in snapshot_revs if str(r["effective_from"]) <= month_end]
+    eligible.sort(key=lambda r: (str(r.get("effective_from") or ""), str(r.get("created_at") or "")), reverse=True)
+
+    if eligible:
+        chosen = eligible[0]
+        eff = str(chosen["effective_from"])
+        mid_month = month_start < eff <= month_end
+        warnings: list[str] = []
+        if mid_month:
+            warnings.append(f"Mid-month salary revision effective {eff} — verify proration if required")
+        return chosen, {
+            "salary_configured": True,
+            "salary_source": "revision",
+            "applicable_revision_id": chosen.get("id"),
+            "applicable_effective_from": eff,
+            "applicable_revision_reason": chosen.get("reason"),
+            "mid_month_revision": mid_month,
+            "salary_warnings": warnings,
+        }
+
+    # Backward compatibility: legacy salary_structures doc without component snapshot in revisions
+    if current_struct and str(current_struct.get("effective_from") or "0000-01-01") <= month_end:
+        eff = str(current_struct.get("effective_from") or "")
+        mid_month = bool(eff) and (month_start < eff <= month_end)
+        warnings = []
+        if mid_month:
+            warnings.append(f"Mid-month salary revision effective {eff} — verify proration if required")
+        return current_struct, {
+            "salary_configured": True,
+            "salary_source": "structure",
+            "applicable_revision_id": current_struct.get("id"),
+            "applicable_effective_from": eff or None,
+            "applicable_revision_reason": current_struct.get("revision_reason"),
+            "mid_month_revision": mid_month,
+            "salary_warnings": warnings,
+        }
+
+    # Check if only future-dated revisions exist for this payroll month
+    future_revs = sorted(
+        [r for r in snapshot_revs if str(r["effective_from"]) > month_end],
+        key=lambda r: str(r["effective_from"]),
+    )
+    future_eff = (
+        str(future_revs[0]["effective_from"])
+        if future_revs
+        else (
+            str(current_struct["effective_from"])
+            if current_struct and str(current_struct.get("effective_from") or "") > month_end
+            else None
+        )
+    )
+
+    mg = money(D(emp.get("monthly_gross", 30000)))
+    basic = money(mg * D("0.50"))
+    hra = money(mg * D("0.25"))
+    special = money(mg - basic - hra)
+    fallback = {
+        "basic": str(basic),
+        "hra": str(hra),
+        "da": "0.00",
+        "special_allowance": str(special),
+        "other_earnings": "0.00",
+        "epf_applicable": True,
+        "esi_applicable": True,
+        "pt_applicable": True,
+    }
+    if future_eff:
+        return fallback, {
+            "salary_configured": False,
+            "salary_source": "fallback_future_revision_pending",
+            "applicable_revision_id": None,
+            "applicable_effective_from": None,
+            "applicable_revision_reason": None,
+            "mid_month_revision": False,
+            "salary_warnings": [
+                f"Configured salary is effective from {future_eff} (after {month}); profile fallback gross used for {month}"
+            ],
+        }
+    return fallback, {
+        "salary_configured": False,
+        "salary_source": "fallback_unconfigured",
+        "applicable_revision_id": None,
+        "applicable_effective_from": None,
+        "applicable_revision_reason": None,
+        "mid_month_revision": False,
+        "salary_warnings": ["Salary structure not configured — using profile monthly gross fallback"],
+    }
 
 
 class PayrollRunIn(BaseModel):
@@ -617,6 +750,49 @@ async def update_statutory_config(
     return {"ok": True, "statutory_config": cfg}
 
 
+@router.get("/payroll/structures")
+async def list_salary_structures(
+    user: dict = Depends(require_roles("hr_admin", "org_admin")),
+):
+    """Organisation-scoped summary of all active employees' configured salary structures."""
+    oid = org_id_of(user)
+    emps = await db.users.find(
+        {"org_id": oid, "active": True, "role": {"$ne": "super_admin"}},
+        NO_ID,
+    ).sort("employee_code", 1).to_list(2000)
+    structs = {s["user_id"]: s for s in await db.salary_structures.find({"org_id": oid}, NO_ID).to_list(2000)}
+    items = []
+    configured_total = Decimal("0.00")
+    configured_count = 0
+    for emp in emps:
+        uid = emp["id"]
+        st = structs.get(uid)
+        is_cfg = st is not None
+        if is_cfg:
+            configured_count += 1
+            configured_total += D(st.get("fixed_monthly_gross", "0.00"))
+        items.append({
+            "user_id": uid,
+            "employee_name": emp.get("name"),
+            "employee_code": emp.get("employee_code"),
+            "department": emp.get("department"),
+            "designation": emp.get("designation"),
+            "configured": is_cfg,
+            "fixed_monthly_gross": st.get("fixed_monthly_gross") if is_cfg else None,
+            "effective_from": st.get("effective_from") if is_cfg else None,
+            "revision_reason": st.get("revision_reason") if is_cfg else None,
+            "version": int(st.get("version") or 1) if is_cfg else 0,
+            "updated_at": st.get("updated_at") if is_cfg else None,
+        })
+    return {
+        "employee_count": len(items),
+        "configured_count": configured_count,
+        "unconfigured_count": len(items) - configured_count,
+        "configured_monthly_gross_total": str(money(configured_total)),
+        "items": items,
+    }
+
+
 @router.put("/payroll/structures/{emp_id}")
 async def upsert_salary_structure(
     emp_id: str,
@@ -627,33 +803,174 @@ async def upsert_salary_structure(
     emp = await db.users.find_one({"id": emp_id, "org_id": oid}, NO_ID)
     if not emp:
         raise HTTPException(404, "Employee not found in your organisation")
+
+    try:
+        date.fromisoformat(body.effective_from)
+    except ValueError:
+        raise HTTPException(400, "Invalid effective_from date; expected YYYY-MM-DD")
+
+    basic = _parse_nonneg_money(body.basic, "basic")
+    hra = _parse_nonneg_money(body.hra, "hra")
+    da = _parse_nonneg_money(body.da, "da")
+    special = _parse_nonneg_money(body.special_allowance, "special_allowance")
+    other_earn = _parse_nonneg_money(body.other_earnings, "other_earnings")
+    default_inc = _parse_nonneg_money(body.default_incentive, "default_incentive")
+    tds = _parse_nonneg_money(body.tds_monthly, "tds_monthly")
+    sal_adv = _parse_nonneg_money(body.salary_advance_deduction, "salary_advance_deduction")
+    other_ded = _parse_nonneg_money(body.other_deductions, "other_deductions")
+    gross = money(basic + hra + da + special + other_earn)
+
+    reason_clean = (body.revision_reason or "").strip() or "Salary structure update"
+    ts = now_utc().isoformat()
+    today_iso = now_utc().date().isoformat()
+
     prev = await db.salary_structures.find_one({"org_id": oid, "user_id": emp_id}, NO_ID)
-    gross = money(D(body.basic) + D(body.hra) + D(body.da) + D(body.special_allowance) + D(body.other_earnings))
-    doc = {
-        "id": prev["id"] if prev else new_id(),
-        "org_id": oid,
-        "user_id": emp_id,
-        **body.model_dump(),
+    prev_version = int(prev.get("version") or 1) if prev else 0
+    if body.expected_version is not None and body.expected_version != prev_version:
+        raise HTTPException(
+            409,
+            f"Salary structure was modified concurrently (expected version {body.expected_version}, current version {prev_version}). Reload and retry.",
+        )
+
+    next_version = prev_version + 1
+    normalized_fields = {
+        "effective_from": body.effective_from,
+        "basic": str(basic),
+        "hra": str(hra),
+        "da": str(da),
+        "special_allowance": str(special),
+        "other_earnings": str(other_earn),
+        "default_incentive": str(default_inc),
+        "epf_applicable": bool(body.epf_applicable),
+        "esi_applicable": bool(body.esi_applicable),
+        "pt_applicable": bool(body.pt_applicable),
+        "tds_monthly": str(tds),
+        "salary_advance_deduction": str(sal_adv),
+        "other_deductions": str(other_ded),
+        "revision_reason": reason_clean,
         "fixed_monthly_gross": str(gross),
-        "updated_by": user["id"],
-        "updated_at": now_utc().isoformat(),
     }
-    await db.salary_structures.replace_one({"org_id": oid, "user_id": emp_id}, doc, upsert=True)
-    await db.users.update_one({"id": emp_id, "org_id": oid}, {"$set": {"monthly_gross": float(gross)}})
-    # Record immutable salary revision history
-    await db.salary_revisions.insert_one({
+
+    is_future_revision = (
+        prev is not None
+        and str(prev.get("effective_from") or "") <= today_iso
+        and body.effective_from > today_iso
+    )
+
+    if is_future_revision:
+        # Preserve the currently active structure in salary_structures while scheduling the future revision
+        updated_doc = await db.salary_structures.find_one_and_update(
+            {"org_id": oid, "user_id": emp_id, "version": prev.get("version", 1)} if "version" in prev else {"org_id": oid, "user_id": emp_id},
+            {
+                "$set": {
+                    "version": next_version,
+                    "next_revision_effective_from": body.effective_from,
+                    "next_revision_gross": str(gross),
+                    "updated_by": user["id"],
+                    "updated_at": ts,
+                }
+            },
+            projection=NO_ID,
+            return_document=ReturnDocument.AFTER,
+        )
+        if not updated_doc:
+            raise HTTPException(409, "Salary structure was modified concurrently. Reload and retry.")
+        doc = updated_doc
+    else:
+        doc = {
+            "id": prev["id"] if prev else new_id(),
+            "org_id": oid,
+            "user_id": emp_id,
+            **normalized_fields,
+            "version": next_version,
+            "updated_by": user["id"],
+            "updated_by_name": user.get("name"),
+            "updated_at": ts,
+        }
+        if prev is None:
+            try:
+                await db.salary_structures.insert_one(dict(doc))
+            except DuplicateKeyError:
+                raise HTTPException(409, "Salary structure was created concurrently. Reload and retry.")
+        else:
+            match_q: dict[str, Any] = {"org_id": oid, "user_id": emp_id}
+            if "version" in prev:
+                match_q["version"] = prev["version"]
+            replaced = await db.salary_structures.find_one_and_replace(
+                match_q,
+                dict(doc),
+                projection=NO_ID,
+                return_document=ReturnDocument.AFTER,
+            )
+            if not replaced:
+                raise HTTPException(409, "Salary structure was modified concurrently. Reload and retry.")
+            doc = replaced
+        await db.users.update_one({"id": emp_id, "org_id": oid}, {"$set": {"monthly_gross": float(gross)}})
+
+    # Record immutable salary revision snapshot for effective-date payroll resolution & audit
+    rev_doc = {
         "id": new_id(),
         "org_id": oid,
         "user_id": emp_id,
-        "effective_from": body.effective_from,
+        **normalized_fields,
         "previous_gross": prev.get("fixed_monthly_gross") if prev else None,
         "new_gross": str(gross),
-        "reason": body.revision_reason or "Salary structure update",
+        "reason": reason_clean,
+        "version": next_version,
         "revised_by": user["id"],
-        "created_at": now_utc().isoformat(),
-    })
-    await record_audit(oid, user["id"], "upsert_salary_structure", "salary_structure", emp_id, after={"fixed_monthly_gross": str(gross), "effective_from": body.effective_from})
-    return doc
+        "revised_by_name": user.get("name"),
+        "created_at": ts,
+    }
+    await db.salary_revisions.insert_one(dict(rev_doc))
+
+    # Invalidate unlocked, unpublished payroll drafts for affected months (month >= effective_from[:7])
+    eff_month = body.effective_from[:7]
+    stale_res = await db.payroll_runs.update_many(
+        {
+            "org_id": oid,
+            "month": {"$gte": eff_month},
+            "locked": {"$ne": True},
+            "published": {"$ne": True},
+        },
+        {
+            "$set": {
+                "status": "draft",
+                "stale_draft": True,
+                "stale_reason": "salary_structure_changed",
+                "stale_updated_at": ts,
+            }
+        },
+    )
+    published_affected = await db.payroll_runs.count_documents(
+        {
+            "org_id": oid,
+            "month": {"$gte": eff_month},
+            "$or": [{"published": True}, {"locked": True}],
+        }
+    )
+
+    await record_audit(
+        oid,
+        user["id"],
+        "upsert_salary_structure",
+        "salary_structure",
+        emp_id,
+        before={"fixed_monthly_gross": prev.get("fixed_monthly_gross"), "effective_from": prev.get("effective_from")} if prev else None,
+        after={
+            "fixed_monthly_gross": str(gross),
+            "effective_from": body.effective_from,
+            "version": next_version,
+            "future_scheduled": is_future_revision,
+            "stale_drafts_flagged": stale_res.modified_count,
+        },
+    )
+    return {
+        **doc,
+        "revision_id": rev_doc["id"],
+        "future_scheduled": is_future_revision,
+        "stale_drafts_flagged": stale_res.modified_count,
+        "published_periods_protected": published_affected,
+    }
 
 
 @router.get("/payroll/structures/{emp_id}")
@@ -661,9 +978,27 @@ async def get_salary_structure(emp_id: str, user: dict = Depends(current_user)):
     oid = org_id_of(user)
     if user["id"] != emp_id and user.get("role") not in ("hr_admin", "org_admin"):
         raise HTTPException(403, "Restricted salary information")
+    emp = await db.users.find_one({"id": emp_id, "org_id": oid}, NO_ID)
+    if not emp:
+        raise HTTPException(404, "Employee not found in your organisation")
     st = await db.salary_structures.find_one({"org_id": oid, "user_id": emp_id}, NO_ID)
-    revs = await db.salary_revisions.find({"org_id": oid, "user_id": emp_id}, NO_ID).sort("created_at", -1).to_list(50)
-    return {"structure": st, "revisions": revs}
+    revs = await db.salary_revisions.find({"org_id": oid, "user_id": emp_id}, NO_ID).sort([("effective_from", -1), ("created_at", -1)]).to_list(50)
+    today_iso = now_utc().date().isoformat()
+    upcoming = [r for r in revs if str(r.get("effective_from") or "") > today_iso]
+    return {
+        "user_id": emp["id"],
+        "employee_name": emp.get("name"),
+        "employee_code": emp.get("employee_code"),
+        "department": emp.get("department"),
+        "designation": emp.get("designation"),
+        "profile_monthly_gross": str(money(D(emp.get("monthly_gross", 0)))),
+        "configured": st is not None,
+        "version": int(st.get("version") or 1) if st else 0,
+        "structure": st,
+        "latest_revision": revs[0] if revs else None,
+        "upcoming_revisions": upcoming,
+        "revisions": revs,
+    }
 
 
 async def _build_payroll_preview_rows(oid: str, body: PayrollRunIn) -> tuple[dict, list[dict]]:
@@ -683,6 +1018,9 @@ async def _build_payroll_preview_rows(oid: str, body: PayrollRunIn) -> tuple[dic
 
     emps = await db.users.find({"org_id": oid, "active": True, "role": {"$ne": "super_admin"}}, NO_ID).to_list(2000)
     structs = {s["user_id"]: s for s in await db.salary_structures.find({"org_id": oid}, NO_ID).to_list(2000)}
+    revs_by_u: dict[str, list[dict[str, Any]]] = {}
+    for rv in await db.salary_revisions.find({"org_id": oid}, NO_ID).to_list(10000):
+        revs_by_u.setdefault(rv["user_id"], []).append(rv)
 
     # Stage 5F.2E.10B: Shared canonical overtime eligibility engine (NEVER feeds raw unapproved overtime_hours!)
     att_rows = await db.attendance.find({"org_id": oid, "date": {"$regex": f"^{body.month}"}}, NO_ID).to_list(20000)
@@ -730,18 +1068,22 @@ async def _build_payroll_preview_rows(oid: str, body: PayrollRunIn) -> tuple[dic
         uid = lv["user_id"]
         lop_by_u[uid] = lop_by_u.get(uid, Decimal("0.00")) + D(lv.get("days", 0))
 
+    comp_off_rows = await db.leaves.find(
+        {"org_id": oid, "status": "approved", "leave_type": "comp_off", "from_date": {"$regex": f"^{body.month}"}},
+        NO_ID,
+    ).to_list(2000)
+    comp_off_by_u: dict[str, Decimal] = {}
+    for lv in comp_off_rows:
+        uid = lv["user_id"]
+        comp_off_by_u[uid] = comp_off_by_u.get(uid, Decimal("0.00")) + D(lv.get("days", 0))
+
     slips = []
     for emp in emps:
         uid = emp["id"]
-        st = structs.get(uid)
-        if not st:
-            mg = money(D(emp.get("monthly_gross", 30000)))
-            basic = money(mg * D("0.50"))
-            hra = money(mg * D("0.25"))
-            special = money(mg - basic - hra)
-            st = {"basic": str(basic), "hra": str(hra), "da": "0.00", "special_allowance": str(special), "other_earnings": "0.00", "epf_applicable": True, "esi_applicable": True, "pt_applicable": True}
+        st, sal_meta = _resolve_salary_for_month(emp, body.month, structs.get(uid), revs_by_u.get(uid, []))
 
         lop_d = body.lop_overrides.get(uid, float(lop_by_u.get(uid, Decimal("0.00"))))
+        comp_off_used = float(money(comp_off_by_u.get(uid, Decimal("0.00"))))
         u_ot = ot_by_u.get(uid) or {}
         rec_ot_h = float(u_ot.get("recorded_hours", Decimal("0.00")))
         pend_ot_h = float(u_ot.get("pending_hours", Decimal("0.00")))
@@ -762,6 +1104,13 @@ async def _build_payroll_preview_rows(oid: str, body: PayrollRunIn) -> tuple[dic
         hr_review_dates = sorted(set(d for d in hr_review_dates_by_u.get(uid, []) if d))
         pending_ot_cnt = int(u_ot.get("pending_count", 0))
         pending_ot_dates = sorted(set(u_ot.get("pending_dates") or []))
+        calc_warnings = list(sal_meta.get("salary_warnings") or [])
+        if unresolved_dates:
+            calc_warnings.append(f"{len(unresolved_dates)} unresolved missed checkout(s)")
+        if hr_review_dates:
+            calc_warnings.append(f"{len(hr_review_dates)} attendance record(s) pending HR review")
+        if pending_ot_cnt > 0:
+            calc_warnings.append(f"{pending_ot_cnt} pending overtime approval(s) ({pend_ot_h}h)")
         slips.append({
             "user_id": uid,
             "employee_name": emp.get("name"),
@@ -769,6 +1118,14 @@ async def _build_payroll_preview_rows(oid: str, body: PayrollRunIn) -> tuple[dic
             "department": emp.get("department"),
             "designation": emp.get("designation"),
             "month": body.month,
+            "salary_configured": sal_meta["salary_configured"],
+            "salary_source": sal_meta["salary_source"],
+            "applicable_revision_id": sal_meta["applicable_revision_id"],
+            "applicable_effective_from": sal_meta["applicable_effective_from"],
+            "applicable_revision_reason": sal_meta["applicable_revision_reason"],
+            "mid_month_revision": sal_meta["mid_month_revision"],
+            "comp_off_days_used": comp_off_used,
+            "calculation_warnings": calc_warnings,
             "overtime_payout_mode": payout_mode,
             "recorded_overtime_hours": rec_ot_h,
             "pending_overtime_hours": pend_ot_h,
@@ -792,19 +1149,78 @@ async def _build_payroll_preview_rows(oid: str, body: PayrollRunIn) -> tuple[dic
 async def preview_payroll_run(body: PayrollRunIn, user: dict = Depends(require_roles("hr_admin", "org_admin"))):
     oid = org_id_of(user)
     statutory, slips = await _build_payroll_preview_rows(oid, body)
+    total_fixed_gross = money(sum((D(s["fixed_monthly_gross"]) for s in slips), Decimal("0.00")))
     total_gross = money(sum((D(s["gross_earnings"]) for s in slips), Decimal("0.00")))
+    total_deductions = money(sum((D(s["total_deductions"]) for s in slips), Decimal("0.00")))
     total_net = money(sum((D(s["net_pay_str"]) for s in slips), Decimal("0.00")))
+    total_overtime_pay = money(sum((D((s.get("earnings") or {}).get("overtime_pay", "0.00")) for s in slips), Decimal("0.00")))
+    total_lop_deduction = money(sum((D((s.get("deductions") or {}).get("lop_deduction", "0.00")) for s in slips), Decimal("0.00")))
+    total_epf_employee = money(sum((D((s.get("deductions") or {}).get("epf_employee", "0.00")) for s in slips), Decimal("0.00")))
+    total_esi_employee = money(sum((D((s.get("deductions") or {}).get("esi_employee", "0.00")) for s in slips), Decimal("0.00")))
+    total_pt = money(sum((D((s.get("deductions") or {}).get("professional_tax", "0.00")) for s in slips), Decimal("0.00")))
+    total_other_deductions = money(
+        sum(
+            (
+                D((s.get("deductions") or {}).get("tds", "0.00"))
+                + D((s.get("deductions") or {}).get("salary_advance", "0.00"))
+                + D((s.get("deductions") or {}).get("other_deductions", "0.00"))
+                for s in slips
+            ),
+            Decimal("0.00"),
+        )
+    )
+    configured_emps = sum(1 for s in slips if s.get("salary_configured"))
+    unconfigured_emps = len(slips) - configured_emps
     unresolved_total = sum(int(s.get("unresolved_missed_checkouts_count", 0)) for s in slips)
     hr_review_hours_total = sum(int(s.get("hr_review_pending_count", 0)) for s in slips)
     pending_ot_total = sum(int(s.get("pending_overtime_count", 0)) for s in slips)
     pending_ot_hours_total = round(sum(float(s.get("pending_overtime_hours", 0.0)) for s in slips), 2)
     affected_emps = sum(1 for s in slips if s.get("needs_hr_review"))
     total_review_items = unresolved_total + hr_review_hours_total + pending_ot_total
+
+    existing_run_doc = await db.payroll_runs.find_one({"org_id": oid, "month": body.month}, NO_ID)
+    existing_run = None
+    draft_diff_gross = None
+    draft_diff_net = None
+    if existing_run_doc:
+        run_gross = money(D(existing_run_doc.get("total_gross", "0.00")))
+        run_net = money(D(existing_run_doc.get("total_net", "0.00")))
+        draft_diff_gross = str(money(run_gross - total_gross))
+        draft_diff_net = str(money(run_net - total_net))
+        existing_run = {
+            "id": existing_run_doc.get("id"),
+            "month": existing_run_doc.get("month"),
+            "status": existing_run_doc.get("status"),
+            "published": bool(existing_run_doc.get("published")),
+            "locked": bool(existing_run_doc.get("locked")),
+            "stale_draft": bool(existing_run_doc.get("stale_draft")),
+            "stale_reason": existing_run_doc.get("stale_reason"),
+            "employee_count": existing_run_doc.get("employee_count"),
+            "total_gross": str(run_gross),
+            "total_net": str(run_net),
+            "created_at": existing_run_doc.get("created_at"),
+            "regenerated_at": existing_run_doc.get("regenerated_at"),
+            "published_at": existing_run_doc.get("published_at"),
+        }
+
     return {
         "month": body.month,
         "employee_count": len(slips),
+        "configured_employees_count": configured_emps,
+        "unconfigured_employees_count": unconfigured_emps,
+        "configured_monthly_gross_total": str(total_fixed_gross),
         "total_gross": str(total_gross),
+        "total_deductions": str(total_deductions),
         "total_net": str(total_net),
+        "total_overtime_pay": str(total_overtime_pay),
+        "total_lop_deduction": str(total_lop_deduction),
+        "total_epf_employee": str(total_epf_employee),
+        "total_esi_employee": str(total_esi_employee),
+        "total_pt": str(total_pt),
+        "total_other_deductions": str(total_other_deductions),
+        "existing_run": existing_run,
+        "draft_diff_gross": draft_diff_gross,
+        "draft_diff_net": draft_diff_net,
         "overtime_payout_mode": statutory.get("_overtime_payout_mode", "approved_only"),
         "overtime_hourly_multiplier": statutory.get("overtime_hourly_multiplier", "1.50"),
         "pending_overtime_total": pending_ot_total,
@@ -937,6 +1353,12 @@ async def approve_payroll_run(run_id: str, user: dict = Depends(require_roles("o
         raise HTTPException(404, "Payroll run not found")
     if run.get("locked"):
         raise HTTPException(409, "Payroll run is already locked")
+    if run.get("stale_draft") is True and not run.get("published"):
+        reason_lbl = (run.get("stale_reason") or "underlying payroll data changed").replace("_", " ")
+        raise HTTPException(
+            409,
+            f"Payroll draft for {run['month']} is stale ({reason_lbl}). Please regenerate the payroll draft before approving.",
+        )
     await db.payroll_runs.update_one({"id": run_id, "org_id": oid}, {"$set": {"status": "approved", "approved_by": user["id"], "approved_at": now_utc().isoformat()}})
     await record_audit(oid, user["id"], "payroll_approve", "payroll_run", run_id)
     return {"ok": True, "id": run_id, "status": "approved"}
@@ -957,9 +1379,10 @@ async def publish_payroll_run(
     if run.get("status") not in ("approved", "published"):
         raise HTTPException(400, "Payroll run must be approved before publication")
     if run.get("stale_draft") is True and not run.get("published"):
+        reason_lbl = (run.get("stale_reason") or "underlying payroll data changed").replace("_", " ")
         raise HTTPException(
             409,
-            f"Payroll draft for {run['month']} is stale because overtime approvals changed after generation. "
+            f"Payroll draft for {run['month']} is stale ({reason_lbl}) after generation. "
             "Please regenerate and re-approve the payroll run before publishing.",
         )
     org = await db.organisations.find_one({"id": oid}, NO_ID) or {}
