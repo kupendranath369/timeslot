@@ -455,9 +455,12 @@ async def reserve_comp_off_for_leave(
     days_requested: float,
     *,
     as_of_date: Optional[str] = None,
+    leave_end_date: Optional[str] = None,
 ) -> list[dict[str, Any]]:
     """
     Reserve Comp-Off credits in exact half-day units using FEFO (earliest-expiring-first).
+    Validates credit expiry against both organisation-local today AND requested leave date
+    (preserving valid unexpired credits across calendar-year boundaries).
     Prevents negative balances via atomic conditional updates and rolls back cleanly if insufficient.
     """
     units_needed = int(round(float(days_requested) * 2))
@@ -468,8 +471,9 @@ async def reserve_comp_off_for_leave(
     today_str = _org_today_str(org.get("attendance_policy"), as_of_date=as_of_date)
     await refresh_expired_comp_off_credits(oid, user_id, as_of_date=today_str)
 
+    min_expiry_date = max(today_str, str(leave_end_date)[:10]) if leave_end_date else today_str
     credits = await db.comp_off_credits.find(
-        {"org_id": oid, "user_id": user_id, "available_units": {"$gt": 0}, "expiry_date": {"$gte": today_str}},
+        {"org_id": oid, "user_id": user_id, "available_units": {"$gt": 0}, "expiry_date": {"$gte": min_expiry_date}},
         NO_ID,
     ).sort([("expiry_date", 1), ("source_work_date", 1)]).to_list(500)
 
@@ -477,7 +481,7 @@ async def reserve_comp_off_for_leave(
     if total_avail < units_needed:
         raise HTTPException(
             400,
-            f"Insufficient Comp-Off balance ({total_avail * 0.5} day(s) available, {units_needed * 0.5} requested)",
+            f"Insufficient Comp-Off balance ({total_avail * 0.5:g} day(s) available for the requested date, {units_needed * 0.5:g} day(s) requested)",
         )
 
     remaining = units_needed

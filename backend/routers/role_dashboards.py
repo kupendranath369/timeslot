@@ -204,13 +204,14 @@ async def submit_workflow_leave(body: WorkflowLeaveIn, user: dict = Depends(curr
 
     from services.attendance_service import get_org_attendance_bundle, is_weekly_off_date
     _, _, _, org_pol = await get_org_attendance_bundle(oid, user.get("office_id"))
-    hol_docs = await db.holidays.find({"org_id": oid}, {"_id": 0, "date": 1, "office_ids": 1}).to_list(300)
+    hol_docs = await db.holidays.find({"org_id": oid}, {"_id": 0, "date": 1, "name": 1, "office_ids": 1}).to_list(300)
     emp_off = user.get("office_id")
-    hol_dates = {
-        h["date"]
+    hol_map = {
+        h["date"]: (h.get("name") or "Public Holiday")
         for h in hol_docs
         if h.get("date") and (not h.get("office_ids") or emp_off in (h.get("office_ids") or []))
     }
+    hol_dates = set(hol_map.keys())
 
     short_hours: Optional[float] = None
     if body.short_leave:
@@ -260,7 +261,11 @@ async def submit_workflow_leave(body: WorkflowLeaveIn, user: dict = Depends(curr
                 days += 1.0
             cur += timedelta(days=1)
     if days <= 0:
-        raise HTTPException(400, "Selected dates fall on weekends or holidays")
+        if fd == td and fd.isoformat() in hol_map:
+            raise HTTPException(400, f"{fd.isoformat()} is a configured public holiday ({hol_map[fd.isoformat()]}). Please choose a working day.")
+        if fd == td and is_weekly_off_date(fd, org_pol):
+            raise HTTPException(400, f"{fd.isoformat()} is a scheduled weekly off. Please choose a working day.")
+        raise HTTPException(400, "Selected dates fall on weekly offs or public holidays. Please choose a working day.")
 
     # Acquire atomic per-user leave submission lock (multi-worker safe via unique _id)
     lock_id = f"leave_submit:{oid}:{user['id']}"
@@ -307,28 +312,41 @@ async def submit_workflow_leave(body: WorkflowLeaveIn, user: dict = Depends(curr
             else:
                 raise HTTPException(400, "You already have a leave request covering these dates")
 
-        bucket = _balance_bucket(body.leave_type)
-        if bucket is not None:
-            bal = float((user.get("leave_balance") or {}).get(bucket, 0))
-            match_types = [bucket, "short_leave", "half_day"] if bucket == "casual" else [bucket]
-            pend_rows = await db.leaves.find(
-                {
-                    "org_id": oid,
-                    "user_id": user["id"],
-                    "leave_type": {"$in": match_types},
-                    "status": {"$in": ["pending", "pending_hod", "pending_hr", "pending_principal"]},
-                },
-                {"_id": 0, "days": 1},
-            ).to_list(100)
-            pending_days = sum(float(p.get("days") or 0) for p in pend_rows)
-            available = round(bal - pending_days, 2)
-            if days > available:
-                raise HTTPException(400, f"Only {max(0.0, available):g} {bucket} day(s) available")
+        leave_id = new_id()
+        comp_off_allocations: list[dict[str, Any]] = []
+        if body.leave_type == "comp_off":
+            if body.short_leave:
+                raise HTTPException(400, "Comp-Off leave must be applied as Half Day (0.5) or Full Day (1.0), not Short Leave.")
+            from services.comp_off_service import reserve_comp_off_for_leave
+            comp_off_allocations = await reserve_comp_off_for_leave(
+                oid,
+                user["id"],
+                leave_id,
+                days,
+                leave_end_date=body.to_date,
+            )
+        else:
+            bucket = _balance_bucket(body.leave_type)
+            if bucket is not None:
+                bal = float((user.get("leave_balance") or {}).get(bucket, 0))
+                match_types = [bucket, "short_leave", "half_day"] if bucket == "casual" else [bucket]
+                pend_rows = await db.leaves.find(
+                    {
+                        "org_id": oid,
+                        "user_id": user["id"],
+                        "leave_type": {"$in": match_types},
+                        "status": {"$in": ["pending", "pending_hod", "pending_hr", "pending_principal"]},
+                    },
+                    {"_id": 0, "days": 1},
+                ).to_list(100)
+                pending_days = sum(float(p.get("days") or 0) for p in pend_rows)
+                available = round(bal - pending_days, 2)
+                if days > available:
+                    raise HTTPException(400, f"Only {max(0.0, available):g} {bucket.replace('_', ' ').title()} day(s) available")
 
         wf = await _org_leave_workflow(oid)
         first_stage = wf[0]
         init_status = STAGE_STATUS_MAP.get(first_stage, "pending_hod")
-        leave_id = new_id()
         if body.attachment_url:
             from storage import claim_internal_file_reference
             await claim_internal_file_reference(db, oid, body.attachment_url, ref_kind="leave_attachment", ref_id=leave_id, require_db_record=False)
@@ -355,6 +373,8 @@ async def submit_workflow_leave(body: WorkflowLeaveIn, user: dict = Depends(curr
             "status": init_status,
             "status_label": STAGE_LABEL_MAP.get(init_status, init_status),
             "balance_deducted": False,
+            "comp_off_allocations": comp_off_allocations,
+            "comp_off_settled": "reserved" if comp_off_allocations else None,
             "approval_history": [
                 {
                     "stage": "submitted",
@@ -372,6 +392,9 @@ async def submit_workflow_leave(body: WorkflowLeaveIn, user: dict = Depends(curr
         try:
             await db.leaves.insert_one(dict(doc))
         except Exception:
+            if comp_off_allocations:
+                from services.comp_off_service import release_comp_off_for_leave
+                await release_comp_off_for_leave(oid, doc)
             if body.attachment_url:
                 from storage import release_internal_file_reference
                 await release_internal_file_reference(db, oid, body.attachment_url, ref_kind="leave_attachment", ref_id=leave_id)
@@ -552,11 +575,12 @@ async def decide_workflow_leave(
         await consume_comp_off_for_leave(oid, item)
 
     emp = await db.users.find_one({"id": item["user_id"], "org_id": oid}, NO_ID)
-    bucket = _balance_bucket(str(item.get("leave_type") or ""))
-    if emp and bucket is not None:
-        bal = float((emp.get("leave_balance") or {}).get(bucket, 0))
-        new_bal = max(0.0, round(bal - float(item.get("days") or 0), 2))
-        await db.users.update_one({"id": item["user_id"], "org_id": oid}, {"$set": {f"leave_balance.{bucket}": new_bal}})
+    if item.get("leave_type") != "comp_off":
+        bucket = _balance_bucket(str(item.get("leave_type") or ""))
+        if emp and bucket is not None:
+            bal = float((emp.get("leave_balance") or {}).get(bucket, 0))
+            new_bal = max(0.0, round(bal - float(item.get("days") or 0), 2))
+            await db.users.update_one({"id": item["user_id"], "org_id": oid}, {"$set": {f"leave_balance.{bucket}": new_bal}})
 
     # Sync approved full/half-day leave dates into attendance collection (preserve punch records on short leave days)
     if not item.get("short_leave"):

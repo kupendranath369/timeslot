@@ -295,9 +295,9 @@ export function ApplyLeaveSheet({
       onClose();
     },
     onError: (e: Error) => {
-      const msg = e?.message || "Could not submit leave request. Please try again.";
+      const raw = e?.message || "Could not submit leave request. Please try again.";
+      const msg = raw.replace(/\bcomp_off\b/gi, "Comp-Off");
       setError(msg);
-      toast(msg, "error");
     },
   });
 

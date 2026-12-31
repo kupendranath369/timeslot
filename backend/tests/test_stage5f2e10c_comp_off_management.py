@@ -433,9 +433,9 @@ class Stage5F2E10CCompOffTests(unittest.IsolatedAsyncioTestCase):
         sum_warn = await get_employee_comp_off_summary(self.org_a, "emp_a1", as_of_date="2027-02-01")
         self.assertEqual(sum_warn["expiring_soon_days"], 0.5)
 
-        # Reserve the remaining 0.5d before expiry, then pass expiry date while pending
+        # Reserve the remaining 0.5d for a date before expiry (2027-02-04 <= 2027-02-05), then pass expiry date while pending
         lv_pend = await apply_leave_v2(
-            LeaveApplyV2In(leave_type="comp_off", from_date="2027-02-10", to_date="2027-02-10", half_day=True, reason="Before exp"),
+            LeaveApplyV2In(leave_type="comp_off", from_date="2027-02-04", to_date="2027-02-04", half_day=True, reason="Before exp"),
             user=self.emp_a,
         )
         # Running expiry sweep on 2027-02-06 does NOT expire reserved units while leave is still pending

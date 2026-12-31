@@ -393,7 +393,7 @@ async def apply_leave_v2(body: LeaveApplyV2In, user: dict = Depends(current_user
     comp_off_allocs: list[dict[str, Any]] = []
     if cat == "comp_off":
         from services.comp_off_service import reserve_comp_off_for_leave
-        comp_off_allocs = await reserve_comp_off_for_leave(oid, user["id"], leave_id, days)
+        comp_off_allocs = await reserve_comp_off_for_leave(oid, user["id"], leave_id, days, leave_end_date=body.to_date)
     elif pol.get("paid", True):
         avail = float((user.get("leave_balance") or {}).get(cat, 0))
         if days > avail:

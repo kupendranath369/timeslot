@@ -1304,11 +1304,16 @@ async def my_leaves(user: dict = Depends(current_user)):
             lt = str(item.get("leave_type") or "casual")
             bucket = "casual" if lt in ("short_leave", "half_day") else lt
             pending_days_by_type[bucket] = round(pending_days_by_type.get(bucket, 0.0) + float(item.get("days") or 0), 2)
-    raw_bal = user.get("leave_balance") or {}
+    raw_bal = dict(user.get("leave_balance") or {})
     available_balance = {
         k: max(0.0, round(float(v or 0) - pending_days_by_type.get(k, 0.0), 2))
         for k, v in raw_bal.items()
     }
+    # Stage 5F.2E.10E.4C: Populate authoritative Comp-Off balance from comp_off_credits ledger
+    from services.comp_off_service import get_employee_comp_off_summary
+    co_sum = await get_employee_comp_off_summary(oid, user["id"])
+    raw_bal["comp_off"] = round(float(co_sum.get("available_days", 0.0)) + float(co_sum.get("reserved_days", 0.0)), 1)
+    available_balance["comp_off"] = round(float(co_sum.get("available_days", 0.0)), 1)
     return {
         "balance": raw_bal,
         "available_balance": available_balance,
