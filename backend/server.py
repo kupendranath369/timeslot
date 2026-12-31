@@ -1345,8 +1345,11 @@ async def my_payslips(user: dict = Depends(current_user)):
 @api.get("/payslips/{pid}")
 async def payslip(pid: str, user: dict = Depends(current_user)):
     p = await db.payslips.find_one(org_filter(user, {"id": pid}), NO_ID)
-    if not p or (p["user_id"] != user["id"] and user["role"] not in ("hr_admin", "org_admin")):
+    is_hr = user.get("role") in ("hr_admin", "org_admin")
+    if not p or (p["user_id"] != user["id"] and not is_hr):
         raise HTTPException(404, "Payslip not found")
+    if not is_hr and not p.get("published"):
+        raise HTTPException(403, "Payslip is not published yet")
     return p
 
 
@@ -2064,23 +2067,71 @@ async def payroll_months(user: dict = Depends(require_roles("hr_admin", "org_adm
 
 @api.post("/admin/payroll/generate")
 async def generate_payroll(body: PayrollIn, user: dict = Depends(require_roles("hr_admin", "org_admin"))):
+    """Legacy route unified onto the canonical effective-dated payroll engine & governance gates."""
+    from routers.stage3c_hr_payroll import (
+        PayrollRunIn,
+        approve_payroll_run,
+        generate_payroll_run,
+        publish_payroll_run,
+        regenerate_payroll_run,
+    )
+
     oid = org_id_of(user)
-    users = await db.users.find({"org_id": oid, "active": True, "role": {"$ne": "super_admin"}}, NO_ID).to_list(1000)
-    for u in users:
-        slip = compute_payslip(u, body.month, body.publish)
-        slip["org_id"] = oid
-        existing = await db.payslips.find_one({"org_id": oid, "user_id": u["id"], "month": body.month}, {"_id": 0, "id": 1, "published": 1})
-        if existing:
-            slip["id"] = existing["id"]
-            slip["published"] = existing.get("published", False) or body.publish
-        await db.payslips.replace_one({"org_id": oid, "user_id": u["id"], "month": body.month}, slip, upsert=True)
-    return {"ok": True, "count": len(users), "month_label": month_label(body.month)}
+    existing_run = await db.payroll_runs.find_one({"org_id": oid, "month": body.month}, NO_ID)
+    run_payload = PayrollRunIn(month=body.month)
+    if existing_run:
+        if existing_run.get("locked") or existing_run.get("published"):
+            raise HTTPException(409, f"Payroll period {body.month} is published or locked and cannot be regenerated")
+        res = await regenerate_payroll_run(existing_run["id"], run_payload, user=user)
+        run_id = existing_run["id"]
+        count = res.get("slips_generated", 0)
+    else:
+        res = await generate_payroll_run(run_payload, user=user)
+        run_id = res["id"]
+        count = res.get("slips_generated", 0)
+
+    if body.publish:
+        await approve_payroll_run(run_id, user=user)
+        await publish_payroll_run(
+            run_id,
+            demo_mode=False,
+            acknowledge_hr_review=False,
+            acknowledge_reason=None,
+            user=user,
+        )
+    return {
+        "ok": True,
+        "run_id": run_id,
+        "count": count,
+        "month_label": month_label(body.month),
+        "total_gross": res.get("total_gross"),
+        "total_net": res.get("total_net"),
+    }
 
 
 @api.post("/admin/payroll/publish")
 async def publish_payroll(body: PayrollIn, user: dict = Depends(require_roles("hr_admin", "org_admin"))):
-    res = await db.payslips.update_many(org_filter(user, {"month": body.month}), {"$set": {"published": body.publish}})
-    return {"ok": True, "count": res.modified_count}
+    """Legacy publish route unified onto canonical publish gates; never bypasses statutory/stale/lock checks."""
+    from routers.stage3c_hr_payroll import approve_payroll_run, publish_payroll_run
+
+    oid = org_id_of(user)
+    run = await db.payroll_runs.find_one({"org_id": oid, "month": body.month}, NO_ID)
+    if not run:
+        raise HTTPException(404, f"No canonical payroll run found for {body.month}. Generate draft payroll first.")
+    if not body.publish:
+        if run.get("locked") or run.get("published"):
+            raise HTTPException(409, "Published or locked payroll runs are immutable and cannot be unpublished")
+        return {"ok": True, "count": 0}
+    if run.get("status") == "draft":
+        await approve_payroll_run(run["id"], user=user)
+    await publish_payroll_run(
+        run["id"],
+        demo_mode=False,
+        acknowledge_hr_review=False,
+        acknowledge_reason=None,
+        user=user,
+    )
+    return {"ok": True, "run_id": run["id"], "count": run.get("employee_count", 0)}
 
 
 # ---------------------------------------------------------------- seed

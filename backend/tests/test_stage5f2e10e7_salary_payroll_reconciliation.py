@@ -200,13 +200,13 @@ class Stage5F2E10E7SalaryPayrollTests(unittest.IsolatedAsyncioTestCase):
         hist = await preview_payroll_run(PayrollRunIn(month="2026-10"), self.emp_hr)
         self.assertEqual(hist["total_gross"], "270000.00")
 
-        # Dec 2026 uses AP=45k (mid-month flagged), HOD still 80k -> total 275k
+        # Dec 2026 (31 days): AP prorated 15/31 of 40k + 16/31 of 45k = 42,580.64; others 230k -> 272,580.64
         dec = await preview_payroll_run(PayrollRunIn(month="2026-12"), self.emp_hr)
-        self.assertEqual(dec["total_gross"], "275000.00")
+        self.assertEqual(dec["total_gross"], "272580.64")
         ap_slip = next(s for s in dec["slips"] if s["user_id"] == self.emp_ap["id"])
         self.assertTrue(ap_slip["mid_month_revision"])
         self.assertEqual(ap_slip["applicable_effective_from"], "2026-12-16")
-        self.assertTrue(any("Mid-month" in w for w in ap_slip["calculation_warnings"]))
+        self.assertEqual(len(ap_slip["salary_periods"]), 2)
 
         # March 2027 picks up HOD future revision (90k) + AP (45k) -> total 285k
         mar = await preview_payroll_run(PayrollRunIn(month="2027-03"), self.emp_hr)

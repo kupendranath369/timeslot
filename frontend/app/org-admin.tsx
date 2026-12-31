@@ -260,6 +260,26 @@ export default function OrgAdminPortal() {
     queryFn: () => api<any>("/payroll/statutory-config"),
     enabled: allowed,
   });
+  const prorationPolQ = useQuery({
+    queryKey: ["hr-payroll-proration"],
+    queryFn: () => api<any>("/payroll/proration-policy"),
+    enabled: allowed,
+  });
+  const saveProrationPol = useMutation({
+    mutationFn: (payload: { proration_method: "calendar_days" | "working_days" | "fixed_divisor"; fixed_divisor_days: number; mid_month_revision_confirmed: boolean }) =>
+      api<any>("/payroll/proration-policy", { method: "PUT", body: payload }),
+    onSuccess: (res) => {
+      qc.invalidateQueries({ queryKey: ["hr-payroll-proration"] });
+      qc.invalidateQueries({ queryKey: ["hr-payroll-preview"] });
+      qc.invalidateQueries({ queryKey: ["hr-payroll-runs"] });
+      toast(
+        res?.stale_drafts_flagged > 0
+          ? `Proration policy saved. ${res.stale_drafts_flagged} draft(s) flagged for regeneration.`
+          : "Payroll proration policy saved",
+      );
+    },
+    onError: (e: any) => toast(e.message ?? "Could not save proration policy", "error"),
+  });
   const genPayroll = useMutation({
     mutationFn: () => api("/payroll/runs/generate", { method: "POST", body: { month: payMonth } }),
     onSuccess: () => {
@@ -1233,16 +1253,19 @@ export default function OrgAdminPortal() {
               payMonth={payMonth}
               setPayMonth={setPayMonth}
               statCfg={statCfgQ.data}
+              prorationPolicy={prorationPolQ.data}
               payrollPreview={payrollPreviewQ.data}
               payrollRuns={payrollRunsQ.data ?? []}
               genPayrollPending={genPayroll.isPending}
               runAccrualPending={runAccrual.isPending}
               validateStatutoryPending={validateStatutory.isPending}
               regeneratePending={regenPayroll.isPending}
+              saveProrationPending={saveProrationPol.isPending}
               onGenerateDraft={() => genPayroll.mutate()}
               onRunAccrual={() => runAccrual.mutate()}
               onValidateStatutory={() => validateStatutory.mutate()}
               onRegenerateRun={(runId) => regenPayroll.mutate(runId)}
+              onSaveProrationPolicy={(payload) => saveProrationPol.mutate(payload)}
               onRunAction={(id, act) => payrollRunAction.mutate({ id, act })}
               onOpenMissedCheckouts={() => setSection("missed_checkouts")}
             />

@@ -34,10 +34,13 @@ from core import (
     resolve_user_or_rt,
 )
 from services.payroll_service import (
+    DEFAULT_PRORATION_POLICY,
     DEFAULT_STATUTORY_CONFIG,
     D,
     compute_employee_payroll_decimal,
+    compute_segmented_employee_payroll,
     money,
+    normalize_proration_policy,
     render_payslip_pdf_bytes,
 )
 
@@ -750,6 +753,290 @@ async def update_statutory_config(
     return {"ok": True, "statutory_config": cfg}
 
 
+class ProrationPolicyIn(BaseModel):
+    proration_method: Literal["calendar_days", "working_days", "fixed_divisor"] = "calendar_days"
+    fixed_divisor_days: int = Field(default=30, ge=20, le=31)
+    mid_month_revision_confirmed: bool = False
+
+
+@router.get("/payroll/proration-policy")
+async def get_proration_policy(user: dict = Depends(require_roles("hr_admin", "org_admin", "principal"))):
+    oid = org_id_of(user)
+    org = await db.organisations.find_one({"id": oid}, NO_ID) or {}
+    return normalize_proration_policy(org.get("payroll_proration_policy"))
+
+
+@router.put("/payroll/proration-policy")
+async def update_proration_policy(
+    body: ProrationPolicyIn,
+    user: dict = Depends(require_roles("hr_admin", "org_admin")),
+):
+    oid = org_id_of(user)
+    org = await db.organisations.find_one({"id": oid}, NO_ID) or {}
+    prev = normalize_proration_policy(org.get("payroll_proration_policy"))
+    ts = now_utc().isoformat()
+    nxt = normalize_proration_policy({
+        **prev,
+        "proration_method": body.proration_method,
+        "fixed_divisor_days": body.fixed_divisor_days,
+        "mid_month_revision_confirmed": body.mid_month_revision_confirmed,
+        "policy_version": int(prev.get("policy_version") or 1) + 1,
+        "updated_by": user["id"],
+        "updated_by_name": user.get("name"),
+        "updated_at": ts,
+    })
+    await db.organisations.update_one({"id": oid}, {"$set": {"payroll_proration_policy": nxt}})
+    stale_res = await db.payroll_runs.update_many(
+        {"org_id": oid, "locked": {"$ne": True}, "published": {"$ne": True}},
+        {
+            "$set": {
+                "status": "draft",
+                "stale_draft": True,
+                "stale_reason": "payroll_proration_policy_changed",
+                "stale_updated_at": ts,
+            }
+        },
+    )
+    await record_audit(
+        oid,
+        user["id"],
+        "update_payroll_proration_policy",
+        "payroll_config",
+        oid,
+        before=prev,
+        after=nxt,
+        meta={"stale_drafts_flagged": stale_res.modified_count},
+    )
+    return {"ok": True, "proration_policy": nxt, "stale_drafts_flagged": stale_res.modified_count}
+
+
+def _fallback_structure_from_profile(emp: dict[str, Any]) -> dict[str, Any]:
+    mg = money(D(emp.get("monthly_gross", 30000)))
+    basic = money(mg * D("0.50"))
+    hra = money(mg * D("0.25"))
+    special = money(mg - basic - hra)
+    return {
+        "basic": str(basic),
+        "hra": str(hra),
+        "da": "0.00",
+        "special_allowance": str(special),
+        "other_earnings": "0.00",
+        "epf_applicable": True,
+        "esi_applicable": True,
+        "pt_applicable": True,
+    }
+
+
+def _build_employee_salary_segments(
+    emp: dict[str, Any],
+    month: str,
+    current_struct: Optional[dict[str, Any]],
+    revisions: list[dict[str, Any]],
+    *,
+    mid_month_confirmed: bool = False,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """
+    Build contiguous effective-dated salary segments for `emp` within `month` (YYYY-MM),
+    respecting joining_date, last_working_day / exit_record, multiple revisions in one month,
+    future revisions (excluded), and explicit missing-historical-revision warnings.
+    """
+    month_start_s, month_end_s = _month_bounds(month)
+    m_start = date.fromisoformat(month_start_s)
+    m_end = date.fromisoformat(month_end_s)
+
+    elig_start = m_start
+    elig_end = m_end
+    warnings: list[str] = []
+
+    join_s = str(emp.get("joining_date") or "").strip()
+    if len(join_s) == 10:
+        try:
+            j_d = date.fromisoformat(join_s)
+            if j_d > elig_start:
+                elig_start = j_d
+        except ValueError:
+            pass
+
+    exit_s = str(
+        emp.get("last_working_day")
+        or (emp.get("exit_record") or {}).get("last_working_day")
+        or ""
+    ).strip()
+    if len(exit_s) == 10:
+        try:
+            e_d = date.fromisoformat(exit_s)
+            if e_d < elig_end:
+                elig_end = e_d
+        except ValueError:
+            pass
+
+    full_month_employed = (elig_start == m_start and elig_end == m_end)
+    if elig_start > elig_end:
+        return [], {
+            "salary_configured": current_struct is not None,
+            "salary_source": "not_employed_in_period",
+            "applicable_revision_id": None,
+            "applicable_effective_from": None,
+            "applicable_revision_reason": None,
+            "mid_month_revision": False,
+            "full_month_employed": False,
+            "missing_historical_revision": False,
+            "salary_warnings": ["Employee not active during this payroll period"],
+        }
+
+    elig_start_s = elig_start.isoformat()
+    elig_end_s = elig_end.isoformat()
+
+    # Collect snapshot-bearing revisions and deduplicate by effective_from (latest created_at wins per date)
+    snapshot_revs = [r for r in (revisions or []) if r.get("effective_from") and "basic" in r]
+    by_eff: dict[str, dict[str, Any]] = {}
+    for rv in sorted(snapshot_revs, key=lambda r: (str(r.get("effective_from") or ""), str(r.get("created_at") or ""))):
+        eff_k = str(rv["effective_from"])
+        by_eff[eff_k] = rv
+
+    sorted_effs = sorted(by_eff.keys())
+    in_or_before = [k for k in sorted_effs if k <= elig_end_s]
+
+    if in_or_before:
+        # Base revision covering elig_start (latest effective_from <= elig_start_s)
+        prior_effs = [k for k in in_or_before if k <= elig_start_s]
+        mid_effs = [k for k in in_or_before if elig_start_s < k <= elig_end_s]
+
+        segments: list[dict[str, Any]] = []
+        missing_hist = False
+
+        if prior_effs:
+            base_rev = by_eff[prior_effs[-1]]
+            first_end = (date.fromisoformat(mid_effs[0]) - timedelta(days=1)).isoformat() if mid_effs else elig_end_s
+            segments.append({
+                "start_date": elig_start_s,
+                "end_date": first_end,
+                "revision_id": base_rev.get("id"),
+                "effective_from": str(base_rev["effective_from"]),
+                "revision_reason": base_rev.get("reason"),
+                "salary_source": "revision",
+                "structure": base_rev,
+            })
+        else:
+            # Revision starts mid-month with NO prior historical revision covering elig_start..first_mid-1
+            missing_hist = True
+            first_mid_d = date.fromisoformat(mid_effs[0])
+            gap_end = (first_mid_d - timedelta(days=1)).isoformat()
+            warnings.append(
+                f"No historical salary revision covers {elig_start_s} to {gap_end}; profile fallback gross applied — review before approval"
+            )
+            segments.append({
+                "start_date": elig_start_s,
+                "end_date": gap_end,
+                "revision_id": None,
+                "effective_from": None,
+                "revision_reason": "Missing historical revision (profile fallback)",
+                "salary_source": "missing_historical_revision",
+                "structure": _fallback_structure_from_profile(emp),
+            })
+
+        for idx, m_eff in enumerate(mid_effs):
+            rv = by_eff[m_eff]
+            seg_end = (
+                (date.fromisoformat(mid_effs[idx + 1]) - timedelta(days=1)).isoformat()
+                if idx + 1 < len(mid_effs)
+                else elig_end_s
+            )
+            segments.append({
+                "start_date": m_eff,
+                "end_date": seg_end,
+                "revision_id": rv.get("id"),
+                "effective_from": str(rv["effective_from"]),
+                "revision_reason": rv.get("reason"),
+                "salary_source": "revision",
+                "structure": rv,
+            })
+
+        mid_month = len(mid_effs) > 0
+        if mid_month and not mid_month_confirmed:
+            warnings.append(
+                "Mid-month salary revision applied using current proration policy — confirm proration policy before approval"
+            )
+        last_seg = segments[-1]
+        return segments, {
+            "salary_configured": True,
+            "salary_source": "multi_revision" if len(segments) > 1 else "revision",
+            "applicable_revision_id": last_seg.get("revision_id"),
+            "applicable_effective_from": last_seg.get("effective_from"),
+            "applicable_revision_reason": last_seg.get("revision_reason"),
+            "mid_month_revision": mid_month,
+            "full_month_employed": full_month_employed,
+            "missing_historical_revision": missing_hist,
+            "salary_warnings": warnings,
+        }
+
+    # Backward compatibility: legacy salary_structures doc without snapshot in salary_revisions
+    if current_struct and str(current_struct.get("effective_from") or "0000-01-01") <= elig_end_s:
+        eff = str(current_struct.get("effective_from") or "")
+        mid_month = bool(eff) and (elig_start_s < eff <= elig_end_s)
+        if mid_month:
+            warnings.append(f"Mid-month legacy salary structure effective {eff} — verify historical period")
+        return [
+            {
+                "start_date": elig_start_s,
+                "end_date": elig_end_s,
+                "revision_id": current_struct.get("id"),
+                "effective_from": eff or None,
+                "revision_reason": current_struct.get("revision_reason"),
+                "salary_source": "structure",
+                "structure": current_struct,
+            }
+        ], {
+            "salary_configured": True,
+            "salary_source": "structure",
+            "applicable_revision_id": current_struct.get("id"),
+            "applicable_effective_from": eff or None,
+            "applicable_revision_reason": current_struct.get("revision_reason"),
+            "mid_month_revision": mid_month,
+            "full_month_employed": full_month_employed,
+            "missing_historical_revision": False,
+            "salary_warnings": warnings,
+        }
+
+    # Future-only revision or completely unconfigured
+    future_eff = sorted_effs[0] if sorted_effs else (
+        str(current_struct["effective_from"])
+        if current_struct and str(current_struct.get("effective_from") or "") > elig_end_s
+        else None
+    )
+    fallback_st = _fallback_structure_from_profile(emp)
+    if future_eff:
+        warnings.append(
+            f"Configured salary is effective from {future_eff} (after {month}); profile fallback gross used for {month}"
+        )
+        src = "fallback_future_revision_pending"
+    else:
+        warnings.append("Salary structure not configured — using profile monthly gross fallback")
+        src = "fallback_unconfigured"
+
+    return [
+        {
+            "start_date": elig_start_s,
+            "end_date": elig_end_s,
+            "revision_id": None,
+            "effective_from": None,
+            "revision_reason": None,
+            "salary_source": src,
+            "structure": fallback_st,
+        }
+    ], {
+        "salary_configured": False,
+        "salary_source": src,
+        "applicable_revision_id": None,
+        "applicable_effective_from": None,
+        "applicable_revision_reason": None,
+        "mid_month_revision": False,
+        "full_month_employed": full_month_employed,
+        "missing_historical_revision": False,
+        "salary_warnings": warnings,
+    }
+
+
 @router.get("/payroll/structures")
 async def list_salary_structures(
     user: dict = Depends(require_roles("hr_admin", "org_admin")),
@@ -1002,13 +1289,16 @@ async def get_salary_structure(emp_id: str, user: dict = Depends(current_user)):
 
 
 async def _build_payroll_preview_rows(oid: str, body: PayrollRunIn) -> tuple[dict, list[dict]]:
+    from services.attendance_service import get_org_attendance_bundle, is_weekly_off_date
     from services.overtime_service import (
         compute_overtime_eligibility,
+        compute_record_overtime_breakdown,
         validate_overtime_multiplier,
     )
 
     org = await db.organisations.find_one({"id": oid}, NO_ID) or {}
     org_policy = org.get("attendance_policy") or {}
+    proration_policy = normalize_proration_policy(org.get("payroll_proration_policy"))
     statutory = {**DEFAULT_STATUTORY_CONFIG, **(org.get("payroll_statutory_config") or {})}
     if org_policy.get("overtime_hourly_multiplier"):
         statutory["overtime_hourly_multiplier"] = validate_overtime_multiplier(
@@ -1016,7 +1306,36 @@ async def _build_payroll_preview_rows(oid: str, body: PayrollRunIn) -> tuple[dic
             default=str(statutory.get("overtime_hourly_multiplier") or "1.50"),
         )
 
-    emps = await db.users.find({"org_id": oid, "active": True, "role": {"$ne": "super_admin"}}, NO_ID).to_list(2000)
+    month_start_s, month_end_s = _month_bounds(body.month)
+    _, _, _, eff_org_att_pol = await get_org_attendance_bundle(oid, None, org_doc=org)
+    hol_docs = await db.holidays.find(
+        {"org_id": oid, "date": {"$gte": month_start_s, "$lte": month_end_s}},
+        NO_ID,
+    ).to_list(200)
+    org_hol_dates = {
+        str(h["date"])
+        for h in hol_docs
+        if not h.get("office_ids") and not h.get("office_id")
+    }
+
+    def _is_org_working_day(d: date) -> bool:
+        if d.isoformat() in org_hol_dates:
+            return False
+        return not is_weekly_off_date(d, eff_org_att_pol)
+
+    # Include active employees plus recently exited employees whose last_working_day falls in or after this month
+    emps = await db.users.find(
+        {
+            "org_id": oid,
+            "role": {"$ne": "super_admin"},
+            "$or": [
+                {"active": True},
+                {"last_working_day": {"$gte": month_start_s}},
+                {"exit_record.last_working_day": {"$gte": month_start_s}},
+            ],
+        },
+        NO_ID,
+    ).to_list(2000)
     structs = {s["user_id"]: s for s in await db.salary_structures.find({"org_id": oid}, NO_ID).to_list(2000)}
     revs_by_u: dict[str, list[dict[str, Any]]] = {}
     for rv in await db.salary_revisions.find({"org_id": oid}, NO_ID).to_list(10000):
@@ -1030,12 +1349,23 @@ async def _build_payroll_preview_rows(oid: str, body: PayrollRunIn) -> tuple[dic
 
     missed_dates_by_u: dict[str, list[str]] = {}
     hr_review_dates_by_u: dict[str, list[str]] = {}
+    half_day_att_by_u: dict[str, set[str]] = {}
+    ot_by_u_date: dict[str, dict[str, Decimal]] = {}
     for a in att_rows:
         uid = a["user_id"]
+        d_str = str(a.get("date") or "")
         if a.get("missed_checkout") is True and not a.get("punch_out") and a.get("verification_status") != "verified":
-            missed_dates_by_u.setdefault(uid, []).append(str(a.get("date") or ""))
+            missed_dates_by_u.setdefault(uid, []).append(d_str)
         if a.get("hr_review_required") is True and a.get("verification_status") != "verified":
-            hr_review_dates_by_u.setdefault(uid, []).append(str(a.get("date") or ""))
+            hr_review_dates_by_u.setdefault(uid, []).append(d_str)
+        if str(a.get("status") or "").lower() == "half_day" and d_str:
+            half_day_att_by_u.setdefault(uid, set()).add(d_str)
+        if d_str and float(a.get("overtime_hours") or 0) > 0:
+            rec_bd = compute_record_overtime_breakdown(a, payout_mode)
+            pay_h = rec_bd["payable_hours"]
+            if pay_h > Decimal("0.00"):
+                u_map = ot_by_u_date.setdefault(uid, {})
+                u_map[d_str] = u_map.get(d_str, Decimal("0.00")) + pay_h
 
     # Validate manual overtime_overrides against organisation overtime payout policy
     for ov_uid, ov_val in (body.overtime_overrides or {}).items():
@@ -1059,30 +1389,69 @@ async def _build_payroll_preview_rows(oid: str, body: PayrollRunIn) -> tuple[dic
                     f"Manual overtime override ({ov_dec}h) cannot exceed eligible recorded overtime hours ({u_elig}h) under Automatic Payment mode",
                 )
 
-    lwp_rows = await db.leaves.find(
-        {"org_id": oid, "status": "approved", "leave_type": "lwp", "from_date": {"$regex": f"^{body.month}"}},
+    # Load all approved leaves overlapping this month for date-accurate LOP, paid leave & Comp-Off reconciliation
+    month_leaves = await db.leaves.find(
+        {
+            "org_id": oid,
+            "status": "approved",
+            "from_date": {"$lte": month_end_s},
+            "to_date": {"$gte": month_start_s},
+        },
         NO_ID,
-    ).to_list(2000)
-    lop_by_u: dict[str, Decimal] = {}
-    for lv in lwp_rows:
-        uid = lv["user_id"]
-        lop_by_u[uid] = lop_by_u.get(uid, Decimal("0.00")) + D(lv.get("days", 0))
+    ).to_list(5000)
 
-    comp_off_rows = await db.leaves.find(
-        {"org_id": oid, "status": "approved", "leave_type": "comp_off", "from_date": {"$regex": f"^{body.month}"}},
-        NO_ID,
-    ).to_list(2000)
+    lop_by_u_date: dict[str, dict[str, Decimal]] = {}
+    paid_leave_dates_by_u: dict[str, set[str]] = {}
     comp_off_by_u: dict[str, Decimal] = {}
-    for lv in comp_off_rows:
+
+    m_start_d = date.fromisoformat(month_start_s)
+    m_end_d = date.fromisoformat(month_end_s)
+
+    for lv in month_leaves:
         uid = lv["user_id"]
-        comp_off_by_u[uid] = comp_off_by_u.get(uid, Decimal("0.00")) + D(lv.get("days", 0))
+        ltype = str(lv.get("leave_type") or "").lower()
+        try:
+            f_d = max(m_start_d, date.fromisoformat(str(lv["from_date"])))
+            t_d = min(m_end_d, date.fromisoformat(str(lv["to_date"])))
+        except (ValueError, KeyError):
+            continue
+        is_half = bool(lv.get("half_day"))
+        cur_d = f_d
+        while cur_d <= t_d:
+            ds = cur_d.isoformat()
+            if ltype == "lwp":
+                if _is_org_working_day(cur_d) or is_half:
+                    u_lmap = lop_by_u_date.setdefault(uid, {})
+                    add_v = Decimal("0.50") if is_half else Decimal("1.00")
+                    u_lmap[ds] = max(u_lmap.get(ds, Decimal("0.00")), add_v)
+            else:
+                paid_leave_dates_by_u.setdefault(uid, set()).add(ds)
+                if ltype == "comp_off":
+                    comp_off_by_u[uid] = comp_off_by_u.get(uid, Decimal("0.00")) + (Decimal("0.50") if is_half else Decimal("1.00"))
+            cur_d += timedelta(days=1)
+
+    # Merge uncompensated half-day attendance into lop_by_u_date WITHOUT double-deducting same-date LWP or paid leaves
+    for uid, hd_dates in half_day_att_by_u.items():
+        paid_set = paid_leave_dates_by_u.get(uid, set())
+        u_lmap = lop_by_u_date.setdefault(uid, {})
+        for ds in hd_dates:
+            if ds in paid_set:
+                continue
+            u_lmap[ds] = max(u_lmap.get(ds, Decimal("0.00")), Decimal("0.50"))
 
     slips = []
     for emp in emps:
         uid = emp["id"]
-        st, sal_meta = _resolve_salary_for_month(emp, body.month, structs.get(uid), revs_by_u.get(uid, []))
+        segments, sal_meta = _build_employee_salary_segments(
+            emp,
+            body.month,
+            structs.get(uid),
+            revs_by_u.get(uid, []),
+            mid_month_confirmed=proration_policy["mid_month_revision_confirmed"],
+        )
+        if not segments:
+            continue
 
-        lop_d = body.lop_overrides.get(uid, float(lop_by_u.get(uid, Decimal("0.00"))))
         comp_off_used = float(money(comp_off_by_u.get(uid, Decimal("0.00"))))
         u_ot = ot_by_u.get(uid) or {}
         rec_ot_h = float(u_ot.get("recorded_hours", Decimal("0.00")))
@@ -1090,16 +1459,24 @@ async def _build_payroll_preview_rows(oid: str, body: PayrollRunIn) -> tuple[dic
         appr_ot_h = float(u_ot.get("approved_hours", Decimal("0.00")))
         rej_ot_h = float(u_ot.get("rejected_hours", Decimal("0.00")))
         elig_payable_ot_h = float(u_ot.get("payable_hours", Decimal("0.00")))
-        ot_h = float(body.overtime_overrides[uid]) if uid in (body.overtime_overrides or {}) else elig_payable_ot_h
+        has_ot_ov = uid in (body.overtime_overrides or {})
+        ot_h = float(body.overtime_overrides[uid]) if has_ot_ov else elig_payable_ot_h
 
-        calc = compute_employee_payroll_decimal(
-            structure=st,
+        calc = compute_segmented_employee_payroll(
+            month=body.month,
+            segments=segments,
             statutory=statutory,
-            lop_days=lop_d,
-            overtime_hours=ot_h,
+            proration_policy=proration_policy,
+            lop_by_date=lop_by_u_date.get(uid),
+            lop_days_override=body.lop_overrides.get(uid) if uid in (body.lop_overrides or {}) else None,
+            overtime_by_date=ot_by_u_date.get(uid),
+            overtime_hours_override=body.overtime_overrides[uid] if has_ot_ov else None,
             bonus=body.bonuses.get(uid, "0.00"),
             incentives=body.incentives.get(uid, "0.00"),
+            is_working_day_fn=_is_org_working_day,
+            full_month_employed=sal_meta["full_month_employed"],
         )
+
         unresolved_dates = sorted(set(d for d in missed_dates_by_u.get(uid, []) if d))
         hr_review_dates = sorted(set(d for d in hr_review_dates_by_u.get(uid, []) if d))
         pending_ot_cnt = int(u_ot.get("pending_count", 0))
@@ -1124,6 +1501,7 @@ async def _build_payroll_preview_rows(oid: str, body: PayrollRunIn) -> tuple[dic
             "applicable_effective_from": sal_meta["applicable_effective_from"],
             "applicable_revision_reason": sal_meta["applicable_revision_reason"],
             "mid_month_revision": sal_meta["mid_month_revision"],
+            "missing_historical_revision": sal_meta["missing_historical_revision"],
             "comp_off_days_used": comp_off_used,
             "calculation_warnings": calc_warnings,
             "overtime_payout_mode": payout_mode,
@@ -1138,10 +1516,16 @@ async def _build_payroll_preview_rows(oid: str, body: PayrollRunIn) -> tuple[dic
             "unresolved_missed_checkout_dates": unresolved_dates,
             "hr_review_pending_count": len(hr_review_dates),
             "hr_review_pending_dates": hr_review_dates,
-            "needs_hr_review": len(unresolved_dates) > 0 or len(hr_review_dates) > 0 or pending_ot_cnt > 0,
+            "needs_hr_review": (
+                len(unresolved_dates) > 0
+                or len(hr_review_dates) > 0
+                or pending_ot_cnt > 0
+                or sal_meta["missing_historical_revision"]
+            ),
             **calc,
         })
     statutory["_overtime_payout_mode"] = payout_mode
+    statutory["_proration_policy"] = proration_policy
     return statutory, slips
 
 
@@ -1221,6 +1605,7 @@ async def preview_payroll_run(body: PayrollRunIn, user: dict = Depends(require_r
         "existing_run": existing_run,
         "draft_diff_gross": draft_diff_gross,
         "draft_diff_net": draft_diff_net,
+        "proration_policy": statutory.get("_proration_policy", DEFAULT_PRORATION_POLICY),
         "overtime_payout_mode": statutory.get("_overtime_payout_mode", "approved_only"),
         "overtime_hourly_multiplier": statutory.get("overtime_hourly_multiplier", "1.50"),
         "pending_overtime_total": pending_ot_total,
@@ -1802,9 +2187,27 @@ async def unified_report_export(
             b = u.get("leave_balance") or {}
             w.writerow([u.get("employee_code"), u.get("name"), u.get("department"), b.get("casual", 0), b.get("sick", 0), b.get("earned", 0)])
     elif report_type == "payroll_register":
-        w.writerow(["Month", "Employee Code", "Name", "Department", "Payable Days", "LOP Days", "Gross", "Deductions", "Net Pay", "Published"])
+        w.writerow([
+            "Month", "Employee Code", "Name", "Department", "Proration Method",
+            "Eligible Days", "Payable Days", "LOP Days", "Basic", "HRA", "DA",
+            "Special Allowance", "Overtime Pay", "Gross", "EPF", "ESI", "PT",
+            "Total Deductions", "Net Pay", "Published",
+        ])
         for s in await db.payslips.find({"org_id": oid, "month": month_prefix}, NO_ID).to_list(2000):
-            w.writerow([s.get("month"), s.get("employee_code"), s.get("employee_name"), s.get("department"), s.get("payable_days", 30), s.get("lop_days", 0), s.get("gross_earnings", s.get("gross_pay", 0)), s.get("total_deductions", 0), s.get("net_pay_str", s.get("net_pay", 0)), s.get("published", False)])
+            earn = s.get("earnings") if isinstance(s.get("earnings"), dict) else {}
+            ded = s.get("deductions") if isinstance(s.get("deductions"), dict) else {}
+            w.writerow([
+                s.get("month"), s.get("employee_code"), s.get("employee_name"), s.get("department"),
+                s.get("proration_method", "calendar_days"),
+                s.get("eligible_days", s.get("standard_days", 30)),
+                s.get("payable_days", 30), s.get("lop_days", 0),
+                earn.get("basic", "0.00"), earn.get("hra", "0.00"), earn.get("da", "0.00"),
+                earn.get("special_allowance", "0.00"), earn.get("overtime_pay", "0.00"),
+                s.get("gross_earnings", s.get("gross_pay", 0)),
+                ded.get("epf_employee", "0.00"), ded.get("esi_employee", "0.00"), ded.get("professional_tax", "0.00"),
+                s.get("total_deductions", 0), s.get("net_pay_str", s.get("net_pay", 0)),
+                s.get("published", False),
+            ])
     elif report_type == "claims":
         q = {"org_id": oid, "date": {"$regex": f"^{month_prefix}"}}
         if user.get("role") == "hod":
