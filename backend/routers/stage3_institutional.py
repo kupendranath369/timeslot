@@ -905,6 +905,15 @@ async def list_shift_employees_endpoint(
     )
 
 
+@router.post("/shifts/employees/{user_id}/remove-override")
+async def remove_employee_individual_override_endpoint(
+    user_id: str,
+    user: dict = Depends(require_roles("org_admin", "hr_admin")),
+):
+    from services.shift_service import remove_individual_shift_override
+    return await remove_individual_shift_override(org_id_of(user), user_id, user["id"])
+
+
 @router.get("/shifts/my-today")
 async def get_my_today_shift(
     target_date: Optional[str] = None,

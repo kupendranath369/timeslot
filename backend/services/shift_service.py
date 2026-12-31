@@ -1116,6 +1116,58 @@ async def cancel_roster(oid: str, roster_id: str, actor_id: str) -> dict[str, An
     return {"ok": True, "id": roster_id, "status": "cancelled"}
 
 
+async def remove_individual_shift_override(oid: str, user_id: str, actor_id: str) -> dict[str, Any]:
+    """
+    Stage 5F.2E.10E.4B: Explicitly remove an employee's Tier-2 Individual shift override
+    (cancelling active `scope='employee'` rosters and clearing legacy `user.shift_id`)
+    so the employee cleanly inherits their Designation -> Department -> Institution Default shift.
+    Never modifies historical attendance or payroll records.
+    """
+    emp = await db.users.find_one({"id": user_id, "org_id": oid}, NO_ID)
+    if not emp:
+        raise HTTPException(404, "Employee not found in your organisation")
+
+    ts = now_utc().isoformat()
+    res_rosters = await db.rosters.update_many(
+        {"org_id": oid, "user_id": user_id, "scope": "employee", "status": {"$ne": "cancelled"}},
+        {"$set": {"status": "cancelled", "cancelled_by": actor_id, "cancelled_at": ts, "updated_at": ts}},
+    )
+    had_direct = bool(emp.get("shift_id"))
+    if had_direct:
+        await db.users.update_one({"id": user_id, "org_id": oid}, {"$unset": {"shift_id": ""}})
+
+    await record_audit(
+        oid,
+        actor_id,
+        "remove_individual_shift_override",
+        "user",
+        user_id,
+        before={"shift_id": emp.get("shift_id")},
+        after={"cancelled_employee_rosters": int(res_rosters.modified_count), "cleared_direct_shift_id": had_direct},
+    )
+
+    refreshed_emp = await db.users.find_one({"id": user_id, "org_id": oid}, NO_ID) or emp
+    from core import today_ist
+    today_str = today_ist().isoformat()
+    resolved_shift, meta = await resolve_effective_shift_detailed(oid, refreshed_emp, today_str)
+    return {
+        "ok": True,
+        "user_id": user_id,
+        "cancelled_employee_rosters": int(res_rosters.modified_count),
+        "cleared_direct_shift_id": had_direct,
+        "resolved_shift": {
+            "id": resolved_shift.get("id"),
+            "name": resolved_shift.get("name"),
+            "shift_start": resolved_shift.get("shift_start"),
+            "shift_end": resolved_shift.get("shift_end"),
+            "shift_start_12h": format_time_12h(resolved_shift.get("shift_start")),
+            "shift_end_12h": format_time_12h(resolved_shift.get("shift_end")),
+            "source": meta.get("source"),
+            "tier": meta.get("tier"),
+        },
+    }
+
+
 # ========================================================================
 # STRICT 5-TIER SHIFT RESOLUTION & BATCHED SCHEDULE ENGINE
 # ========================================================================

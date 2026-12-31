@@ -39,7 +39,7 @@ import {
 } from "@/src/utils/shift-helpers";
 
 type SubTab = "employees" | "shifts" | "assignments" | "history" | "preview";
-type AssignMode = "employees" | "override" | "designation" | "department";
+type AssignMode = "institution" | "department" | "designation" | "employees" | "override";
 type OverviewStatus = "all" | "assigned" | "unassigned" | "default_shift";
 
 export function ShiftManagementPanel() {
@@ -244,6 +244,13 @@ export function ShiftManagementPanel() {
       if (assignEffTo.trim() && assignEffTo.trim() < assignEffFrom.trim()) {
         throw new Error("End Date cannot be earlier than Start Date.");
       }
+      if (assignMode === "institution") {
+        await api<any>(`/shifts/templates/${sid}`, {
+          method: "PUT",
+          body: { is_default: true },
+        });
+        return { assigned_count: 1, failed_count: 0, assigned: [{ id: sid, scope: "institution" }], failed: [] };
+      }
       if (assignMode === "employees" || assignMode === "override") {
         if (selectedEmpIds.length === 0) throw new Error("Select at least one employee.");
         if (selectedEmpIds.length === 1) {
@@ -321,6 +328,39 @@ export function ShiftManagementPanel() {
       toast(e?.message || "Assignment failed", "error");
     },
   });
+
+  const removeOverrideMut = useMutation({
+    mutationFn: (userId: string) =>
+      api<any>(`/shifts/employees/${userId}/remove-override`, { method: "POST" }),
+    onSuccess: (res) => {
+      invalidateAllShiftQueries();
+      const rs = res?.resolved_shift;
+      toast(
+        rs?.name
+          ? `Individual override removed — now inheriting ${rs.name} (${rs.shift_start_12h} – ${rs.shift_end_12h})`
+          : "Individual override removed — employee now inherits applicable shift",
+      );
+    },
+    onError: (e: any) => toast(e?.message || "Could not remove individual override", "error"),
+  });
+
+  const pickerItems = useMemo(() => assignPickerQ.data?.items ?? [], [assignPickerQ.data?.items]);
+  const designationCounts = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const emp of pickerItems) {
+      const dg = String(emp.designation || "").trim();
+      if (dg) counts[dg] = (counts[dg] || 0) + 1;
+    }
+    return counts;
+  }, [pickerItems]);
+  const designationMatches = useMemo(() => {
+    const target = assignDesig.trim().toLowerCase();
+    if (!target) return { all: [] as any[], shadowed: [] as any[], inheriting: [] as any[] };
+    const all = pickerItems.filter((e: any) => String(e.designation || "").trim().toLowerCase() === target);
+    const shadowed = all.filter((e: any) => e.assignment_source === "Individual" || e.assignment_source === "Temporary Override");
+    const inheriting = all.filter((e: any) => e.assignment_source !== "Individual" && e.assignment_source !== "Temporary Override");
+    return { all, shadowed, inheriting };
+  }, [pickerItems, assignDesig]);
 
   const cancelRosterMut = useMutation({
     mutationFn: (rid: string) => api(`/rosters/${rid}`, { method: "DELETE" }),
@@ -771,7 +811,7 @@ export function ShiftManagementPanel() {
                                 : "Institution Default"}
                             </Text>
                           </View>
-                          <View style={{ width: 112, alignItems: "flex-end" }}>
+                          <View style={{ width: 148, alignItems: "flex-end", gap: 4 }}>
                             <Pressable
                               testID={`change-shift-${emp.user_id}`}
                               onPress={() => openChangeShiftForEmployee(emp)}
@@ -779,6 +819,16 @@ export function ShiftManagementPanel() {
                             >
                               <Text style={styles.actionBtnText}>Change Shift</Text>
                             </Pressable>
+                            {emp.assignment_source === "Individual" && (
+                              <Pressable
+                                testID={`remove-override-${emp.user_id}`}
+                                onPress={() => removeOverrideMut.mutate(emp.user_id)}
+                                disabled={removeOverrideMut.isPending}
+                                style={[styles.actionBtn, { backgroundColor: "#FEF2F2", borderColor: "#FECACA" }]}
+                              >
+                                <Text style={[styles.actionBtnText, { color: "#B91C1C" }]}>Remove Override</Text>
+                              </Pressable>
+                            )}
                           </View>
                         </View>
                       );
@@ -814,13 +864,25 @@ export function ShiftManagementPanel() {
                                   : "Using Institution Default Shift"}
                               </Text>
                             </View>
-                            <Pressable
-                              testID={`change-shift-${emp.user_id}`}
-                              onPress={() => openChangeShiftForEmployee(emp)}
-                              style={styles.actionBtn}
-                            >
-                              <Text style={styles.actionBtnText}>Change Shift</Text>
-                            </Pressable>
+                            <View style={{ gap: 6, alignItems: "flex-end" }}>
+                              <Pressable
+                                testID={`change-shift-${emp.user_id}`}
+                                onPress={() => openChangeShiftForEmployee(emp)}
+                                style={styles.actionBtn}
+                              >
+                                <Text style={styles.actionBtnText}>Change Shift</Text>
+                              </Pressable>
+                              {emp.assignment_source === "Individual" && (
+                                <Pressable
+                                  testID={`remove-override-${emp.user_id}`}
+                                  onPress={() => removeOverrideMut.mutate(emp.user_id)}
+                                  disabled={removeOverrideMut.isPending}
+                                  style={[styles.actionBtn, { backgroundColor: "#FEF2F2", borderColor: "#FECACA" }]}
+                                >
+                                  <Text style={[styles.actionBtnText, { color: "#B91C1C" }]}>Remove Override</Text>
+                                </Pressable>
+                              )}
+                            </View>
                           </View>
                         </View>
                       );
@@ -1379,10 +1441,11 @@ export function ShiftManagementPanel() {
             <View style={styles.chipWrap}>
               {(
                 [
+                  { key: "institution", label: "Institution Default" },
+                  { key: "department", label: "By Department" },
+                  { key: "designation", label: "By Designation" },
                   { key: "employees", label: "Employees" },
                   { key: "override", label: "Temporary Shift" },
-                  { key: "designation", label: "By Designation" },
-                  { key: "department", label: "By Department" },
                 ] as { key: AssignMode; label: string }[]
               ).map((m) => {
                 const active = assignMode === m.key;
@@ -1576,8 +1639,19 @@ export function ShiftManagementPanel() {
               </View>
             )}
 
+            {assignMode === "institution" && (
+              <View
+                testID="institution-default-info"
+                style={[styles.infoBanner, { backgroundColor: "#EAF5FF", borderColor: "#BFDBFE" }]}
+              >
+                <Text style={{ fontSize: 12, color: "#1E3A8A", flex: 1 }}>
+                  Sets the selected shift template as the organisation-wide Default Shift. Employees without a Temporary, Individual, Designation, or Department assignment automatically inherit it.
+                </Text>
+              </View>
+            )}
+
             {assignMode === "designation" && (
-              <View style={{ gap: 8 }}>
+              <View style={{ gap: 8 }} testID="assign-by-designation-box">
                 <Field
                   label="Designation"
                   value={assignDesig}
@@ -1586,15 +1660,59 @@ export function ShiftManagementPanel() {
                 />
                 {uniqueDesignations.length > 0 && (
                   <View style={styles.chipWrap}>
-                    {uniqueDesignations.map((dg) => (
-                      <Pressable
-                        key={dg}
-                        onPress={() => setAssignDesig(dg)}
-                        style={[styles.chip, { backgroundColor: assignDesig === dg ? "#EFF6FF" : "#F8FAFC", borderColor: assignDesig === dg ? "#2563EB" : "#E2E8F0" }]}
+                    {uniqueDesignations.map((dg) => {
+                      const cnt = designationCounts[dg] ?? 0;
+                      return (
+                        <Pressable
+                          key={dg}
+                          testID={`desig-chip-${dg}`}
+                          onPress={() => setAssignDesig(dg)}
+                          style={[styles.chip, { backgroundColor: assignDesig === dg ? "#EFF6FF" : "#F8FAFC", borderColor: assignDesig === dg ? "#2563EB" : "#E2E8F0" }]}
+                        >
+                          <Text style={{ fontSize: 12, fontWeight: "600", color: "#334155" }}>
+                            {dg} ({cnt})
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+                )}
+
+                {assignDesig.trim().length > 0 && (
+                  <View
+                    testID="designation-affected-preview"
+                    style={[styles.infoBanner, { backgroundColor: "#F8FAFC", borderColor: "#CBD5E1", flexDirection: "column", alignItems: "stretch", gap: 6 }]}
+                  >
+                    <Text style={{ fontSize: 13, fontWeight: "700", color: "#0F172A" }}>
+                      Affected Employees for &ldquo;{assignDesig.trim()}&rdquo;: {designationMatches.all.length} matching ({designationMatches.inheriting.length} will inherit immediately)
+                    </Text>
+                    {designationMatches.shadowed.length > 0 && (
+                      <View
+                        testID="designation-override-warning"
+                        style={{ backgroundColor: "#FEF3C7", borderColor: "#F59E0B", borderWidth: 1, borderRadius: 10, padding: 10, gap: 6 }}
                       >
-                        <Text style={{ fontSize: 12, fontWeight: "600", color: "#334155" }}>{dg}</Text>
-                      </Pressable>
-                    ))}
+                        <Text style={{ fontSize: 12, fontWeight: "700", color: "#92400E" }}>
+                          {designationMatches.shadowed.length} employee(s) currently have a higher-priority Individual or Temporary Override and will keep their override until removed:
+                        </Text>
+                        {designationMatches.shadowed.map((emp: any) => (
+                          <View key={emp.user_id} style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                            <Text style={{ fontSize: 12, color: "#78350F", flex: 1 }}>
+                              • {emp.name} ({emp.employee_code}) — {emp.current_shift_name} [{emp.assignment_source}]
+                            </Text>
+                            {emp.assignment_source === "Individual" && (
+                              <Pressable
+                                testID={`preview-remove-override-${emp.user_id}`}
+                                onPress={() => removeOverrideMut.mutate(emp.user_id)}
+                                disabled={removeOverrideMut.isPending}
+                                style={[styles.actionBtn, { backgroundColor: "#FFFFFF", borderColor: "#F59E0B" }]}
+                              >
+                                <Text style={[styles.actionBtnText, { color: "#92400E" }]}>Remove Override</Text>
+                              </Pressable>
+                            )}
+                          </View>
+                        ))}
+                      </View>
+                    )}
                   </View>
                 )}
               </View>
@@ -1624,7 +1742,7 @@ export function ShiftManagementPanel() {
                 </Text>
                 <View style={{ gap: 3 }}>
                   <Text style={styles.confirmRow}>
-                    • Target: {assignMode === "employees" || assignMode === "override" ? `${selectedEmpIds.length} selected employee(s)` : assignMode === "department" ? "Selected Department" : `Designation (${assignDesig || "—"})`}
+                    • Target: {assignMode === "institution" ? "Entire Institution (Default Shift)" : assignMode === "employees" || assignMode === "override" ? `${selectedEmpIds.length} selected employee(s)` : assignMode === "department" ? "Selected Department" : `Designation (${assignDesig || "—"}) · ${designationMatches.all.length} matching employee(s)`}
                   </Text>
                   <Text style={styles.confirmRow}>
                     • New Shift: {selectedTargetShift ? `${selectedTargetShift.name} (${formatTime12h(selectedTargetShift.shift_start)} – ${formatTime12h(selectedTargetShift.shift_end)})` : "—"}
