@@ -1,13 +1,22 @@
 import { Ionicons } from "@react-native-vector-icons/ionicons";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import * as Location from "expo-location";
-import { useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ActivityIndicator, Platform, Pressable, StyleSheet, Text, useWindowDimensions, View } from "react-native";
 
 import { api } from "@/src/api";
 import { fmtTime } from "@/src/format";
 import { serifFont, spacing, useTheme } from "@/src/theme";
 import { useToast } from "@/src/toast";
+import {
+  PendingPunchAttempt,
+  PunchAction,
+  releasePunchLock,
+  resolvePunchRequestId,
+  shouldPreservePunchRequestId,
+  shouldReconcileAttendanceAfterError,
+  tryAcquirePunchLock,
+} from "@/src/utils/punch-safety";
 
 type Rec = {
   punch_in: string;
@@ -38,16 +47,29 @@ async function getCurrentCoords(): Promise<{ lat: number; lng: number; accuracy_
             lng: pos.coords.longitude,
             accuracy_m: typeof pos.coords.accuracy === "number" ? Math.round(pos.coords.accuracy) : undefined,
           }),
-        (err) => reject(new Error(err.message || "Location permission denied. Please allow location access.")),
+        (err) => {
+          if (err?.code === 1) {
+            reject(new Error("Location permission denied. Enable location access in your browser settings and try again."));
+          } else if (err?.code === 3) {
+            reject(new Error("Location request timed out. Move to an open area or check GPS and try again."));
+          } else {
+            reject(new Error(err.message || "Unable to read your location. Please check GPS and try again."));
+          }
+        },
         { enableHighAccuracy: true, timeout: 12000, maximumAge: 15000 },
       );
     });
   }
   const { status } = await Location.requestForegroundPermissionsAsync();
   if (status !== "granted") {
-    throw new Error("Location permission is required for Geo Punch");
+    throw new Error("Location permission is required for Geo Punch. Enable location in device settings and retry.");
   }
-  const pos = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.High });
+  const pos = await Promise.race([
+    Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.High }),
+    new Promise<never>((_, reject) =>
+      setTimeout(() => reject(new Error("GPS timed out. Move to an open area and try again.")), 12000),
+    ),
+  ]);
   return {
     lat: pos.coords.latitude,
     lng: pos.coords.longitude,
@@ -59,8 +81,38 @@ function makeRequestId(): string {
   return `p_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
+const PENDING_STORAGE_KEY = "clockin_pending_punch_attempt_v1";
+
+function loadStoredPendingAttempt(userId?: string): PendingPunchAttempt | null {
+  if (Platform.OS !== "web" || typeof window === "undefined" || !window.sessionStorage) return null;
+  try {
+    const raw = window.sessionStorage.getItem(`${PENDING_STORAGE_KEY}:${userId || "me"}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (
+      parsed &&
+      typeof parsed.requestId === "string" &&
+      (parsed.action === "in" || parsed.action === "out") &&
+      typeof parsed.createdAt === "number"
+    ) {
+      return parsed as PendingPunchAttempt;
+    }
+  } catch {}
+  return null;
+}
+
+function saveStoredPendingAttempt(attempt: PendingPunchAttempt | null, userId?: string): void {
+  if (Platform.OS !== "web" || typeof window === "undefined" || !window.sessionStorage) return;
+  try {
+    const key = `${PENDING_STORAGE_KEY}:${userId || "me"}`;
+    if (!attempt) window.sessionStorage.removeItem(key);
+    else window.sessionStorage.setItem(key, JSON.stringify(attempt));
+  } catch {}
+}
+
 export function PunchCard({
   today,
+  userId,
 }: {
   today: Rec | null;
   office: Office | null;
@@ -73,30 +125,49 @@ export function PunchCard({
   const { width } = useWindowDimensions();
   const toast = useToast();
   const qc = useQueryClient();
-  const [pendingReqId, setPendingReqId] = useState<string | null>(null);
+  const [pendingAttempt, setPendingAttempt] = useState<PendingPunchAttempt | null>(() => loadStoredPendingAttempt(userId));
+  const pendingAttemptRef = useRef<PendingPunchAttempt | null>(pendingAttempt);
+  const submittingRef = useRef<boolean>(false);
 
   const running = !!today?.punch_in && !today?.punch_out;
   const completed = !!today?.punch_in && !!today?.punch_out;
+  const intendedAction: PunchAction = running ? "out" : "in";
+
+  const updatePendingAttempt = useCallback((next: PendingPunchAttempt | null) => {
+    pendingAttemptRef.current = next;
+    setPendingAttempt(next);
+    saveStoredPendingAttempt(next, userId);
+  }, [userId]);
+
+  // Clear stale pending attempt automatically once server state has advanced past it
+  useEffect(() => {
+    const cur = pendingAttemptRef.current;
+    if (!cur) return;
+    if ((cur.action === "in" && (running || completed)) || (cur.action === "out" && completed)) {
+      updatePendingAttempt(null);
+    }
+  }, [running, completed, updatePendingAttempt]);
 
   const punchMutation = useMutation({
-    mutationFn: async () => {
+    mutationFn: async (action: PunchAction) => {
       const coords = await getCurrentCoords();
-      const reqId = pendingReqId || makeRequestId();
-      setPendingReqId(reqId);
+      const attempt = resolvePunchRequestId(pendingAttemptRef.current, action, Date.now(), makeRequestId);
+      updatePendingAttempt(attempt);
       return api<{ action: "in" | "out"; record: Rec }>("/attendance/punch", {
         method: "POST",
         body: {
+          action,
           lat: coords.lat,
           lng: coords.lng,
           wfh: false,
           accuracy_m: coords.accuracy_m,
-          request_id: reqId,
+          request_id: attempt.requestId,
           source: Platform.OS === "web" ? "web" : "mobile",
         },
       });
     },
     onSuccess: (res) => {
-      setPendingReqId(null);
+      updatePendingAttempt(null);
       qc.invalidateQueries({ queryKey: ["dashboard"] });
       qc.invalidateQueries({ queryKey: ["attendance"] });
       if (res.action === "in") {
@@ -106,16 +177,26 @@ export function PunchCard({
       }
     },
     onError: (e: any) => {
-      if (e?.status === 409) {
-        setPendingReqId(null);
+      const status = typeof e?.status === "number" ? e.status : undefined;
+      if (!shouldPreservePunchRequestId(status)) {
+        updatePendingAttempt(null);
+      }
+      if (shouldReconcileAttendanceAfterError(status)) {
         qc.invalidateQueries({ queryKey: ["dashboard"] });
         qc.invalidateQueries({ queryKey: ["attendance"] });
-      } else if (e?.status && e.status >= 400 && e.status < 500) {
-        setPendingReqId(null);
       }
-      toast(e.message ?? "Punch failed", "error");
+      toast(e?.message ?? "Punch failed", "error");
+    },
+    onSettled: () => {
+      releasePunchLock(submittingRef);
     },
   });
+
+  const handlePunchPress = () => {
+    if (completed || punchMutation.isPending) return;
+    if (!tryAcquirePunchLock(submittingRef)) return;
+    punchMutation.mutate(intendedAction);
+  };
 
   const punchInText = today?.punch_in ? fmtTime(today.punch_in) : "--:--";
   const punchOutText = today?.punch_out ? fmtTime(today.punch_out) : "--:--";
@@ -210,7 +291,7 @@ export function PunchCard({
           testID="punch-button"
           accessibilityRole="button"
           disabled={punchMutation.isPending}
-          onPress={() => punchMutation.mutate()}
+          onPress={handlePunchPress}
           style={({ pressed }) => [
             styles.punchBtn,
             {

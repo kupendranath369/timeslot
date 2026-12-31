@@ -5,6 +5,7 @@ Covers Parts B, D, E, F, G, H, I, J, K.
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import secrets
@@ -13,6 +14,7 @@ from typing import Any, Literal, Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from pydantic import BaseModel, Field
+from pymongo import ReturnDocument
 
 from core import (
     NO_ID,
@@ -29,6 +31,8 @@ from services.attendance_service import (
     DEFAULT_ATTENDANCE_CONFIG,
     DEFAULT_EXTENDED_POLICY,
     DEFAULT_PRIVACY_POLICY,
+    GPS_POLICY_DEFAULTS,
+    count_valid_org_campuses,
     get_org_attendance_bundle,
     invalidate_org_cache,
     process_missed_checkouts,
@@ -195,13 +199,37 @@ class OrgPolicyIn(BaseModel):
     require_offline_approval: Optional[bool] = None
     allow_self_approval: Optional[bool] = None
     campus_policies: Optional[dict[str, dict[str, Any]]] = None
+    # Stage 5F.2D.2 — Institutional GPS & Geofencing Policies
+    geofence: Optional[bool] = None
+    reject_mock_gps: Optional[bool] = None
+    reject_low_gps_accuracy: Optional[bool] = None
+    max_gps_accuracy_m: Optional[int] = Field(default=None, ge=20, le=1000)
+    block_punch_without_campus: Optional[bool] = None
+
+
+_POLICY_LOCKS: dict[str, asyncio.Lock] = {}
+
+
+def _policy_lock(oid: str) -> asyncio.Lock:
+    lk = _POLICY_LOCKS.get(oid)
+    if lk is None:
+        lk = asyncio.Lock()
+        _POLICY_LOCKS[oid] = lk
+    return lk
 
 
 @router.get("/org-admin/attendance-policy")
 async def get_org_attendance_policy(user: dict = Depends(require_roles("org_admin", "hr_admin", "principal", "hod"))):
     oid = org_id_of(user)
-    _, _, _, policy = await get_org_attendance_bundle(oid)
-    return policy
+    _, cfg, _, policy = await get_org_attendance_bundle(oid)
+    campus_count = await count_valid_org_campuses(oid)
+    return {
+        **policy,
+        "geofence": bool(cfg.get("geofence", True)),
+        "campus_configured": campus_count > 0,
+        "campus_count": campus_count,
+        "gps_defaults": dict(GPS_POLICY_DEFAULTS),
+    }
 
 
 @router.put("/org-admin/attendance-policy")
@@ -210,30 +238,85 @@ async def update_org_attendance_policy(
     user: dict = Depends(require_roles("org_admin", "hr_admin")),
 ):
     oid = org_id_of(user)
-    org = await db.organisations.find_one({"id": oid}, NO_ID)
-    if not org:
-        raise HTTPException(404, "Organisation not found")
-    before = {**DEFAULT_EXTENDED_POLICY, **(org.get("attendance_policy") or {})}
     updates = {k: v for k, v in body.model_dump().items() if v is not None}
-    after = {**before, **updates}
-    set_doc: dict[str, Any] = {"attendance_policy": after, "policy_updated_at": now_utc().isoformat()}
+    geofence_val = updates.pop("geofence", None)
+
+    now_iso = now_utc().isoformat()
+    set_doc: dict[str, Any] = {"policy_updated_at": now_iso}
+    for k, v in updates.items():
+        set_doc[f"attendance_policy.{k}"] = v
+    if geofence_val is not None:
+        set_doc["attendance_config.geofence"] = bool(geofence_val)
     if "timezone" in updates:
         set_doc["timezone"] = updates["timezone"]
-    await db.organisations.update_one({"id": oid}, {"$set": set_doc})
+
+    # Stage 5F.2E.1: Database-level atomic find_one_and_update(ReturnDocument.BEFORE)
+    # serializes concurrent HR policy updates across independent backend workers with
+    # zero lost updates and linearizable before/after audit history.
+    org_before = await db.organisations.find_one_and_update(
+        {"id": oid},
+        {"$set": set_doc},
+        projection=NO_ID,
+        return_document=ReturnDocument.BEFORE,
+    )
+    if not org_before:
+        raise HTTPException(404, "Organisation not found")
     invalidate_org_cache(oid)
+
+    before_policy = {**DEFAULT_EXTENDED_POLICY, **(org_before.get("attendance_policy") or {})}
+    before_cfg = {**DEFAULT_ATTENDANCE_CONFIG, **(org_before.get("attendance_config") or {})}
+    after_policy = {**before_policy, **updates}
+    after_geofence = bool(geofence_val) if geofence_val is not None else bool(before_cfg.get("geofence", True))
+    before_snapshot = {**before_policy, "geofence": bool(before_cfg.get("geofence", True))}
+    after_snapshot = {**after_policy, "geofence": after_geofence}
+    logged_changes = dict(updates)
+    if geofence_val is not None:
+        logged_changes["geofence"] = after_geofence
+
     await db.policy_history.insert_one({
         "id": new_id(),
         "org_id": oid,
         "actor_id": user["id"],
-        "actor_name": user.get("name"),
         "effective_from": updates.get("effective_from") or now_utc().date().isoformat(),
-        "changes": updates,
-        "before": before,
-        "after": after,
-        "at": now_utc().isoformat(),
+        "changes": logged_changes,
+        "before": before_snapshot,
+        "after": after_snapshot,
+        "at": now_iso,
     })
-    await record_audit(oid, user["id"], "update_attendance_policy", "organisation", oid, before=before, after=after)
-    return {"ok": True, "attendance_policy": after}
+    await record_audit(
+        oid,
+        user["id"],
+        "update_attendance_policy",
+        "organisation",
+        oid,
+        before=before_snapshot,
+        after=after_snapshot,
+    )
+    campus_count = await count_valid_org_campuses(oid)
+    return {
+        "ok": True,
+        "attendance_policy": {
+            **after_policy,
+            "geofence": after_geofence,
+            "campus_configured": campus_count > 0,
+            "campus_count": campus_count,
+            "gps_defaults": dict(GPS_POLICY_DEFAULTS),
+        },
+    }
+
+
+@router.post("/org-admin/attendance-policy/restore-gps-defaults")
+async def restore_gps_policy_defaults(user: dict = Depends(require_roles("org_admin", "hr_admin"))):
+    return await update_org_attendance_policy(
+        OrgPolicyIn(
+            geofence=GPS_POLICY_DEFAULTS["geofence"],
+            reject_mock_gps=GPS_POLICY_DEFAULTS["reject_mock_gps"],
+            reject_low_gps_accuracy=GPS_POLICY_DEFAULTS["reject_low_gps_accuracy"],
+            max_gps_accuracy_m=GPS_POLICY_DEFAULTS["max_gps_accuracy_m"],
+            block_punch_without_campus=GPS_POLICY_DEFAULTS["block_punch_without_campus"],
+        ),
+        user=user,
+    )
 
 
 @router.get("/org-admin/attendance-policy/history")
@@ -559,26 +642,104 @@ async def get_org_audit_logs(
 
 class ShiftTemplateIn(BaseModel):
     name: str = Field(..., min_length=2, max_length=100)
-    template_type: Literal["general", "morning", "evening", "night", "rotational", "custom"] = "general"
+    template_type: Literal[
+        "general", "morning", "evening", "night", "teaching", "non_teaching",
+        "rotational", "flexible", "part_time", "custom"
+    ] = "general"
     shift_start: str = Field(..., pattern=r"^\d{2}:\d{2}$")
     shift_end: str = Field(..., pattern=r"^\d{2}:\d{2}$")
     grace_minutes: int = Field(default=15, ge=0, le=180)
+    early_departure_grace_min: Optional[int] = Field(default=None, ge=0, le=180)
     break_minutes: int = Field(default=60, ge=0, le=240)
+    break_paid: Optional[bool] = None
+    break_deduction_enabled: Optional[bool] = None
+    min_hours_for_break_deduction: Optional[float] = Field(default=None, ge=0.0, le=24.0)
+    min_working_hours: Optional[float] = Field(default=None, ge=0.5, le=24.0)
+    half_day_hours: Optional[float] = Field(default=None, ge=0.25, le=24.0)
+    short_hours_action: Optional[Literal["hr_review", "auto_half_day"]] = None
+    overtime_after_hours: Optional[float] = Field(default=None, ge=0.5, le=24.0)
+    working_days: Optional[list[str]] = None
+    weekly_holidays: Optional[list[str]] = None
+    weekly_off_days: Optional[list[str]] = None
+    saturday_rule: Optional[Literal["all_off", "all_working", "alternate_even_off", "alternate_odd_off", "custom"]] = None
+    working_saturdays: Optional[list[int]] = None
+    off_saturdays: Optional[list[int]] = None
+    saturday_shift_start: Optional[str] = Field(default=None, pattern=r"^\d{2}:\d{2}$")
+    saturday_shift_end: Optional[str] = Field(default=None, pattern=r"^\d{2}:\d{2}$")
+    saturday_min_working_hours: Optional[float] = Field(default=None, ge=0.5, le=24.0)
+    saturday_half_day_hours: Optional[float] = Field(default=None, ge=0.25, le=24.0)
+    missed_checkout_grace_minutes: Optional[int] = Field(default=None, ge=0, le=720)
+    missed_checkout_action: Optional[Literal["flag_for_review", "auto_close_shift_end", "mark_half_day"]] = None
+    effective_from: Optional[str] = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
     is_default: bool = False
+    active: bool = True
+
+
+class ShiftDuplicateIn(BaseModel):
+    name: Optional[str] = Field(default=None, min_length=2, max_length=100)
+
+
+class ShiftStatusIn(BaseModel):
+    active: bool
+
+
+class ShiftPreviewIn(BaseModel):
+    date: str = Field(..., pattern=r"^\d{4}-\d{2}-\d{2}$")
+    punch_in: str = Field(..., pattern=r"^\d{2}:\d{2}$")
+    punch_out: str = Field(..., pattern=r"^\d{2}:\d{2}$")
+    shift_id: Optional[str] = None
+    shift_override: Optional[dict[str, Any]] = None
+    sessions: Optional[list[dict[str, str]]] = None
 
 
 class RosterAssignIn(BaseModel):
-    scope: Literal["employee", "department"]
+    scope: Literal["override", "employee", "designation", "department"]
     user_id: Optional[str] = None
+    department_id: Optional[str] = None
     department: Optional[str] = None
+    designation: Optional[str] = None
     shift_id: str
     effective_from: str = Field(..., pattern=r"^\d{4}-\d{2}-\d{2}$")
     effective_to: Optional[str] = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    auto_close_previous: bool = False
+    notes: str = Field(default="", max_length=300)
+    notify_email: Optional[bool] = None
+
+
+class RosterBulkAssignIn(BaseModel):
+    scope: Literal["employee", "override"] = "employee"
+    user_ids: list[str] = Field(..., min_length=1, max_length=500)
+    shift_id: str
+    effective_from: str = Field(..., pattern=r"^\d{4}-\d{2}-\d{2}$")
+    effective_to: Optional[str] = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    auto_close_previous: bool = False
+    notes: str = Field(default="", max_length=300)
+    notify_email: Optional[bool] = None
+
+
+class RosterUpdateIn(BaseModel):
+    shift_id: Optional[str] = None
+    effective_from: Optional[str] = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    effective_to: Optional[str] = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    notes: Optional[str] = Field(default=None, max_length=300)
 
 
 @router.get("/shifts/templates")
-async def list_shift_templates(user: dict = Depends(current_user)):
-    return await db.shifts.find(org_filter(user), NO_ID).sort("name", 1).to_list(100)
+async def list_shift_templates(
+    include_inactive: bool = True,
+    include_counts: bool = True,
+    skip: int = 0,
+    limit: int = 500,
+    user: dict = Depends(current_user),
+):
+    from services.shift_service import list_shifts_with_counts
+    return await list_shifts_with_counts(
+        org_id_of(user),
+        include_inactive=include_inactive,
+        include_counts=include_counts,
+        skip=skip,
+        limit=limit,
+    )
 
 
 @router.post("/shifts/templates")
@@ -586,24 +747,8 @@ async def create_shift_template(
     body: ShiftTemplateIn,
     user: dict = Depends(require_roles("org_admin", "hr_admin")),
 ):
-    oid = org_id_of(user)
-    if body.shift_start == body.shift_end:
-        raise HTTPException(400, "Shift start and shift end cannot be identical")
-    sh, sm = (int(x) for x in body.shift_start.split(":"))
-    eh, em = (int(x) for x in body.shift_end.split(":"))
-    is_overnight = (eh * 60 + em) < (sh * 60 + sm)
-    if body.is_default:
-        await db.shifts.update_many({"org_id": oid}, {"$set": {"is_default": False}})
-    doc = {
-        "id": new_id(),
-        "org_id": oid,
-        **body.model_dump(),
-        "is_overnight": is_overnight,
-        "created_at": now_utc().isoformat(),
-    }
-    await db.shifts.insert_one(dict(doc))
-    await record_audit(oid, user["id"], "create_shift_template", "shift", doc["id"], after=doc)
-    return doc
+    from services.shift_service import create_shift
+    return await create_shift(org_id_of(user), user["id"], body.model_dump())
 
 
 @router.put("/shifts/templates/{shift_id}")
@@ -612,21 +757,28 @@ async def update_shift_template(
     body: ShiftTemplateIn,
     user: dict = Depends(require_roles("org_admin", "hr_admin")),
 ):
-    oid = org_id_of(user)
-    existing = await db.shifts.find_one({"id": shift_id, "org_id": oid}, NO_ID)
-    if not existing:
-        raise HTTPException(404, "Shift template not found")
-    if body.shift_start == body.shift_end:
-        raise HTTPException(400, "Shift start and shift end cannot be identical")
-    sh, sm = (int(x) for x in body.shift_start.split(":"))
-    eh, em = (int(x) for x in body.shift_end.split(":"))
-    is_overnight = (eh * 60 + em) < (sh * 60 + sm)
-    if body.is_default:
-        await db.shifts.update_many({"org_id": oid, "id": {"$ne": shift_id}}, {"$set": {"is_default": False}})
-    upd = {**body.model_dump(), "is_overnight": is_overnight, "updated_at": now_utc().isoformat()}
-    await db.shifts.update_one({"id": shift_id, "org_id": oid}, {"$set": upd})
-    await record_audit(oid, user["id"], "update_shift_template", "shift", shift_id, before=existing, after=upd)
-    return {**existing, **upd}
+    from services.shift_service import update_shift
+    return await update_shift(org_id_of(user), shift_id, user["id"], body.model_dump())
+
+
+@router.post("/shifts/templates/{shift_id}/duplicate")
+async def duplicate_shift_template(
+    shift_id: str,
+    body: Optional[ShiftDuplicateIn] = None,
+    user: dict = Depends(require_roles("org_admin", "hr_admin")),
+):
+    from services.shift_service import duplicate_shift
+    return await duplicate_shift(org_id_of(user), shift_id, user["id"], new_name=(body.name if body else None))
+
+
+@router.patch("/shifts/templates/{shift_id}/status")
+async def toggle_shift_template_status(
+    shift_id: str,
+    body: ShiftStatusIn,
+    user: dict = Depends(require_roles("org_admin", "hr_admin")),
+):
+    from services.shift_service import set_shift_status
+    return await set_shift_status(org_id_of(user), shift_id, body.active, user["id"])
 
 
 @router.delete("/shifts/templates/{shift_id}")
@@ -634,82 +786,188 @@ async def delete_shift_template(
     shift_id: str,
     user: dict = Depends(require_roles("org_admin", "hr_admin")),
 ):
-    oid = org_id_of(user)
-    res = await db.shifts.delete_one({"id": shift_id, "org_id": oid})
-    if res.deleted_count == 0:
-        raise HTTPException(404, "Shift template not found")
-    await record_audit(oid, user["id"], "delete_shift_template", "shift", shift_id)
-    return {"ok": True}
+    from services.shift_service import delete_shift_safe
+    return await delete_shift_safe(org_id_of(user), shift_id, user["id"])
+
+
+@router.get("/shifts/history")
+async def list_shift_history(
+    shift_id: Optional[str] = None,
+    limit: int = 100,
+    user: dict = Depends(require_roles("org_admin", "hr_admin", "principal")),
+):
+    from services.shift_service import get_shift_history
+    return await get_shift_history(org_id_of(user), shift_id=shift_id, limit=limit)
+
+
+@router.post("/shifts/preview-calculation")
+async def preview_shift_calculation_endpoint(
+    body: ShiftPreviewIn,
+    user: dict = Depends(require_roles("org_admin", "hr_admin", "principal")),
+):
+    from services.shift_service import preview_attendance_calculation
+    return await preview_attendance_calculation(
+        org_id_of(user),
+        target_date=body.date,
+        punch_in_hhmm=body.punch_in,
+        punch_out_hhmm=body.punch_out,
+        shift_id=body.shift_id,
+        shift_override=body.shift_override,
+        sessions_hhmm=body.sessions,
+    )
+
+
+@router.get("/shifts/summary")
+async def get_shift_summary_endpoint(
+    as_of_date: Optional[str] = None,
+    user: dict = Depends(require_roles("org_admin", "hr_admin", "principal")),
+):
+    from services.shift_service import get_shift_summary_dashboard
+    return await get_shift_summary_dashboard(org_id_of(user), as_of_date=as_of_date)
+
+
+@router.get("/shifts/employees")
+async def list_shift_employees_endpoint(
+    search: Optional[str] = None,
+    status: Literal["all", "assigned", "unassigned", "default_shift"] = "all",
+    department: Optional[str] = None,
+    designation: Optional[str] = None,
+    shift_id: Optional[str] = None,
+    page: int = 1,
+    page_size: int = 25,
+    as_of_date: Optional[str] = None,
+    user: dict = Depends(require_roles("org_admin", "hr_admin", "principal")),
+):
+    from services.shift_service import list_employees_shift_overview
+    return await list_employees_shift_overview(
+        org_id_of(user),
+        search=search,
+        status=status,
+        department=department,
+        designation=designation,
+        shift_id=shift_id,
+        page=page,
+        page_size=page_size,
+        as_of_date=as_of_date,
+    )
+
+
+@router.get("/shifts/my-today")
+async def get_my_today_shift(
+    target_date: Optional[str] = None,
+    user: dict = Depends(current_user),
+):
+    from services.shift_service import get_employee_today_shift
+    return await get_employee_today_shift(org_id_of(user), user, target_date=target_date)
 
 
 @router.get("/rosters")
-async def list_rosters(user: dict = Depends(require_roles("org_admin", "hr_admin", "hod", "principal"))):
+async def list_rosters(
+    scope: Optional[str] = None,
+    include_cancelled: bool = False,
+    limit: int = 500,
+    user: dict = Depends(require_roles("org_admin", "hr_admin", "hod", "principal")),
+):
     q = org_filter(user)
     if user.get("role") == "hod":
         q["department"] = user.get("department")
-    return await db.rosters.find(q, NO_ID).sort("effective_from", -1).to_list(300)
+    if scope:
+        q["scope"] = scope
+    if not include_cancelled:
+        q["status"] = {"$ne": "cancelled"}
+    return await db.rosters.find(q, NO_ID).sort("effective_from", -1).limit(max(1, min(limit, 1000))).to_list(max(1, min(limit, 1000)))
 
 
 @router.post("/rosters")
-async def assign_roster(
+async def assign_roster_endpoint(
     body: RosterAssignIn,
     user: dict = Depends(require_roles("org_admin", "hr_admin")),
 ):
-    oid = org_id_of(user)
-    shift = await db.shifts.find_one({"id": body.shift_id, "org_id": oid}, NO_ID)
-    if not shift:
-        raise HTTPException(404, "Shift template not found in your organisation")
-    if body.scope == "employee":
-        if not body.user_id:
-            raise HTTPException(400, "user_id is required for employee roster assignment")
-        emp = await db.users.find_one({"id": body.user_id, "org_id": oid}, NO_ID)
-        if not emp:
-            raise HTTPException(404, "Employee not found in your organisation")
-        dept = emp.get("department")
-    else:
-        if not body.department:
-            raise HTTPException(400, "department is required for department roster assignment")
-        dept = body.department
-    doc = {
-        "id": new_id(),
-        "org_id": oid,
-        "scope": body.scope,
-        "user_id": body.user_id if body.scope == "employee" else None,
-        "department": dept,
-        "shift_id": body.shift_id,
-        "shift_name": shift["name"],
-        "effective_from": body.effective_from,
-        "effective_to": body.effective_to,
-        "created_by": user["id"],
-        "created_at": now_utc().isoformat(),
-    }
-    await db.rosters.insert_one(dict(doc))
-    await record_audit(oid, user["id"], "assign_roster", "roster", doc["id"], after=doc)
-    return doc
+    from services.shift_service import assign_roster
+    return await assign_roster(
+        org_id_of(user),
+        user["id"],
+        scope=body.scope,
+        shift_id=body.shift_id,
+        effective_from=body.effective_from,
+        effective_to=body.effective_to,
+        user_id=body.user_id,
+        department_id=body.department_id,
+        department=body.department,
+        designation=body.designation,
+        auto_close_previous=body.auto_close_previous,
+        notes=body.notes,
+        notify_email=body.notify_email,
+    )
+
+
+@router.post("/rosters/bulk")
+async def assign_rosters_bulk_endpoint(
+    body: RosterBulkAssignIn,
+    user: dict = Depends(require_roles("org_admin", "hr_admin")),
+):
+    from services.shift_service import assign_rosters_bulk
+    return await assign_rosters_bulk(
+        org_id_of(user),
+        user["id"],
+        user_ids=body.user_ids,
+        shift_id=body.shift_id,
+        effective_from=body.effective_from,
+        effective_to=body.effective_to,
+        scope=body.scope,
+        auto_close_previous=body.auto_close_previous,
+        notes=body.notes,
+        notify_email=body.notify_email,
+    )
+
+
+@router.put("/rosters/{roster_id}")
+async def update_roster_endpoint(
+    roster_id: str,
+    body: RosterUpdateIn,
+    user: dict = Depends(require_roles("org_admin", "hr_admin")),
+):
+    from services.shift_service import update_roster
+    return await update_roster(
+        org_id_of(user),
+        roster_id,
+        user["id"],
+        shift_id=body.shift_id,
+        effective_from=body.effective_from,
+        effective_to=body.effective_to,
+        notes=body.notes,
+    )
+
+
+@router.delete("/rosters/{roster_id}")
+async def cancel_roster_endpoint(
+    roster_id: str,
+    user: dict = Depends(require_roles("org_admin", "hr_admin")),
+):
+    from services.shift_service import cancel_roster
+    return await cancel_roster(org_id_of(user), roster_id, user["id"])
 
 
 @router.get("/rosters/schedule")
 async def get_roster_schedule(
     period: Literal["weekly", "monthly"] = "weekly",
     start_date: Optional[str] = None,
+    user_id: Optional[str] = None,
     user: dict = Depends(current_user),
 ):
+    from services.shift_service import get_employee_schedule_batched
     oid = org_id_of(user)
-    start = date.fromisoformat(start_date) if start_date else date.today()
-    days = 7 if period == "weekly" else 30
-    schedule = []
-    for i in range(days):
-        d = (start + timedelta(days=i)).isoformat()
-        shift = await resolve_effective_shift(oid, user, d)
-        schedule.append({
-            "date": d,
-            "shift_id": shift.get("id"),
-            "shift_name": shift.get("name"),
-            "shift_start": shift.get("shift_start"),
-            "shift_end": shift.get("shift_end"),
-            "template_type": shift.get("template_type", "general"),
-        })
-    return {"period": period, "user_id": user["id"], "days": schedule}
+    target_user = user
+    if user_id and user_id != user["id"]:
+        if user.get("role") not in ("org_admin", "hr_admin", "hod", "principal"):
+            raise HTTPException(403, "Employees may only view their own shift schedule")
+        other = await db.users.find_one({"id": user_id, "org_id": oid}, NO_ID)
+        if not other:
+            raise HTTPException(404, "Employee not found in your organisation")
+        if user.get("role") == "hod" and other.get("department") != user.get("department"):
+            raise HTTPException(403, "HOD can only view schedules within their own department")
+        target_user = other
+    return await get_employee_schedule_batched(oid, target_user, period=period, start_date=start_date)
 
 
 # ========================================================================
@@ -976,6 +1234,28 @@ async def act_on_extended_request(
         raise HTTPException(403, "Self-approval is prohibited by organisation policy")
 
     new_status = "approved" if body.action == "approve" else "rejected"
+    created_override_id: Optional[str] = None
+    if new_status == "approved" and req.get("request_type") == "shift_change":
+        payload = req.get("payload") or {}
+        target_shift_id = payload.get("shift_id") or payload.get("requested_shift_id")
+        eff_from = payload.get("effective_from") or payload.get("date") or req.get("from_date")
+        eff_to = payload.get("effective_to") or payload.get("to_date") or req.get("to_date") or eff_from
+        if target_shift_id and eff_from:
+            from services.shift_service import assign_roster
+            override_doc = await assign_roster(
+                oid,
+                user["id"],
+                scope="override",
+                shift_id=str(target_shift_id),
+                effective_from=str(eff_from),
+                effective_to=str(eff_to) if eff_to else None,
+                user_id=req["user_id"],
+                auto_close_previous=True,
+                source_request_id=req_id,
+                notes=f"Approved shift_change request {req_id}",
+            )
+            created_override_id = override_doc["id"]
+
     await db.extended_requests.update_one(
         {"id": req_id, "org_id": oid},
         {
@@ -984,6 +1264,7 @@ async def act_on_extended_request(
                 "acted_by": user["id"],
                 "acted_at": now_utc().isoformat(),
                 "comment": body.comment or "",
+                **({"roster_override_id": created_override_id} if created_override_id else {}),
             }
         },
     )
@@ -994,9 +1275,9 @@ async def act_on_extended_request(
         "extended_request",
         req_id,
         before={"status": req["status"]},
-        after={"status": new_status, "comment": body.comment or ""},
+        after={"status": new_status, "comment": body.comment or "", "roster_override_id": created_override_id},
     )
-    return {"ok": True, "id": req_id, "status": new_status}
+    return {"ok": True, "id": req_id, "status": new_status, "roster_override_id": created_override_id}
 
 
 # ========================================================================

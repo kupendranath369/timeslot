@@ -29,7 +29,7 @@ import {
   TabHeader,
 } from "@/src/components/ui";
 import { fmtShort, leaveTypeLabel } from "@/src/format";
-import { useDashboard } from "@/src/hooks";
+import { QUERY_STALE } from "@/src/query-client";
 import { usesNativeTabs } from "@/src/navigation";
 import { font, serifFont, spacing, useTheme } from "@/src/theme";
 import { useToast } from "@/src/toast";
@@ -85,7 +85,6 @@ export default function Leaves() {
   const [filter, setFilter] = useState<Filter>("all");
   const [open, setOpen] = useState(false);
   const [sheetMode, setSheetMode] = useState<"full_day" | "short_leave">("full_day");
-  const dash = useDashboard();
   const canApprove =
     user?.role === "hod" ||
     user?.role === "manager" ||
@@ -94,18 +93,22 @@ export default function Leaves() {
     user?.role === "org_admin";
 
   const q = useQuery({
-    queryKey: ["leaves"],
+    queryKey: ["leaves", user?.id ?? null, user?.org_id ?? null],
     queryFn: () => api<any>("/leaves"),
+    enabled: !!user,
+    staleTime: QUERY_STALE.DASHBOARD,
   });
   const policiesQ = useQuery({
-    queryKey: ["hr-leave-policies"],
+    queryKey: ["hr-leave-policies", user?.org_id ?? null],
     queryFn: () => api<Record<string, { label?: string; enabled?: boolean; annual_allocation?: number }>>("/hr/leave-policies"),
     enabled: !!user,
+    staleTime: QUERY_STALE.STATIC_POLICY,
   });
   const pendingApprovalsQ = useQuery({
-    queryKey: ["workflow-pending-leaves", user?.role],
+    queryKey: ["workflow-pending-leaves", user?.id ?? null, user?.org_id ?? null, user?.role],
     queryFn: () => api<any[]>("/workflow/leaves/pending"),
     enabled: canApprove,
+    staleTime: QUERY_STALE.NOTIFICATIONS,
   });
 
   const decideLeave = useMutation({
@@ -163,7 +166,6 @@ export default function Leaves() {
       <TabHeader
         title="Leaves"
         subtitle="Balances & requests"
-        approvals={dash.data?.approvals_pending}
       />
       <ScrollView
         contentContainerStyle={{
@@ -180,7 +182,6 @@ export default function Leaves() {
             onRefresh={() => {
               q.refetch();
               if (canApprove) pendingApprovalsQ.refetch();
-              dash.refetch();
             }}
             tintColor={colors.brandSecondary}
           />

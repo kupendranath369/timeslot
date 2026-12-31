@@ -282,14 +282,21 @@ async def get_user_photo(uid: str, request: Request):
 
     photo_key = target.get("profile_photo_key")
     if photo_key:
+        import hashlib as _hl
+        etag = f'"{_hl.sha256(f"photo:{uid}:{photo_key}".encode()).hexdigest()[:24]}"'
+        cache_headers = {
+            "ETag": etag,
+            "Cache-Control": "private, max-age=300, must-revalidate",
+            "Vary": "Authorization",
+            "X-Content-Type-Options": "nosniff",
+        }
+        inm = (request.headers.get("if-none-match") or "").strip()
+        if inm and (inm == etag or inm == f"W/{etag}"):
+            return Response(status_code=304, headers=cache_headers)
         store = get_storage()
         data = await run_in_threadpool(store.get_bytes, photo_key)
         mime = target.get("profile_photo_mime") or "image/jpeg"
-        return Response(
-            content=data,
-            media_type=mime,
-            headers={"Cache-Control": "private, no-cache", "X-Content-Type-Options": "nosniff"},
-        )
+        return Response(content=data, media_type=mime, headers=cache_headers)
 
     # Read-only legacy local fallback for pre-migration avatars
     for ext, mime in (("jpg", "image/jpeg"), ("png", "image/png"), ("webp", "image/webp")):
@@ -315,11 +322,10 @@ async def get_my_profile(user: dict = Depends(current_user)):
     else:
         org = await db.organisations.find_one({"id": org_id_of(user)}, {"_id": 0, "id": 1, "name": 1, "category": 1, "timezone": 1})
         branch = await db.offices.find_one(org_filter(user, {"id": user.get("branch_id") or user.get("office_id")}), NO_ID)
-        shift = None
-        if user.get("shift_id"):
-            shift = await db.shifts.find_one(org_filter(user, {"id": user["shift_id"]}), NO_ID)
-        if not shift:
-            shift = await db.shifts.find_one(org_filter(user, {"is_default": True}), NO_ID)
+        from services.attendance_service import get_org_tz, resolve_effective_shift
+        tz = get_org_tz((org or {}).get("timezone"))
+        today_local = now_utc().astimezone(tz).date().isoformat()
+        shift = await resolve_effective_shift(org_id_of(user), user, today_local)
         docs = await db.employee_documents.find(org_filter(user, {"user_id": user["id"]}), NO_ID).sort("created_at", -1).to_list(100)
         pending_reqs = (
             await db.profile_change_requests.find(

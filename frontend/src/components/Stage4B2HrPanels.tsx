@@ -4,6 +4,7 @@ import { useState } from "react";
 import { Pressable, StyleSheet, Switch, View } from "react-native";
 
 import { api } from "@/src/api";
+import { TimePicker12h } from "@/src/components/TimePicker12h";
 import { Button, Card, Field, StatusBadge, T } from "@/src/components/ui";
 import { fmtTime } from "@/src/format";
 import { font, radius, spacing, useTheme } from "@/src/theme";
@@ -136,8 +137,8 @@ export function AttendancePoliciesPanel() {
 
         <T variant="h3" style={{ marginTop: 4 }}>Shift, Grace, Break &amp; Thresholds</T>
         <View style={styles.gridRow}>
-          <View style={styles.gridCol}><Field label="Shift Start (HH:MM)" value={String(p.shift_start ?? "09:30")} onChangeText={(v) => setDraft({ ...p, shift_start: v })} /></View>
-          <View style={styles.gridCol}><Field label="Shift End (HH:MM)" value={String(p.shift_end ?? "18:30")} onChangeText={(v) => setDraft({ ...p, shift_end: v })} /></View>
+          <View style={styles.gridCol}><TimePicker12h label="Shift Start" value={String(p.shift_start ?? "09:30")} onChange={(v) => setDraft({ ...p, shift_start: v })} /></View>
+          <View style={styles.gridCol}><TimePicker12h label="Shift End" value={String(p.shift_end ?? "18:30")} onChange={(v) => setDraft({ ...p, shift_end: v })} /></View>
           <View style={styles.gridCol}><Field label="Grace Period (min)" value={String(p.grace_minutes ?? 15)} onChangeText={(v) => setDraft({ ...p, grace_minutes: parseInt(v, 10) || 0 })} /></View>
           <View style={styles.gridCol}><Field label="Early Exit Grace (min)" value={String(p.early_departure_grace_min ?? 15)} onChangeText={(v) => setDraft({ ...p, early_departure_grace_min: parseInt(v, 10) || 0 })} /></View>
           <View style={styles.gridCol}><Field label="Full-Day Hours" value={String(p.min_working_hours ?? 8)} onChangeText={(v) => setDraft({ ...p, min_working_hours: parseFloat(v) || 8 })} /></View>

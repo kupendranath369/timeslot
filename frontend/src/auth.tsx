@@ -3,8 +3,9 @@ import * as WebBrowser from "expo-web-browser";
 import { createContext, ReactNode, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import { Platform } from "react-native";
 
-import { api, clearResourceTokenCache, setApiToken, setUnauthorizedHandler, TOKEN_KEY } from "@/src/api";
+import { api, clearResourceTokenCache, getApiToken, setApiToken, setUnauthorizedHandler, TOKEN_KEY } from "@/src/api";
 import { queryClient } from "@/src/query-client";
+import { connectivity } from "@/src/utils/connectivity";
 import { storage } from "@/src/utils/storage";
 
 WebBrowser.maybeCompleteAuthSession();
@@ -110,11 +111,25 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [authError, setAuthError] = useState("");
   const [googleBusy, setGoogleBusy] = useState(false);
 
+  const clearWebPendingPunchAttempts = () => {
+    if (Platform.OS !== "web" || typeof window === "undefined" || !window.sessionStorage) return;
+    try {
+      const toRemove: string[] = [];
+      for (let i = 0; i < window.sessionStorage.length; i++) {
+        const k = window.sessionStorage.key(i);
+        if (k && k.startsWith("clockin_pending_punch_attempt_")) toRemove.push(k);
+      }
+      for (const k of toRemove) window.sessionStorage.removeItem(k);
+    } catch {}
+  };
+
   const saveSession = useCallback(async (res: AuthResponse) => {
     clearResourceTokenCache();
+    clearWebPendingPunchAttempts();
+    await queryClient.cancelQueries();
+    queryClient.clear();
     setApiToken(res.access_token);
     await storage.secureSet(TOKEN_KEY, res.access_token);
-    queryClient.clear();
     setAuthError("");
     setUser(res.user);
     return res.user;
@@ -125,10 +140,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       await api("/auth/logout", { method: "POST" });
     } catch {}
     clearResourceTokenCache();
+    clearWebPendingPunchAttempts();
     setApiToken(null);
     await storage.secureRemove(TOKEN_KEY);
+    await queryClient.cancelQueries();
     queryClient.clear();
     setUser(null);
+    // On web, replace current history entry with a clean reload to /login so
+    // browser Back/Forward cannot expose any transient DOM or toast from the prior session.
+    if (Platform.OS === "web" && typeof window !== "undefined" && window.location.pathname !== "/login") {
+      window.location.replace("/login");
+    }
   }, []);
 
   const exchangeGoogleIdToken = useCallback(
@@ -200,12 +222,24 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }
       setReady(true);
     })();
-    if (Platform.OS === "web") return;
+    const unsubRecovery = connectivity.onRecovered(() => {
+      if (getApiToken()) {
+        api<User>("/auth/me")
+          .then((u) => setUser(u))
+          .catch(() => {});
+      }
+    });
+    if (Platform.OS === "web") {
+      return () => unsubRecovery();
+    }
     const sub = Linking.addEventListener("url", ({ url }) => {
       const id = extractSessionId(url);
       if (id) exchange(id);
     });
-    return () => sub.remove();
+    return () => {
+      unsubRecovery();
+      sub.remove();
+    };
   }, [logout, exchange]);
 
   const login = useCallback(

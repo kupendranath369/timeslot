@@ -69,22 +69,28 @@ async def switch_role(body: SwitchRoleIn, user: dict = Depends(current_user)):
 # ================================================================ Notifications
 
 
+def _notif_scope(user: dict) -> dict:
+    if user.get("role") == "super_admin" and not user.get("org_id"):
+        return {"org_id": None, "user_id": user["id"]}
+    return {"org_id": org_id_of(user), "user_id": user["id"]}
+
+
 @router.get("/notifications")
 async def list_notifications(limit: int = 40, user: dict = Depends(current_user)):
-    items = await db.notifications.find({"user_id": user["id"]}, NO_ID).sort("created_at", -1).to_list(min(limit, 100))
+    items = await db.notifications.find(_notif_scope(user), NO_ID).sort("created_at", -1).to_list(min(limit, 100))
     unread = sum(1 for x in items if not x.get("read"))
     return {"unread_count": unread, "items": items}
 
 
 @router.post("/notifications/{nid}/read")
 async def mark_notification_read(nid: str, user: dict = Depends(current_user)):
-    await db.notifications.update_one({"id": nid, "user_id": user["id"]}, {"$set": {"read": True}})
+    await db.notifications.update_one({"id": nid, **_notif_scope(user)}, {"$set": {"read": True}})
     return {"ok": True}
 
 
 @router.post("/notifications/read-all")
 async def mark_all_notifications_read(user: dict = Depends(current_user)):
-    await db.notifications.update_many({"user_id": user["id"], "read": False}, {"$set": {"read": True}})
+    await db.notifications.update_many({**_notif_scope(user), "read": False}, {"$set": {"read": True}})
     return {"ok": True}
 
 
@@ -224,14 +230,10 @@ async def submit_workflow_leave(body: WorkflowLeaveIn, user: dict = Depends(curr
         if diff_min < min_short_min or diff_min > max_short_min:
             max_hrs_lbl = f"{max_short_min // 60} hours" if max_short_min % 60 == 0 else f"{max_short_min} minutes"
             raise HTTPException(400, f"Short leave duration must be between {min_short_min} minutes and {max_hrs_lbl}")
-        # Validate against assigned shift / org working hours (for standard daytime shifts)
-        org_shift = None
-        if user.get("shift_id"):
-            org_shift = await db.shifts.find_one({"org_id": oid, "id": user.get("shift_id")}, NO_ID)
-        if not org_shift:
-            org_shift = await db.shifts.find_one({"org_id": oid, "is_default": True}, NO_ID)
-        if not org_shift:
-            org_shift = await db.settings.find_one({"org_id": oid}, NO_ID)
+        # Validate against resolved 5-tier assigned shift / org working hours (including Saturday shorter hours)
+        from services.attendance_service import merge_shift_policy, resolve_effective_shift
+        raw_shift = await resolve_effective_shift(oid, user, body.from_date)
+        _, org_shift = merge_shift_policy(org_pol or {}, raw_shift, date.fromisoformat(body.from_date))
         shift_start_s = str((org_shift or {}).get("shift_start") or "")
         shift_end_s = str((org_shift or {}).get("shift_end") or "")
         if len(shift_start_s) == 5 and len(shift_end_s) == 5 and ":" in shift_start_s and ":" in shift_end_s:
@@ -911,7 +913,7 @@ async def principal_dashboard(user: dict = Depends(require_roles("principal", "o
         {"$sort": {"late_count": -1}},
         {"$limit": 10},
     ]).to_list(10)
-    u_map = {u["id"]: u for u in await db.users.find({"id": {"$in": [x["_id"] for x in late_raw]}}, {"_id": 0, "id": 1, "name": 1, "department": 1, "designation": 1}).to_list(20)}
+    u_map = {u["id"]: u for u in await db.users.find({"org_id": oid, "id": {"$in": [x["_id"] for x in late_raw]}}, {"_id": 0, "id": 1, "name": 1, "department": 1, "designation": 1}).to_list(20)}
     late_leaders = [{"user_id": x["_id"], "late_count": x["late_count"], **u_map.get(x["_id"], {})} for x in late_raw]
 
     pending_principal = await db.leaves.count_documents({"org_id": oid, "status": "pending_principal"})

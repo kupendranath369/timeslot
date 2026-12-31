@@ -289,7 +289,7 @@ class Stage5D6FOrgBrandingTests(unittest.TestCase):
             logo_resp = await super_admin.get_organisation_logo(self.org_a, req_rt)
             self.assertEqual(logo_resp.body, PNG_LOGO_A_V1)
             self.assertEqual(logo_resp.media_type, "image/png")
-            self.assertEqual(logo_resp.headers.get("Cache-Control"), "private, max-age=300")
+            self.assertEqual(logo_resp.headers.get("Cache-Control"), "private, max-age=300, must-revalidate")
             self.assertEqual(logo_resp.headers.get("X-Content-Type-Options"), "nosniff")
 
             # Org A employee can also fetch logo with Bearer token

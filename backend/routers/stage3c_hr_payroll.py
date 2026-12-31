@@ -21,7 +21,7 @@ from core import (
     NO_ID,
     current_user,
     db,
-    hash_pw,
+    hash_pw_async,
     new_id,
     now_utc,
     org_filter,
@@ -101,7 +101,7 @@ async def onboard_employee(
         "name": body.name.strip(),
         "email": email_l,
         "employee_code": code_u,
-        "password_hash": hash_pw(body.password),
+        "password_hash": await hash_pw_async(body.password),
         "token_version": 0,
         "department": body.department.strip(),
         "designation": body.designation.strip(),
@@ -354,17 +354,35 @@ async def apply_leave_v2(body: LeaveApplyV2In, user: dict = Depends(current_user
     if overlap:
         raise HTTPException(409, f"Overlapping leave request already exists ({overlap['from_date']} to {overlap['to_date']})")
 
-    # Count working days excluding org holidays & weekly offs
-    hol_docs = await db.holidays.find({"org_id": oid, "date": {"$gte": body.from_date, "$lte": body.to_date}}, {"_id": 0, "date": 1}).to_list(100)
-    hol_set = {h["date"] for h in hol_docs}
+    # Count working days using the resolved institutional & shift working calendar + campus-aware holidays
+    from services.attendance_service import (
+        get_org_attendance_bundle,
+        is_weekly_off_date,
+        merge_shift_policy,
+        resolve_effective_shift,
+    )
+    _, _, _, org_pol = await get_org_attendance_bundle(oid, user.get("office_id"), org_doc=org)
+    hol_docs = await db.holidays.find({"org_id": oid, "date": {"$gte": body.from_date, "$lte": body.to_date}}, NO_ID).to_list(200)
+    user_office_id = user.get("office_id")
+    hol_set: set[str] = set()
+    for h in hol_docs:
+        h_oids = h.get("office_ids") or []
+        h_off = h.get("office_id")
+        if (not h_oids and not h_off) or (user_office_id and (user_office_id in h_oids or user_office_id == h_off)):
+            hol_set.add(h["date"])
+
     if body.half_day:
         days = 0.5
     else:
         days = 0.0
         cur = d1
         while cur <= d2:
-            if cur.weekday() < 5 and cur.isoformat() not in hol_set:
-                days += 1.0
+            d_str = cur.isoformat()
+            if d_str not in hol_set:
+                eff_shift = await resolve_effective_shift(oid, user, d_str)
+                eff_pol, _ = merge_shift_policy(org_pol, eff_shift, cur)
+                if not is_weekly_off_date(cur, eff_pol):
+                    days += 1.0
             cur += timedelta(days=1)
         if days <= 0:
             raise HTTPException(400, "Selected range contains no working days")
@@ -646,15 +664,19 @@ async def _build_payroll_preview_rows(oid: str, body: PayrollRunIn) -> tuple[dic
     emps = await db.users.find({"org_id": oid, "active": True, "role": {"$ne": "super_admin"}}, NO_ID).to_list(2000)
     structs = {s["user_id"]: s for s in await db.salary_structures.find({"org_id": oid}, NO_ID).to_list(2000)}
 
-    # Aggregate attendance overtime, unresolved missed checkouts (warning only — never auto-deducts!), & LOP leaves
+    # Aggregate attendance overtime, unresolved missed checkouts & HR-review-pending hours
+    # (warning only — NEVER auto-deducts salary or alters standard_monthly_days=30 / standard_daily_hours=8!)
     att_rows = await db.attendance.find({"org_id": oid, "date": {"$regex": f"^{body.month}"}}, NO_ID).to_list(20000)
     ot_by_u: dict[str, Decimal] = {}
     missed_dates_by_u: dict[str, list[str]] = {}
+    hr_review_dates_by_u: dict[str, list[str]] = {}
     for a in att_rows:
         uid = a["user_id"]
         ot_by_u[uid] = ot_by_u.get(uid, Decimal("0.00")) + D(a.get("overtime_hours", 0))
         if a.get("missed_checkout") is True and not a.get("punch_out") and a.get("verification_status") != "verified":
             missed_dates_by_u.setdefault(uid, []).append(str(a.get("date") or ""))
+        if a.get("hr_review_required") is True and a.get("verification_status") != "verified":
+            hr_review_dates_by_u.setdefault(uid, []).append(str(a.get("date") or ""))
 
     lwp_rows = await db.leaves.find(
         {"org_id": oid, "status": "approved", "leave_type": "lwp", "from_date": {"$regex": f"^{body.month}"}},
@@ -687,6 +709,7 @@ async def _build_payroll_preview_rows(oid: str, body: PayrollRunIn) -> tuple[dic
             incentives=body.incentives.get(uid, "0.00"),
         )
         unresolved_dates = sorted(set(d for d in missed_dates_by_u.get(uid, []) if d))
+        hr_review_dates = sorted(set(d for d in hr_review_dates_by_u.get(uid, []) if d))
         slips.append({
             "user_id": uid,
             "employee_name": emp.get("name"),
@@ -696,7 +719,9 @@ async def _build_payroll_preview_rows(oid: str, body: PayrollRunIn) -> tuple[dic
             "month": body.month,
             "unresolved_missed_checkouts_count": len(unresolved_dates),
             "unresolved_missed_checkout_dates": unresolved_dates,
-            "needs_hr_review": len(unresolved_dates) > 0,
+            "hr_review_pending_count": len(hr_review_dates),
+            "hr_review_pending_dates": hr_review_dates,
+            "needs_hr_review": len(unresolved_dates) > 0 or len(hr_review_dates) > 0,
             **calc,
         })
     return statutory, slips
@@ -709,7 +734,9 @@ async def preview_payroll_run(body: PayrollRunIn, user: dict = Depends(require_r
     total_gross = money(sum((D(s["gross_earnings"]) for s in slips), Decimal("0.00")))
     total_net = money(sum((D(s["net_pay_str"]) for s in slips), Decimal("0.00")))
     unresolved_total = sum(int(s.get("unresolved_missed_checkouts_count", 0)) for s in slips)
+    hr_review_hours_total = sum(int(s.get("hr_review_pending_count", 0)) for s in slips)
     affected_emps = sum(1 for s in slips if s.get("needs_hr_review"))
+    total_review_items = unresolved_total + hr_review_hours_total
     return {
         "month": body.month,
         "employee_count": len(slips),
@@ -717,11 +744,14 @@ async def preview_payroll_run(body: PayrollRunIn, user: dict = Depends(require_r
         "total_net": str(total_net),
         "compliance_notice": statutory.get("compliance_notice"),
         "unresolved_missed_checkouts_total": unresolved_total,
+        "hr_review_pending_attendance_total": hr_review_hours_total,
         "employees_with_unresolved_missed_checkouts": affected_emps,
-        "hr_review_required": unresolved_total > 0,
+        "hr_review_required": total_review_items > 0,
         "hr_review_warning": (
-            f"{unresolved_total} unresolved missed checkout(s) across {affected_emps} employee(s) require HR review before publishing payroll."
-            if unresolved_total > 0
+            f"{total_review_items} HR-review-pending attendance record(s) "
+            f"({unresolved_total} missed checkout, {hr_review_hours_total} short/insufficient hours) "
+            f"across {affected_emps} employee(s) require HR review before publishing payroll."
+            if total_review_items > 0
             else None
         ),
         "slips": slips,
@@ -794,6 +824,8 @@ async def approve_payroll_run(run_id: str, user: dict = Depends(require_roles("o
 async def publish_payroll_run(
     run_id: str,
     demo_mode: bool = Query(default=False),
+    acknowledge_hr_review: bool = Query(default=False),
+    acknowledge_reason: Optional[str] = Query(default=None, max_length=300),
     user: dict = Depends(require_roles("org_admin", "hr_admin")),
 ):
     oid = org_id_of(user)
@@ -802,6 +834,32 @@ async def publish_payroll_run(
         raise HTTPException(404, "Payroll run not found")
     if run.get("status") not in ("approved", "published"):
         raise HTTPException(400, "Payroll run must be approved before publication")
+    # Stage 5F.2E.3B + 3C + 3D.1: Always count HR-review-pending attendance (both short/insufficient hours
+    # AND unresolved missed checkouts) for strict gate, override reason & audit trail before finalization.
+    pending_hr_cnt = await db.attendance.count_documents(
+        {
+            "org_id": oid,
+            "date": {"$regex": f"^{run['month']}"},
+            "verification_status": {"$ne": "verified"},
+            "$or": [
+                {"hr_review_required": True},
+                {"missed_checkout": True, "punch_out": None},
+            ],
+        }
+    )
+    clean_ack_reason = (acknowledge_reason or "").strip() or None
+    if pending_hr_cnt > 0:
+        if not acknowledge_hr_review:
+            raise HTTPException(
+                409,
+                f"{pending_hr_cnt} HR-review-pending attendance record(s) exist for {run['month']}. "
+                "Resolve them or pass acknowledge_hr_review=true with acknowledge_reason to finalize payroll.",
+            )
+        if not clean_ack_reason or len(clean_ack_reason) < 3:
+            raise HTTPException(
+                400,
+                "An explicit acknowledge_reason (at least 3 characters) is required when publishing payroll with HR-review-pending attendance.",
+            )
     # Part D: Enforce versioned statutory validation gate & restrict demonstration payroll to isolated test/demo orgs
     org = await db.organisations.find_one({"id": oid}, NO_ID) or {}
     stat_cfg = org.get("payroll_statutory_config") or {}
@@ -821,6 +879,8 @@ async def publish_payroll_run(
                 400,
                 "Real payroll publication is blocked until the current statutory payroll configuration version is professionally reviewed and validated.",
             )
+    pub_ts = now_utc().isoformat()
+    ack_applied = bool(acknowledge_hr_review and pending_hr_cnt > 0)
     await db.payroll_runs.update_one(
         {"id": run_id, "org_id": oid},
         {
@@ -833,7 +893,12 @@ async def publish_payroll_run(
                 "validated_config_version": stat_cfg.get("validated_config_version") if not demo_mode else None,
                 "validated_config_version_hash": stat_cfg.get("validated_config_version_hash") if not demo_mode else None,
                 "published_by": user["id"],
-                "published_at": now_utc().isoformat(),
+                "published_at": pub_ts,
+                "hr_review_acknowledged": ack_applied,
+                "hr_review_acknowledged_by": user["id"] if ack_applied else None,
+                "hr_review_acknowledged_at": pub_ts if ack_applied else None,
+                "hr_review_acknowledged_count": pending_hr_cnt if ack_applied else 0,
+                "hr_review_acknowledge_reason": clean_ack_reason if ack_applied else None,
             }
         },
     )
@@ -841,7 +906,20 @@ async def publish_payroll_run(
         {"org_id": oid, "run_id": run_id},
         {"$set": {"published": True, "status": "published", "demo_mode": demo_mode, "is_demonstration": demo_mode}},
     )
-    await record_audit(oid, user["id"], "payroll_publish", "payroll_run", run_id, meta={"demo_mode": demo_mode})
+    await record_audit(
+        oid,
+        user["id"],
+        "payroll_publish",
+        "payroll_run",
+        run_id,
+        meta={
+            "demo_mode": demo_mode,
+            "acknowledge_hr_review": ack_applied,
+            "pending_hr_review_count": pending_hr_cnt,
+            "acknowledge_reason": clean_ack_reason if ack_applied else None,
+            "acknowledged_at": pub_ts if ack_applied else None,
+        },
+    )
     return {"ok": True, "id": run_id, "status": "published", "demo_mode": demo_mode, "is_demonstration": demo_mode}
 
 

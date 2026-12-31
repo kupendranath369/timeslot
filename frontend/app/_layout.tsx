@@ -7,8 +7,9 @@ import { LogBox, StyleSheet } from "react-native";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { KeyboardProvider } from "react-native-keyboard-controller";
 
-import { AuthProvider } from "@/src/auth";
+import { AuthProvider, useAuth } from "@/src/auth";
 import { ErrorBoundary } from "@/src/components/error-boundary";
+import { OfflineBanner } from "@/src/components/OfflineBanner";
 import { queryClient } from "@/src/query-client";
 import { ColorScheme, setColorScheme, THEME_KEY, useTheme } from "@/src/theme";
 import { ToastProvider } from "@/src/toast";
@@ -24,10 +25,13 @@ LogBox.ignoreAllLogs(true);
 
 function AppStack() {
   const { colors, scheme } = useTheme();
+  const { user } = useAuth();
   return (
     <>
       <StatusBar style={scheme === "dark" ? "light" : "dark"} />
+      <OfflineBanner />
       <Stack
+        key={user?.id ?? "guest"}
         screenOptions={{
           headerShown: false,
           contentStyle: { backgroundColor: colors.surface },
