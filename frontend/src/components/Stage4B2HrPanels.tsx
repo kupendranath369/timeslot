@@ -37,10 +37,14 @@ export function AttendancePoliciesPanel() {
   const saveMut = useMutation({
     mutationFn: () => api("/org-admin/attendance-policy", { method: "PUT", body: draft || polQ.data || {} }),
     onSuccess: (res: any) => {
+      if (res?.attendance_policy) {
+        qc.setQueryData(["org-att-policy"], res.attendance_policy);
+        setDraft({ ...res.attendance_policy });
+      }
       qc.invalidateQueries({ queryKey: ["org-att-policy"] });
+      qc.invalidateQueries({ queryKey: ["org-policy-history"] });
       qc.invalidateQueries({ queryKey: ["org-att-policy-history"] });
       qc.invalidateQueries({ queryKey: ["org-admin-org"] });
-      if (res?.attendance_policy) setDraft({ ...res.attendance_policy });
       toast("Attendance policy saved & versioned");
     },
     onError: (e: any) => toast(e.message ?? "Failed to save policy", "error"),

@@ -85,16 +85,22 @@ export function OvertimeApprovalsPanel({ policy }: { policy?: Record<string, any
       if (legacyMode.trim() && ["disabled", "approved_only", "auto"].includes(legacyMode.trim())) {
         payload.legacy_overtime_payout_mode = legacyMode.trim();
       }
-      return api("/org-admin/attendance-policy", {
+      return api<any>("/org-admin/attendance-policy", {
         method: "PUT",
         body: payload,
       });
     },
-    onSuccess: () => {
+    onSuccess: (res: any) => {
+      if (res?.attendance_policy) {
+        qc.setQueryData(["org-att-policy"], res.attendance_policy);
+      }
       discardPolicyChanges();
-      qc.invalidateQueries({ queryKey: ["org-attendance-policy"] });
+      qc.invalidateQueries({ queryKey: ["org-att-policy"] });
       qc.invalidateQueries({ queryKey: ["org-policy-history"] });
+      qc.invalidateQueries({ queryKey: ["org-att-policy-history"] });
       qc.invalidateQueries({ queryKey: ["overtime-approvals"] });
+      qc.invalidateQueries({ queryKey: ["org-att-config"] });
+      qc.invalidateQueries({ queryKey: ["org-admin-org"] });
       toast("Overtime & non-working-day policy saved");
     },
     onError: (e: any) => toast(e?.message || "Failed to save policy", "error"),

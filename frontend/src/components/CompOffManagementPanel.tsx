@@ -86,7 +86,7 @@ export function CompOffManagementPanel({ policy }: { policy?: Record<string, any
       if (!Number.isFinite(exp) || exp < 7 || exp > 365) {
         throw new Error("Comp-Off expiry days must be between 7 and 365.");
       }
-      return api("/org-admin/attendance-policy", {
+      return api<any>("/org-admin/attendance-policy", {
         method: "PUT",
         body: {
           comp_off_enabled: compOffEnabled,
@@ -99,11 +99,18 @@ export function CompOffManagementPanel({ policy }: { policy?: Record<string, any
         },
       });
     },
-    onSuccess: () => {
+    onSuccess: (res: any) => {
+      if (res?.attendance_policy) {
+        qc.setQueryData(["org-att-policy"], res.attendance_policy);
+      }
       discardPolicyChanges();
-      qc.invalidateQueries({ queryKey: ["org-attendance-policy"] });
+      qc.invalidateQueries({ queryKey: ["org-att-policy"] });
       qc.invalidateQueries({ queryKey: ["org-policy-history"] });
+      qc.invalidateQueries({ queryKey: ["org-att-policy-history"] });
       qc.invalidateQueries({ queryKey: ["comp-off-dashboard"] });
+      qc.invalidateQueries({ queryKey: ["comp-off-my-summary"] });
+      qc.invalidateQueries({ queryKey: ["org-att-config"] });
+      qc.invalidateQueries({ queryKey: ["org-admin-org"] });
       toast("Compensatory Leave policy saved");
     },
     onError: (e: any) => toast(e?.message || "Failed to save Comp-Off policy", "error"),

@@ -49,24 +49,34 @@ export function AttendancePoliciesCard({ policy }: { policy?: AttendancePolicyDa
 
   const saveMut = useMutation({
     mutationFn: (payload: Record<string, any>) =>
-      api("/org-admin/attendance-policy", { method: "PUT", body: payload }),
-    onSuccess: () => {
+      api<any>("/org-admin/attendance-policy", { method: "PUT", body: payload }),
+    onSuccess: (res: any) => {
+      if (res?.attendance_policy) {
+        qc.setQueryData(["org-att-policy"], res.attendance_policy);
+      }
       setDraft({});
       setValidationError(null);
       qc.invalidateQueries({ queryKey: ["org-att-policy"] });
       qc.invalidateQueries({ queryKey: ["org-att-config"] });
+      qc.invalidateQueries({ queryKey: ["org-policy-history"] });
+      qc.invalidateQueries({ queryKey: ["org-att-policy-history"] });
       toast("Attendance policies saved");
     },
     onError: (e: any) => toast(e?.message ?? "Failed to save attendance policies", "error"),
   });
 
   const restoreMut = useMutation({
-    mutationFn: () => api("/org-admin/attendance-policy/restore-gps-defaults", { method: "POST" }),
-    onSuccess: () => {
+    mutationFn: () => api<any>("/org-admin/attendance-policy/restore-gps-defaults", { method: "POST" }),
+    onSuccess: (res: any) => {
+      if (res?.attendance_policy) {
+        qc.setQueryData(["org-att-policy"], res.attendance_policy);
+      }
       setDraft({});
       setValidationError(null);
       qc.invalidateQueries({ queryKey: ["org-att-policy"] });
       qc.invalidateQueries({ queryKey: ["org-att-config"] });
+      qc.invalidateQueries({ queryKey: ["org-policy-history"] });
+      qc.invalidateQueries({ queryKey: ["org-att-policy-history"] });
       toast("Attendance policies restored to defaults");
     },
     onError: (e: any) => toast(e?.message ?? "Failed to restore defaults", "error"),
