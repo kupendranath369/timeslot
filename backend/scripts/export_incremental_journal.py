@@ -404,10 +404,21 @@ def export_journal(
             continue
         seen_tomb_keys.add(dedup_k)
         deletion_docs.append(tomb)
+
+    ot_appr_docs = list(mdb.overtime_approvals.find(_window("decided_at"), {"_id": 0}))
+    co_cred_docs = list(mdb.comp_off_credits.find({"$or": [_window("updated_at"), _window("created_at")]}, {"_id": 0}))
+    co_tx_docs = list(mdb.comp_off_transactions.find(_window("created_at"), {"_id": 0}))
+    pr_docs = list(
+        mdb.payroll_runs.find(
+            {"$or": [_window("stale_marked_at"), _window("regenerated_at"), _window("published_at"), _window("created_at")]},
+            {"_id": 0},
+        )
+    )
+    leave_docs = list(mdb.leaves.find({"$or": [_window("updated_at"), _window("created_at")]}, {"_id": 0}))
     client.close()
 
     payload = {
-        "schema_version": 2,
+        "schema_version": 3,
         "exported_at": effective_until,
         "since": since_iso,
         "until": effective_until,
@@ -416,6 +427,11 @@ def export_journal(
             "regularizations": regularization_docs,
             "audit_logs": audit_docs,
             "punch_requests": punch_req_docs,
+            "overtime_approvals": ot_appr_docs,
+            "comp_off_credits": co_cred_docs,
+            "comp_off_transactions": co_tx_docs,
+            "payroll_runs": pr_docs,
+            "leaves": leave_docs,
         },
         "deletions": deletion_docs,
     }
@@ -439,6 +455,11 @@ def export_journal(
             "regularizations": len(regularization_docs),
             "audit_logs": len(audit_docs),
             "punch_requests": len(punch_req_docs),
+            "overtime_approvals": len(ot_appr_docs),
+            "comp_off_credits": len(co_cred_docs),
+            "comp_off_transactions": len(co_tx_docs),
+            "payroll_runs": len(pr_docs),
+            "leaves": len(leave_docs),
             "deletions": len(deletion_docs),
         },
     }
@@ -699,6 +720,40 @@ def replay_journal(
                 upsert=True,
             )
             applied["punch_requests_upserted"] += 1
+
+    # Stage 5F.2E.10C: Idempotent replay of overtime approvals, Comp-Off ledger/transactions, payroll runs & leaves
+    for doc in payload.get("upserts", {}).get("overtime_approvals", []):
+        if doc.get("id"):
+            mdb.overtime_approvals.update_one({"id": doc["id"]}, {"$setOnInsert": doc}, upsert=True)
+            applied["overtime_approvals_upserted"] = applied.get("overtime_approvals_upserted", 0) + 1
+
+    for doc in payload.get("upserts", {}).get("comp_off_credits", []):
+        if doc.get("id"):
+            existing_c = mdb.comp_off_credits.find_one({"id": doc["id"]}, {"_id": 0})
+            if not existing_c or str(doc.get("updated_at") or "") >= str(existing_c.get("updated_at") or ""):
+                mdb.comp_off_credits.replace_one({"id": doc["id"]}, doc, upsert=True)
+                applied["comp_off_credits_upserted"] = applied.get("comp_off_credits_upserted", 0) + 1
+
+    for doc in payload.get("upserts", {}).get("comp_off_transactions", []):
+        if doc.get("id"):
+            mdb.comp_off_transactions.update_one({"id": doc["id"]}, {"$setOnInsert": doc}, upsert=True)
+            applied["comp_off_transactions_upserted"] = applied.get("comp_off_transactions_upserted", 0) + 1
+
+    for doc in payload.get("upserts", {}).get("payroll_runs", []):
+        if doc.get("id"):
+            existing_pr = mdb.payroll_runs.find_one({"id": doc["id"]}, {"_id": 0})
+            # Never overwrite a locked/published payroll run with an older draft
+            if existing_pr and (existing_pr.get("locked") or existing_pr.get("published")) and not (doc.get("locked") or doc.get("published")):
+                continue
+            mdb.payroll_runs.replace_one({"id": doc["id"]}, doc, upsert=True)
+            applied["payroll_runs_upserted"] = applied.get("payroll_runs_upserted", 0) + 1
+
+    for doc in payload.get("upserts", {}).get("leaves", []):
+        if doc.get("id"):
+            existing_lv = mdb.leaves.find_one({"id": doc["id"]}, {"_id": 0})
+            if not existing_lv or str(doc.get("updated_at") or doc.get("created_at") or "") >= str(existing_lv.get("updated_at") or existing_lv.get("created_at") or ""):
+                mdb.leaves.replace_one({"id": doc["id"]}, doc, upsert=True)
+                applied["leaves_upserted"] = applied.get("leaves_upserted", 0) + 1
 
     # 3. Apply deletion tombstones while protecting newer recreated records (org-scoped when org_id present)
     for tomb in payload.get("deletions", []):

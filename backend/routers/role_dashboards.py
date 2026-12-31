@@ -473,10 +473,14 @@ async def decide_workflow_leave(
                     "comment": body.remarks.strip(),
                     "decided_by": user["id"],
                     "decided_at": now_iso,
+                    "updated_at": now_iso,
                 },
                 "$push": {"approval_history": hist_entry},
             },
         )
+        if item.get("leave_type") == "comp_off":
+            from services.comp_off_service import release_comp_off_for_leave
+            await release_comp_off_for_leave(oid, item)
         await create_notification(
             oid,
             item["user_id"],
@@ -542,6 +546,10 @@ async def decide_workflow_leave(
     )
     if res.matched_count == 0:
         raise HTTPException(409, "Leave request already finalized")
+
+    if item.get("leave_type") == "comp_off":
+        from services.comp_off_service import consume_comp_off_for_leave
+        await consume_comp_off_for_leave(oid, item)
 
     emp = await db.users.find_one({"id": item["user_id"], "org_id": oid}, NO_ID)
     bucket = _balance_bucket(str(item.get("leave_type") or ""))

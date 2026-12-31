@@ -110,6 +110,12 @@ export default function Leaves() {
     enabled: canApprove,
     staleTime: QUERY_STALE.NOTIFICATIONS,
   });
+  const compOffQ = useQuery({
+    queryKey: ["comp-off-my-summary", user?.id ?? null, user?.org_id ?? null],
+    queryFn: () => api<any>("/comp-off/my-summary"),
+    enabled: !!user,
+    staleTime: QUERY_STALE.DASHBOARD,
+  });
 
   const decideLeave = useMutation({
     mutationFn: ({ id, action }: { id: string; action: "approve" | "reject" }) =>
@@ -122,6 +128,7 @@ export default function Leaves() {
       qc.invalidateQueries({ queryKey: ["wf-leaves-pending"] });
       qc.invalidateQueries({ queryKey: ["approvals"] });
       qc.invalidateQueries({ queryKey: ["leaves"] });
+      qc.invalidateQueries({ queryKey: ["comp-off-my-summary"] });
       qc.invalidateQueries({ queryKey: ["dashboard"] });
       qc.invalidateQueries({ queryKey: ["hod-dash"] });
       qc.invalidateQueries({ queryKey: ["hr-dash"] });
@@ -143,7 +150,11 @@ export default function Leaves() {
         : String(l.status ?? "").toLowerCase() === filter,
   );
   const bal: Record<string, number> = q.data?.balance ?? {};
-  const availableBal: Record<string, number> = q.data?.available_balance ?? bal;
+  const compOffSummary = compOffQ.data;
+  const availableBal: Record<string, number> = {
+    ...(q.data?.available_balance ?? bal),
+    ...(typeof compOffSummary?.available_days === "number" ? { comp_off: compOffSummary.available_days } : {}),
+  };
   const policies = policiesQ.data ?? {};
 
   // Build balance cards from actual balance keys (always include casual, sick, earned plus any extra institution categories with numeric balances)
@@ -178,9 +189,10 @@ export default function Leaves() {
         }}
         refreshControl={
           <RefreshControl
-            refreshing={q.isRefetching || pendingApprovalsQ.isRefetching}
+            refreshing={q.isRefetching || pendingApprovalsQ.isRefetching || compOffQ.isRefetching}
             onRefresh={() => {
               q.refetch();
+              compOffQ.refetch();
               if (canApprove) pendingApprovalsQ.refetch();
             }}
             tintColor={colors.brandSecondary}
@@ -312,6 +324,105 @@ export default function Leaves() {
                 })}
               </View>
             </View>
+
+            {/* COMP-OFF BALANCE, EXPIRY & HISTORY */}
+            {compOffSummary &&
+              (compOffSummary.comp_off_enabled ||
+                (compOffSummary.available_days ?? 0) > 0 ||
+                (compOffSummary.pending_approval_count ?? 0) > 0 ||
+                (compOffSummary.credits ?? []).length > 0) && (
+                <Card
+                  style={{ gap: spacing.sm, borderRadius: 16, backgroundColor: "#FFFFFF" }}
+                  testID="employee-comp-off-section"
+                >
+                  <View style={styles.between}>
+                    <Text style={[styles.sectionTitle, { color: colors.onSurface, fontSize: 18 }]}>
+                      Compensatory Off (Comp-Off)
+                    </Text>
+                    <Text style={{ fontFamily: serifFont, fontSize: 13, color: "#1D4ED8", fontWeight: "700" }}>
+                      {compOffSummary.available_days ?? 0}d available
+                    </Text>
+                  </View>
+
+                  {(compOffSummary.expiring_soon_days ?? 0) > 0 && (
+                    <View
+                      testID="comp-off-expiry-warning"
+                      style={{
+                        backgroundColor: "#FEF3C7",
+                        borderRadius: 12,
+                        padding: 10,
+                        borderWidth: 1,
+                        borderColor: "#F59E0B",
+                      }}
+                    >
+                      <Text style={{ fontFamily: serifFont, fontSize: 13, fontWeight: "700", color: "#92400E" }}>
+                        Expiring Soon: {compOffSummary.expiring_soon_days} day(s) will expire within 7 days.
+                      </Text>
+                    </View>
+                  )}
+
+                  <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+                    {[
+                      { label: "Available", val: `${compOffSummary.available_days ?? 0}d`, bg: "#EAF5FF", fg: "#1D4ED8" },
+                      { label: "Pending HR", val: `${compOffSummary.pending_approval_count ?? 0}`, bg: "#FEF3C7", fg: "#92400E" },
+                      { label: "Reserved", val: `${compOffSummary.reserved_days ?? 0}d`, bg: "#DDF8F5", fg: "#0F766E" },
+                      { label: "Used", val: `${compOffSummary.used_days ?? 0}d`, bg: "#EDE9FE", fg: "#5B21B6" },
+                      { label: "Expired", val: `${compOffSummary.expired_days ?? 0}d`, bg: "#F1F5F9", fg: "#475569" },
+                    ].map((m) => (
+                      <View
+                        key={m.label}
+                        style={{
+                          flexGrow: 1,
+                          minWidth: 74,
+                          backgroundColor: m.bg,
+                          borderRadius: 12,
+                          paddingVertical: 8,
+                          paddingHorizontal: 10,
+                          alignItems: "center",
+                        }}
+                      >
+                        <Text style={{ fontFamily: serifFont, fontSize: 17, fontWeight: "700", color: m.fg }}>{m.val}</Text>
+                        <Text style={{ fontFamily: serifFont, fontSize: 11, color: m.fg }}>{m.label}</Text>
+                      </View>
+                    ))}
+                  </View>
+
+                  {(compOffSummary.credits ?? []).slice(0, 4).map((c: any) => (
+                    <View
+                      key={c.id}
+                      style={{
+                        borderTopWidth: StyleSheet.hairlineWidth,
+                        borderTopColor: colors.divider,
+                        paddingTop: 8,
+                        flexDirection: "row",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        gap: 8,
+                      }}
+                    >
+                      <View style={{ flex: 1 }}>
+                        <Text style={{ fontFamily: serifFont, fontSize: 14, fontWeight: "700", color: colors.onSurface }}>
+                          {c.source_work_date || c.source_date} · {String(c.work_classification || c.source_classification || "extra_work").replace(/_/g, " ")}
+                        </Text>
+                        <Text style={{ fontFamily: serifFont, fontSize: 12, color: colors.muted }}>
+                          Granted: {c.credit_amount ?? c.granted_days ?? 0}d · Available: {c.available_balance ?? 0}d · Expires: {c.expiry_date}
+                        </Text>
+                      </View>
+                      <StatusBadge
+                        status={
+                          (c.available_balance ?? 0) > 0
+                            ? "approved"
+                            : (c.reserved_balance ?? 0) > 0
+                              ? "pending"
+                              : (c.expired_balance ?? 0) > 0
+                                ? "rejected"
+                                : "approved"
+                        }
+                      />
+                    </View>
+                  ))}
+                </Card>
+              )}
 
             {/* SECOND SECTION — TWO EQUALLY PROMINENT ACTION BUTTONS */}
             <View style={styles.actionRow} testID="leave-application-actions">

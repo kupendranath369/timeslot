@@ -291,6 +291,7 @@ export function ApplyLeaveSheet({
       qc.invalidateQueries({ queryKey: ["hr-dash"] });
       qc.invalidateQueries({ queryKey: ["principal-dash"] });
       qc.invalidateQueries({ queryKey: ["notifications"] });
+      qc.invalidateQueries({ queryKey: ["comp-off-my-summary"] });
       onClose();
     },
     onError: (e: Error) => {

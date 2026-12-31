@@ -110,6 +110,15 @@ DEFAULT_ATTENDANCE_POLICY = {
     "overtime_payout_mode": "approved_only",  # disabled | approved_only | auto
     "overtime_hourly_multiplier": "1.50",
     "allow_overtime_self_approval": False,
+    "overtime_policy_effective_from": None,
+    "legacy_overtime_payout_mode": None,
+    "comp_off_enabled": False,
+    "comp_off_min_hours_half_day": 4.0,
+    "comp_off_min_hours_full_day": 8.0,
+    "comp_off_expiry_days": 90,
+    "comp_off_requires_hr_approval": True,
+    "weekly_off_compensation_mode": "record_for_review",  # record_for_review | comp_off | overtime | hr_decision
+    "holiday_compensation_mode": "record_for_review",     # record_for_review | comp_off | overtime | hr_decision
     "half_day_hours": 4.5,
     "early_departure_grace_min": 15,
     "weekly_off_days": [5, 6],  # 0=Mon .. 6=Sun (Sat, Sun)

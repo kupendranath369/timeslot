@@ -264,6 +264,22 @@ INDEXES: dict[str, list[IndexModel]] = {
         IndexModel([("expires_at_dt", ASCENDING)], name="hr_invitations_ttl", expireAfterSeconds=0),
         IndexModel([("status", ASCENDING), ("expires_at", ASCENDING)], name="status_expires_at"),
     ],
+    # Stage 5F.2E.10B & 10C: Overtime approvals & Compensatory Leave ledger
+    "overtime_approvals": [
+        IndexModel([("org_id", ASCENDING), ("attendance_id", ASCENDING)], name="org_ot_appr_att_unique", unique=True),
+        IndexModel([("org_id", ASCENDING), ("decided_at", DESCENDING)], name="org_ot_appr_decided"),
+        IndexModel([("org_id", ASCENDING), ("user_id", ASCENDING), ("date", DESCENDING)], name="org_ot_appr_user_date"),
+    ],
+    "comp_off_credits": [
+        IndexModel([("org_id", ASCENDING), ("source_attendance_id", ASCENDING)], name="org_comp_off_src_att_unique", unique=True),
+        IndexModel([("org_id", ASCENDING), ("user_id", ASCENDING), ("expiry_date", ASCENDING)], name="org_comp_off_user_expiry"),
+        IndexModel([("org_id", ASCENDING), ("status", ASCENDING), ("expiry_date", ASCENDING)], name="org_comp_off_status_expiry"),
+    ],
+    "comp_off_transactions": [
+        IndexModel([("org_id", ASCENDING), ("user_id", ASCENDING), ("created_at", DESCENDING)], name="org_comp_off_tx_user_at"),
+        IndexModel([("org_id", ASCENDING), ("credit_id", ASCENDING), ("created_at", DESCENDING)], name="org_comp_off_tx_credit_at"),
+        IndexModel([("org_id", ASCENDING), ("leave_id", ASCENDING)], name="org_comp_off_tx_leave"),
+    ],
 }
 
 
@@ -1771,7 +1787,15 @@ async def cancel_request(kind: Literal["leave", "regularization", "claim"], item
     update: dict = {"$set": {"status": "cancelled", "status_label": "Cancelled", "cancelled_at": n}}
     if kind == "claim":
         update["$push"] = {"timeline": {"status": "cancelled", "at": n}}
-    await coll.update_one(org_filter(user, {"id": item_id}), update)
+    res = await coll.update_one(
+        org_filter(user, {"id": item_id, "status": {"$in": ["pending", "pending_hod", "pending_hr", "pending_principal"]}}),
+        update,
+    )
+    if res.modified_count == 0:
+        raise HTTPException(409, "Request status already changed")
+    if kind == "leave" and item.get("leave_type") == "comp_off":
+        from services.comp_off_service import release_comp_off_for_leave
+        await release_comp_off_for_leave(org_id_of(user), item)
     return {"ok": True, "status": "cancelled"}
 
 

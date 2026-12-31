@@ -387,14 +387,19 @@ async def apply_leave_v2(body: LeaveApplyV2In, user: dict = Depends(current_user
         if days <= 0:
             raise HTTPException(400, "Selected range contains no working days")
 
-    # Balance check for paid categories
-    if pol.get("paid", True):
+    # Balance check for paid categories (Comp-Off uses the auditable FEFO credit ledger!)
+    leave_id = new_id()
+    comp_off_allocs: list[dict[str, Any]] = []
+    if cat == "comp_off":
+        from services.comp_off_service import reserve_comp_off_for_leave
+        comp_off_allocs = await reserve_comp_off_for_leave(oid, user["id"], leave_id, days)
+    elif pol.get("paid", True):
         avail = float((user.get("leave_balance") or {}).get(cat, 0))
         if days > avail:
             raise HTTPException(400, f"Insufficient {pol.get('label', cat)} balance ({avail} available, {days} requested)")
 
     doc = {
-        "id": new_id(),
+        "id": leave_id,
         "org_id": oid,
         "user_id": user["id"],
         "user_name": user.get("name"),
@@ -409,7 +414,9 @@ async def apply_leave_v2(body: LeaveApplyV2In, user: dict = Depends(current_user
         "document_path": body.document_path,
         "status": "pending",
         "approver_id": user.get("manager_id") or user.get("hod_id"),
+        "comp_off_allocations": comp_off_allocs if cat == "comp_off" else None,
         "created_at": now_utc().isoformat(),
+        "updated_at": now_utc().isoformat(),
     }
     await db.leaves.insert_one(dict(doc))
     await record_audit(oid, user["id"], "apply_leave", "leave", doc["id"], after={"leave_type": cat, "days": days, "from": body.from_date, "to": body.to_date})
@@ -704,6 +711,13 @@ async def _build_payroll_preview_rows(oid: str, body: PayrollRunIn) -> tuple[dic
                 raise HTTPException(
                     400,
                     f"Manual overtime override ({ov_dec}h) cannot exceed HR-approved overtime hours ({u_approved}h) under HR Approval Required mode",
+                )
+        elif payout_mode == "auto":
+            u_elig = (ot_by_u.get(ov_uid) or {}).get("payable_hours", Decimal("0.00"))
+            if ov_dec > u_elig:
+                raise HTTPException(
+                    400,
+                    f"Manual overtime override ({ov_dec}h) cannot exceed eligible recorded overtime hours ({u_elig}h) under Automatic Payment mode",
                 )
 
     lwp_rows = await db.leaves.find(
@@ -1451,3 +1465,62 @@ async def get_overtime_approvals_history(
     oid = org_id_of(user)
     rows = await db.overtime_approvals.find({"org_id": oid}, NO_ID).sort("decided_at", -1).limit(limit).to_list(limit)
     return {"items": rows}
+
+
+class CompOffDecisionIn(BaseModel):
+    action: Literal["approve_half", "approve_full", "reject"]
+    remarks: Optional[str] = Field(default=None, max_length=300)
+
+
+@router.get("/comp-off/dashboard")
+async def get_comp_off_hr_dashboard(
+    status: Optional[str] = Query(default="all"),
+    user: dict = Depends(require_roles("hr_admin", "org_admin", "principal")),
+):
+    from services.comp_off_service import list_hr_comp_off_dashboard
+    return await list_hr_comp_off_dashboard(org_id_of(user), status_filter=status)
+
+
+@router.post("/comp-off/approvals/{attendance_id}/decide")
+async def post_comp_off_decision(
+    attendance_id: str,
+    body: CompOffDecisionIn,
+    user: dict = Depends(require_roles("hr_admin", "org_admin", "principal")),
+):
+    from services.comp_off_service import decide_comp_off_approval
+    return await decide_comp_off_approval(
+        org_id_of(user),
+        attendance_id,
+        action=body.action,
+        remarks=body.remarks,
+        actor=user,
+    )
+
+
+@router.get("/comp-off/my-summary")
+async def get_my_comp_off_summary(user: dict = Depends(current_user)):
+    from services.comp_off_service import get_employee_comp_off_summary
+    return await get_employee_comp_off_summary(org_id_of(user), user["id"])
+
+
+@router.post("/leaves/{leave_id}/cancel")
+async def cancel_pending_leave(leave_id: str, user: dict = Depends(current_user)):
+    """Permitted employee cancellation of own pending leave — releases reserved Comp-Off credits cleanly."""
+    oid = org_id_of(user)
+    item = await db.leaves.find_one({"id": leave_id, "org_id": oid}, NO_ID)
+    if not item:
+        raise HTTPException(404, "Leave request not found")
+    if item["user_id"] != user["id"] and user.get("role") not in ("hr_admin", "org_admin"):
+        raise HTTPException(403, "Not authorized to cancel this leave request")
+    if item.get("status") not in ("pending", "pending_hod", "pending_hr", "pending_principal"):
+        raise HTTPException(400, f"Cannot cancel a leave request with status '{item.get('status')}'")
+    ts = now_utc().isoformat()
+    await db.leaves.update_one(
+        {"id": leave_id, "org_id": oid},
+        {"$set": {"status": "cancelled", "status_label": "Cancelled", "cancelled_by": user["id"], "cancelled_at": ts, "updated_at": ts}},
+    )
+    if item.get("leave_type") == "comp_off":
+        from services.comp_off_service import release_comp_off_for_leave
+        await release_comp_off_for_leave(oid, item)
+    await record_audit(oid, user["id"], "leave_cancelled", "leave", leave_id)
+    return {"ok": True, "id": leave_id, "status": "cancelled"}

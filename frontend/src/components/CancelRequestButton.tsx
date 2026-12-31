@@ -7,6 +7,7 @@ import { useToast } from "@/src/toast";
 const KEYS: Record<string, string[]> = {
   leave: [
     "leaves",
+    "comp-off-my-summary",
     "dashboard",
     "leave-preview",
     "workflow-pending-leaves",

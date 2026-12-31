@@ -210,6 +210,15 @@ class OrgPolicyIn(BaseModel):
     overtime_payout_mode: Optional[Literal["disabled", "approved_only", "auto"]] = None
     overtime_hourly_multiplier: Optional[str] = None
     allow_overtime_self_approval: Optional[bool] = None
+    overtime_policy_effective_from: Optional[str] = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    legacy_overtime_payout_mode: Optional[Literal["disabled", "approved_only", "auto"]] = None
+    comp_off_enabled: Optional[bool] = None
+    comp_off_min_hours_half_day: Optional[float] = Field(default=None, ge=1.0, le=12.0)
+    comp_off_min_hours_full_day: Optional[float] = Field(default=None, ge=2.0, le=24.0)
+    comp_off_expiry_days: Optional[int] = Field(default=None, ge=7, le=365)
+    comp_off_requires_hr_approval: Optional[bool] = None
+    weekly_off_compensation_mode: Optional[Literal["record_for_review", "comp_off", "overtime", "hr_decision"]] = None
+    holiday_compensation_mode: Optional[Literal["record_for_review", "comp_off", "overtime", "hr_decision"]] = None
 
 
 _POLICY_LOCKS: dict[str, asyncio.Lock] = {}
@@ -247,6 +256,13 @@ async def update_org_attendance_policy(
     if "overtime_hourly_multiplier" in updates:
         from services.overtime_service import validate_overtime_multiplier
         updates["overtime_hourly_multiplier"] = validate_overtime_multiplier(updates["overtime_hourly_multiplier"])
+    if any(k.startswith("comp_off_") or k.endswith("_compensation_mode") for k in updates):
+        from services.comp_off_service import validate_comp_off_policy_updates
+        cur_org = await db.organisations.find_one({"id": oid}, {"_id": 0, "attendance_policy": 1}) or {}
+        validate_comp_off_policy_updates(updates, cur_org.get("attendance_policy") or {})
+    if "overtime_payout_mode" in updates:
+        updates["overtime_policy_confirmed_at"] = now_utc().isoformat()
+        updates["overtime_policy_confirmed_by"] = user["id"]
     geofence_val = updates.pop("geofence", None)
 
     now_iso = now_utc().isoformat()

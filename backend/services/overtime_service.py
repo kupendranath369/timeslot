@@ -23,9 +23,24 @@ VALID_OVERTIME_PAYOUT_MODES = ("disabled", "approved_only", "auto")
 FINALIZED_OT_STATUSES = ("approved", "partially_approved", "rejected")
 
 
-def resolve_overtime_payout_mode(org_policy: Optional[dict[str, Any]]) -> str:
-    """Resolve canonical overtime payout mode; defaults safely to `approved_only`."""
-    raw = str((org_policy or {}).get("overtime_payout_mode") or "").strip().lower()
+def resolve_overtime_payout_mode(
+    org_policy: Optional[dict[str, Any]],
+    *,
+    target_date: Optional[str] = None,
+) -> str:
+    """
+    Resolve canonical overtime payout mode with effective-dated migration safeguard:
+    - If `overtime_policy_effective_from` is set and `target_date` is strictly before it,
+      honors `legacy_overtime_payout_mode` (when valid) so existing organisations do not
+      silently lose established overtime arrangements retroactively.
+    - Defaults safely to `approved_only`.
+    """
+    pol = org_policy or {}
+    eff_from = str(pol.get("overtime_policy_effective_from") or "").strip()
+    legacy_mode = str(pol.get("legacy_overtime_payout_mode") or "").strip().lower()
+    if target_date and eff_from and target_date < eff_from and legacy_mode in VALID_OVERTIME_PAYOUT_MODES:
+        return legacy_mode
+    raw = str(pol.get("overtime_payout_mode") or "").strip().lower()
     if raw in VALID_OVERTIME_PAYOUT_MODES:
         return raw
     return "approved_only"
@@ -166,7 +181,8 @@ def compute_overtime_eligibility(
         uid = rec.get("user_id")
         if not uid:
             continue
-        bd = compute_record_overtime_breakdown(rec, mode)
+        rec_mode = resolve_overtime_payout_mode(org_policy, target_date=rec.get("date"))
+        bd = compute_record_overtime_breakdown(rec, rec_mode)
         if bd["recorded_hours"] <= Decimal("0.00"):
             continue
         u = by_user.setdefault(
@@ -343,6 +359,13 @@ async def decide_overtime_approval(
     if str(rec.get("overtime_approval_status") or "").lower() in FINALIZED_OT_STATUSES:
         raise HTTPException(409, "Overtime decision has already been finalized for this record")
 
+    # Stage 5F.2E.10C Conflict Guard: prevent duplicate compensation when Comp-Off was already approved
+    if act in ("approve", "partial") and str(rec.get("comp_off_approval_status") or "").lower() == "approved":
+        raise HTTPException(
+            409,
+            "Compensatory leave has already been approved for this attendance record; duplicate overtime compensation is not permitted.",
+        )
+
     clean_remarks = (remarks or "").strip()
     if act == "reject":
         if len(clean_remarks) < 3:
@@ -390,7 +413,7 @@ async def decide_overtime_approval(
         raise HTTPException(409, "Concurrent overtime approval detected; decision already finalized")
 
     approval_doc = {
-        "id": new_id(),
+        "id": f"ot_appr:{oid}:{attendance_id}",
         "org_id": oid,
         "attendance_id": attendance_id,
         "user_id": rec["user_id"],
@@ -404,7 +427,12 @@ async def decide_overtime_approval(
         "decided_by_name": actor_name,
         "decided_at": ts,
     }
-    await db.overtime_approvals.insert_one(dict(approval_doc))
+    # Idempotent replace by deterministic (org_id, attendance_id) prevents duplicate approval history on partial failures
+    await db.overtime_approvals.replace_one(
+        {"org_id": oid, "attendance_id": attendance_id},
+        approval_doc,
+        upsert=True,
+    )
 
     await record_audit(
         oid,
