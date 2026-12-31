@@ -283,9 +283,13 @@ export default function Attendance() {
               {dayjs(activeSelectedDate).format("dddd, D MMMM")}
             </Text>
             <Text style={{ fontFamily: serifFont, fontSize: 16, fontWeight: "700", color: selStatusColor }} testID="selected-date-status">
-              {holidayByDate[activeSelectedDate]
-                ? `Holiday · ${holidayByDate[activeSelectedDate]}`
-                : formatStatusLabel(selEffectiveStatus, selIsFuture)}
+              {selLog?.attendance_classification === "holiday_work"
+                ? `Holiday Work${selLog?.holiday_name ? ` · ${selLog.holiday_name}` : holidayByDate[activeSelectedDate] ? ` · ${holidayByDate[activeSelectedDate]}` : ""}`
+                : selLog?.attendance_classification === "weekly_off_work"
+                  ? "Weekly Off Work"
+                  : holidayByDate[activeSelectedDate]
+                    ? `Holiday · ${holidayByDate[activeSelectedDate]}`
+                    : formatStatusLabel(selEffectiveStatus, selIsFuture)}
             </Text>
           </View>
 
@@ -323,6 +327,22 @@ export default function Attendance() {
               {formatWorkedDuration(selLog)}
             </Text>
           </View>
+          {Number(selLog?.overtime_hours || 0) > 0 && (
+            <View
+              testID="selected-date-overtime"
+              style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingTop: 2 }}
+            >
+              <View>
+                <Text style={{ fontFamily: serifFont, fontSize: 15, color: colors.onSurface }}>Overtime (Recorded)</Text>
+                <Text style={{ fontFamily: serifFont, fontSize: 11, color: colors.muted }}>
+                  Subject to institutional policy & HR approval
+                </Text>
+              </View>
+              <Text style={{ fontFamily: serifFont, fontSize: 17, fontWeight: "700", color: "#047857" }}>
+                {selLog.overtime_hours} hrs
+              </Text>
+            </View>
+          )}
         </View>
 
         <Card style={{ gap: spacing.sm }}>

@@ -71,6 +71,8 @@ DEFAULT_EXTENDED_POLICY: dict[str, Any] = {
     "break_paid": True,                     # Only deduct when break_deduction_enabled=True AND break_paid=False
     "min_hours_for_break_deduction": 6.0,   # Only deduct unpaid break on shifts >= 6h
     "overtime_after_hours": 9.0,
+    "weekly_off_work_exempt_penalties": True,
+    "holiday_work_exempt_penalties": True,
     "allow_overnight_shifts": True,
     "allow_multi_session": False,
     "enforce_assigned_campus": False,
@@ -287,6 +289,65 @@ def merge_shift_policy(
     return eff_pol, eff_shift
 
 
+def resolve_non_working_day_context(
+    *,
+    is_weekly_off: bool = False,
+    is_holiday: bool = False,
+    holiday_name: Optional[str] = None,
+    has_working_day_override: bool = False,
+    policy: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    """
+    Stage 5F.2E.10A Shared Non-Working-Day Context Resolver.
+    - Explicit working-day roster override (`has_working_day_override=True`) treats a weekly off
+      as a scheduled working day so normal attendance rules apply.
+    - Deterministic precedence when a public holiday overlaps a weekly off:
+      Primary type = 'holiday_work', `overlap_holiday_and_weekly_off = True`,
+      and `compensation_basis = 'holiday_only'` (single non-stacking basis).
+    - Penalty exemption is controlled explicitly by organisation policy:
+      `weekly_off_work_exempt_penalties` (default True) and `holiday_work_exempt_penalties` (default True).
+    """
+    pol = policy or {}
+    eff_weekly_off = bool(is_weekly_off) and not bool(has_working_day_override)
+    eff_holiday = bool(is_holiday or holiday_name)
+    overlap = eff_holiday and eff_weekly_off
+
+    if eff_holiday:
+        exempt = bool(pol.get("holiday_work_exempt_penalties", True))
+        return {
+            "is_non_working_day": True,
+            "is_weekly_off_work": eff_weekly_off,
+            "is_holiday_work": True,
+            "holiday_name": holiday_name,
+            "overlap_holiday_and_weekly_off": overlap,
+            "classification": "holiday_work",
+            "compensation_basis": "holiday_only",
+            "exempt_penalties": exempt,
+        }
+    if eff_weekly_off:
+        exempt = bool(pol.get("weekly_off_work_exempt_penalties", True))
+        return {
+            "is_non_working_day": True,
+            "is_weekly_off_work": True,
+            "is_holiday_work": False,
+            "holiday_name": None,
+            "overlap_holiday_and_weekly_off": False,
+            "classification": "weekly_off_work",
+            "compensation_basis": "weekly_off_only",
+            "exempt_penalties": exempt,
+        }
+    return {
+        "is_non_working_day": False,
+        "is_weekly_off_work": False,
+        "is_holiday_work": False,
+        "holiday_name": None,
+        "overlap_holiday_and_weekly_off": False,
+        "classification": None,
+        "compensation_basis": None,
+        "exempt_penalties": False,
+    }
+
+
 def classify_attendance_hours(
     *,
     work_h: float,
@@ -294,16 +355,24 @@ def classify_attendance_hours(
     base_status: str = "present",
     has_half_day_leave: bool = False,
     has_short_leave: bool = False,
+    is_weekly_off: bool = False,
+    is_holiday: bool = False,
+    holiday_name: Optional[str] = None,
+    has_working_day_override: bool = False,
 ) -> dict[str, Any]:
     """
-    Stage 5F.2E.3B Approved Attendance Classification:
-    - Worked >= min_working_hours: full_day
-    - half_day_hours <= worked < min_working_hours:
-        default short_hours_action='hr_review' -> short_hours_review (hr_review_required=True)
-        optional short_hours_action='auto_half_day' -> half_day
-    - 0 < worked < half_day_hours:
-        insufficient_hours_review (hr_review_required=True); NEVER auto-absent or auto-deduct salary.
-    Preserves approved half_day_leave and short_leave exceptions.
+    Stage 5F.2E.3B + 5F.2E.10A Approved Attendance Classification:
+    - Approved half_day_leave / short_leave exemptions take priority.
+    - Non-working days (public holiday / weekly off) with exemption enabled classify as
+      `holiday_work` (precedence on overlap) or `weekly_off_work` without triggering
+      late arrival, early departure, or insufficient-hours HR review penalties.
+    - Normal working days (or non-working days with exemption explicitly disabled):
+      - Worked >= min_working_hours: full_day
+      - half_day_hours <= worked < min_working_hours:
+          default short_hours_action='hr_review' -> short_hours_review (hr_review_required=True)
+          optional short_hours_action='auto_half_day' -> half_day
+      - 0 <= worked < half_day_hours:
+          insufficient_hours_review (hr_review_required=True); NEVER auto-absent or auto-deduct salary.
     """
     if has_half_day_leave:
         return {
@@ -318,6 +387,25 @@ def classify_attendance_hours(
             "classification": "short_leave",
             "hr_review_required": False,
             "risk_flags": [],
+        }
+
+    nwd = resolve_non_working_day_context(
+        is_weekly_off=is_weekly_off,
+        is_holiday=is_holiday,
+        holiday_name=holiday_name,
+        has_working_day_override=has_working_day_override,
+        policy=policy,
+    )
+    if nwd["is_non_working_day"] and nwd["exempt_penalties"]:
+        safe_status = base_status if base_status in ("wfh", "on_duty") else "present"
+        return {
+            "status": safe_status,
+            "classification": nwd["classification"],
+            "hr_review_required": False,
+            "risk_flags": [],
+            "overlap_holiday_and_weekly_off": nwd["overlap_holiday_and_weekly_off"],
+            "compensation_basis": nwd["compensation_basis"],
+            "penalties_exempted": True,
         }
 
     min_h = float(policy.get("min_working_hours", 8.0))
@@ -942,8 +1030,9 @@ async def record_unified_punch(
         local_date_str = local_now.date().isoformat()
 
         # Parallelised pre-read batch: shift/rosters + campuses + holiday in ONE concurrent round-trip
-        shift, (fences, offices), holiday_today = await asyncio.gather(
-            resolve_effective_shift(oid, user, local_date_str),
+        from services.shift_service import resolve_effective_shift_detailed
+        (shift, shift_meta), (fences, offices), holiday_today = await asyncio.gather(
+            resolve_effective_shift_detailed(oid, user, local_date_str),
             _get_org_campuses(oid, policy_ver),
             _lookup_holiday(oid, user.get("office_id"), local_date_str),
         )
@@ -953,10 +1042,11 @@ async def record_unified_punch(
         biz_date = win["business_date"]
         # Overnight early-morning punch belongs to yesterday's business date: re-resolve shift for biz_date
         if biz_date != local_date_str:
-            prev_shift = await resolve_effective_shift(oid, user, biz_date)
+            prev_shift, shift_meta = await resolve_effective_shift_detailed(oid, user, biz_date)
             policy, shift = merge_shift_policy(policy, prev_shift, date.fromisoformat(biz_date))
             win = compute_shift_window_tz(local_now, shift)
             biz_date = win["business_date"]
+        has_working_day_override = bool((shift_meta or {}).get("source") == "override")
 
         # Parallelised user-scoped attendance + approved-leave lookup
         if event_time and biz_date != server_now.astimezone(tz).date().isoformat():
@@ -1206,7 +1296,14 @@ async def record_unified_punch(
             }
             sessions.append(sess)
             grace = int(shift_snapshot["grace_minutes"])
-            is_late = (not leave_info["half_day"] and not leave_info["short_leave"]) and (
+            nwd_in = resolve_non_working_day_context(
+                is_weekly_off=is_weekly_off_work,
+                is_holiday=bool(holiday_name),
+                holiday_name=holiday_name,
+                has_working_day_override=has_working_day_override,
+                policy=policy,
+            )
+            is_late = (not leave_info["half_day"] and not leave_info["short_leave"] and not nwd_in["exempt_penalties"]) and (
                 local_now > (win["shift_start_dt"] + timedelta(minutes=grace))
             )
             status = (
@@ -1242,9 +1339,15 @@ async def record_unified_punch(
                     "status": status,
                     "is_late": is_late,
                     "early_departure": False,
-                    "is_holiday_work": bool(holiday_name),
+                    "early_departure_minutes": 0,
+                    "is_holiday_work": nwd_in["is_holiday_work"],
                     "holiday_name": holiday_name,
-                    "is_weekly_off_work": is_weekly_off_work,
+                    "is_weekly_off_work": nwd_in["is_weekly_off_work"],
+                    "has_working_day_override": has_working_day_override,
+                    "overlap_holiday_and_weekly_off": nwd_in["overlap_holiday_and_weekly_off"],
+                    "compensation_basis": nwd_in["compensation_basis"],
+                    "penalties_exempted": nwd_in["exempt_penalties"],
+                    "attendance_classification": nwd_in["classification"] if (nwd_in["is_non_working_day"] and nwd_in["exempt_penalties"]) else None,
                     "has_half_day_leave": leave_info["half_day"],
                     "has_short_leave": leave_info["short_leave"],
                     "leave_id": leave_info["leave_id"],
@@ -1267,6 +1370,8 @@ async def record_unified_punch(
                         "break_minutes": int(shift_snapshot["break_minutes"]),
                         "missed_checkout_grace_minutes": int(policy.get("missed_checkout_grace_minutes", LEGACY_DEFAULT_MISSED_CHECKOUT_GRACE_MINUTES)),
                         "missed_checkout_action": str(policy.get("missed_checkout_action") or "flag_for_review"),
+                        "weekly_off_work_exempt_penalties": bool(policy.get("weekly_off_work_exempt_penalties", True)),
+                        "holiday_work_exempt_penalties": bool(policy.get("holiday_work_exempt_penalties", True)),
                     },
                     "last_punch_at": server_now.isoformat(),
                 }
@@ -1334,14 +1439,26 @@ async def record_unified_punch(
             work_h, break_h, ot_h, gross_h, ded_break_h = _compute_metrics(sessions, hist_policy, hist_shift)
             early_grace = int(hist_policy.get("early_departure_grace_min", 15))
             hist_win = compute_shift_window_tz(in_dt.astimezone(tz), hist_shift)
-            exempt_early = bool(rec.get("has_half_day_leave") or rec.get("has_short_leave"))
+            nwd_out = resolve_non_working_day_context(
+                is_weekly_off=bool(rec.get("is_weekly_off_work")),
+                is_holiday=bool(rec.get("is_holiday_work")),
+                holiday_name=rec.get("holiday_name"),
+                has_working_day_override=bool(rec.get("has_working_day_override")),
+                policy=hist_policy,
+            )
+            exempt_early = bool(rec.get("has_half_day_leave") or rec.get("has_short_leave") or nwd_out["exempt_penalties"])
             early_dep = (not exempt_early) and (out_dt.astimezone(tz) < (hist_win["shift_end_dt"] - timedelta(minutes=early_grace)))
+            early_departure_minutes = max(0, int((hist_win["shift_end_dt"] - out_dt.astimezone(tz)).total_seconds() // 60)) if early_dep else 0
             cls_res = classify_attendance_hours(
                 work_h=work_h,
                 policy=hist_policy,
                 base_status=rec.get("status", "present"),
                 has_half_day_leave=bool(rec.get("has_half_day_leave")),
                 has_short_leave=bool(rec.get("has_short_leave")),
+                is_weekly_off=bool(rec.get("is_weekly_off_work")),
+                is_holiday=bool(rec.get("is_holiday_work")),
+                holiday_name=rec.get("holiday_name"),
+                has_working_day_override=bool(rec.get("has_working_day_override")),
             )
             new_status = cls_res["status"]
             combined_flags = list(set((rec.get("risk_flags") or []) + risk_flags + cls_res["risk_flags"]))
@@ -1361,9 +1478,13 @@ async def record_unified_punch(
                 "deducted_break_hours": ded_break_h,
                 "overtime_hours": ot_h,
                 "early_departure": early_dep,
+                "early_departure_minutes": early_departure_minutes,
                 "status": new_status,
                 "attendance_classification": cls_res["classification"],
                 "hr_review_required": cls_res["hr_review_required"],
+                "overlap_holiday_and_weekly_off": nwd_out["overlap_holiday_and_weekly_off"],
+                "compensation_basis": nwd_out["compensation_basis"],
+                "penalties_exempted": nwd_out["exempt_penalties"],
                 "checkout_source": source,
                 "auto_closed": False,
                 "verification_status": next_verif,

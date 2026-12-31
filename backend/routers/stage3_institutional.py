@@ -205,6 +205,8 @@ class OrgPolicyIn(BaseModel):
     reject_low_gps_accuracy: Optional[bool] = None
     max_gps_accuracy_m: Optional[int] = Field(default=None, ge=20, le=1000)
     block_punch_without_campus: Optional[bool] = None
+    weekly_off_work_exempt_penalties: Optional[bool] = None
+    holiday_work_exempt_penalties: Optional[bool] = None
 
 
 _POLICY_LOCKS: dict[str, asyncio.Lock] = {}

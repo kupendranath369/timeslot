@@ -1424,6 +1424,7 @@ async def preview_attendance_calculation(
         get_org_tz,
         is_weekly_off_date,
         merge_shift_policy,
+        resolve_non_working_day_context,
     )
     _, _, _, org_pol = await get_org_attendance_bundle(oid)
     tz = get_org_tz(org_pol.get("timezone"))
@@ -1447,6 +1448,28 @@ async def preview_attendance_calculation(
 
     eff_pol, eff_shift = merge_shift_policy(org_pol, shift_doc, d)
     is_off = is_weekly_off_date(d, eff_pol)
+    # Direct org-scoped holiday lookup for dry-run preview (always reflects latest holidays without mutating hot punch cache)
+    hol_doc = await db.holidays.find_one(
+        {
+            "org_id": oid,
+            "date": target_date,
+            "$or": [
+                {"office_id": {"$in": [None, ""]}, "office_ids": {"$exists": False}},
+                {"office_id": {"$exists": False}, "office_ids": {"$exists": False}},
+                {"office_ids": []},
+                {"office_ids": None},
+            ],
+        },
+        {"_id": 0, "name": 1},
+    )
+    holiday_name = hol_doc.get("name") if hol_doc else None
+    nwd = resolve_non_working_day_context(
+        is_weekly_off=is_off,
+        is_holiday=bool(holiday_name),
+        holiday_name=holiday_name,
+        has_working_day_override=False,
+        policy=eff_pol,
+    )
 
     raw_sessions = sessions_hhmm or [{"in": punch_in_hhmm, "out": punch_out_hhmm}]
     sessions: list[dict[str, str]] = []
@@ -1464,17 +1487,22 @@ async def preview_attendance_calculation(
     grace = int(eff_shift.get("grace_minutes", eff_pol.get("grace_minutes", 15)))
     early_grace = int(eff_pol.get("early_departure_grace_min", 15))
 
-    is_late = first_in_dt > (win["shift_start_dt"] + timedelta(minutes=grace))
+    is_late = (not nwd["exempt_penalties"]) and (first_in_dt > (win["shift_start_dt"] + timedelta(minutes=grace)))
     late_minutes = max(0, int((first_in_dt - win["shift_start_dt"]).total_seconds() // 60)) if is_late else 0
-    early_dep = last_out_dt < (win["shift_end_dt"] - timedelta(minutes=early_grace))
+    early_dep = (not nwd["exempt_penalties"]) and (last_out_dt < (win["shift_end_dt"] - timedelta(minutes=early_grace)))
     early_departure_minutes = max(0, int((win["shift_end_dt"] - last_out_dt).total_seconds() // 60)) if early_dep else 0
     net_h, break_h, ot_h, gross_h, ded_break_h = _compute_metrics(sessions, eff_pol, eff_shift)
+    ot_threshold = float(eff_pol.get("overtime_after_hours", 9.0))
     cls_res = classify_attendance_hours(
         work_h=net_h,
         policy=eff_pol,
         base_status="late" if is_late else "present",
         has_half_day_leave=False,
         has_short_leave=False,
+        is_weekly_off=is_off,
+        is_holiday=bool(holiday_name),
+        holiday_name=holiday_name,
+        has_working_day_override=False,
     )
 
     return {
@@ -1489,6 +1517,11 @@ async def preview_attendance_calculation(
         "is_saturday_short_shift": bool(eff_shift.get("is_saturday_short_shift", False)),
         "saturday_rule": eff_pol.get("saturday_rule", "all_off"),
         "is_weekly_off": is_off,
+        "is_holiday": bool(holiday_name),
+        "holiday_name": holiday_name,
+        "overlap_holiday_and_weekly_off": nwd["overlap_holiday_and_weekly_off"],
+        "compensation_basis": nwd["compensation_basis"],
+        "penalties_exempted": nwd["exempt_penalties"],
         "is_late": is_late,
         "late_minutes": late_minutes,
         "early_departure": early_dep,
@@ -1498,6 +1531,8 @@ async def preview_attendance_calculation(
         "deducted_break_hours": ded_break_h,
         "net_work_hours": net_h,
         "overtime_hours": ot_h,
+        "overtime_threshold_hours": ot_threshold,
+        "overtime_approval_status": "recorded_unapproved",
         "status": cls_res["status"],
         "attendance_classification": cls_res["classification"],
         "hr_review_required": cls_res["hr_review_required"],
@@ -1505,6 +1540,7 @@ async def preview_attendance_calculation(
         "thresholds": {
             "min_working_hours": float(eff_pol.get("min_working_hours", 8.0)),
             "half_day_hours": float(eff_pol.get("half_day_hours", 4.5)),
+            "overtime_after_hours": ot_threshold,
             "short_hours_action": eff_pol.get("short_hours_action", "hr_review"),
         },
     }

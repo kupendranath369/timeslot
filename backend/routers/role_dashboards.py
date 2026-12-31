@@ -813,7 +813,7 @@ async def export_org_report(
         NO_ID,
     ).sort("date", -1).to_list(5000)
 
-    headers = ["Date", "Employee ID", "Name", "Department", "Status", "Mode", "Check In", "Check Out", "Hours", "Overtime"]
+    headers = ["Date", "Employee ID", "Name", "Department", "Status", "Classification", "Mode", "Check In", "Check Out", "Hours", "Recorded Overtime (hrs)"]
     data_rows = []
     for r in recs:
         u = users.get(r["user_id"], {})
@@ -823,6 +823,7 @@ async def export_org_report(
             u.get("name", ""),
             u.get("department", ""),
             r.get("status", ""),
+            r.get("attendance_classification", r.get("status", "")),
             r.get("mode", ""),
             r.get("punch_in", ""),
             r.get("punch_out", ""),

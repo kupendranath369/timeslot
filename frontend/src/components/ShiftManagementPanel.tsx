@@ -1825,6 +1825,21 @@ export function ShiftManagementPanel() {
                   <Text style={styles.metricLabel}>Net Hours</Text>
                   <Text style={[styles.metricVal, { color: "#2563EB" }]}>{prevResult.net_work_hours} hrs</Text>
                 </View>
+                <View style={styles.metricBox} testID="preview-overtime-metric">
+                  <Text style={styles.metricLabel}>Overtime (Recorded)</Text>
+                  <Text
+                    style={[
+                      styles.metricVal,
+                      { color: Number(prevResult.overtime_hours || 0) > 0 ? "#047857" : "#0F172A" },
+                    ]}
+                    testID="preview-overtime-value"
+                  >
+                    {prevResult.overtime_hours ?? 0} hrs
+                  </Text>
+                  <Text style={{ fontSize: 10, color: "#64748B", marginTop: 2 }}>
+                    After {prevResult.overtime_threshold_hours ?? prevResult.thresholds?.overtime_after_hours ?? 9}h · Pending HR approval
+                  </Text>
+                </View>
                 <View style={styles.metricBox}>
                   <Text style={styles.metricLabel}>Late Arrival</Text>
                   <Text style={styles.metricVal}>{prevResult.is_late ? `${prevResult.late_minutes ?? 0} min` : "On time"}</Text>
@@ -1839,10 +1854,12 @@ export function ShiftManagementPanel() {
                 </View>
               </View>
 
-              <Text style={{ fontSize: 12, color: "#475569" }}>
+              <Text style={{ fontSize: 12, color: "#475569" }} testID="preview-summary-footer">
                 Date: {formatDateDDMMYYYY(prevResult.business_date)} · Shift Window: {prevResult.shift_start_12h} – {prevResult.shift_end_12h}
                 {prevResult.is_saturday_short_shift ? " (Saturday Short Shift)" : ""}
+                {prevResult.is_holiday ? ` · Holiday (${prevResult.holiday_name || "Public Holiday"})` : ""}
                 {prevResult.is_weekly_off ? " · Weekly Off" : ""}
+                {prevResult.overlap_holiday_and_weekly_off ? " · Holiday Precedence" : ""}
               </Text>
             </Card>
           )}

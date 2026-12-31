@@ -110,6 +110,8 @@ DEFAULT_ATTENDANCE_POLICY = {
     "half_day_hours": 4.5,
     "early_departure_grace_min": 15,
     "weekly_off_days": [5, 6],  # 0=Mon .. 6=Sun (Sat, Sun)
+    "weekly_off_work_exempt_penalties": True,
+    "holiday_work_exempt_penalties": True,
     "offline_max_sync_delay_hours": 12,
     "face_match_threshold": 0.78,
     "require_liveness": True,
