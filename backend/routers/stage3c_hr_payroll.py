@@ -659,24 +659,52 @@ async def get_salary_structure(emp_id: str, user: dict = Depends(current_user)):
 
 
 async def _build_payroll_preview_rows(oid: str, body: PayrollRunIn) -> tuple[dict, list[dict]]:
+    from services.overtime_service import (
+        compute_overtime_eligibility,
+        validate_overtime_multiplier,
+    )
+
     org = await db.organisations.find_one({"id": oid}, NO_ID) or {}
+    org_policy = org.get("attendance_policy") or {}
     statutory = {**DEFAULT_STATUTORY_CONFIG, **(org.get("payroll_statutory_config") or {})}
+    if org_policy.get("overtime_hourly_multiplier"):
+        statutory["overtime_hourly_multiplier"] = validate_overtime_multiplier(
+            org_policy.get("overtime_hourly_multiplier"),
+            default=str(statutory.get("overtime_hourly_multiplier") or "1.50"),
+        )
+
     emps = await db.users.find({"org_id": oid, "active": True, "role": {"$ne": "super_admin"}}, NO_ID).to_list(2000)
     structs = {s["user_id"]: s for s in await db.salary_structures.find({"org_id": oid}, NO_ID).to_list(2000)}
 
-    # Aggregate attendance overtime, unresolved missed checkouts & HR-review-pending hours
-    # (warning only — NEVER auto-deducts salary or alters standard_monthly_days=30 / standard_daily_hours=8!)
+    # Stage 5F.2E.10B: Shared canonical overtime eligibility engine (NEVER feeds raw unapproved overtime_hours!)
     att_rows = await db.attendance.find({"org_id": oid, "date": {"$regex": f"^{body.month}"}}, NO_ID).to_list(20000)
-    ot_by_u: dict[str, Decimal] = {}
+    ot_elig = compute_overtime_eligibility(att_rows, org_policy)
+    payout_mode = ot_elig["payout_mode"]
+    ot_by_u = ot_elig["by_user"]
+
     missed_dates_by_u: dict[str, list[str]] = {}
     hr_review_dates_by_u: dict[str, list[str]] = {}
     for a in att_rows:
         uid = a["user_id"]
-        ot_by_u[uid] = ot_by_u.get(uid, Decimal("0.00")) + D(a.get("overtime_hours", 0))
         if a.get("missed_checkout") is True and not a.get("punch_out") and a.get("verification_status") != "verified":
             missed_dates_by_u.setdefault(uid, []).append(str(a.get("date") or ""))
         if a.get("hr_review_required") is True and a.get("verification_status") != "verified":
             hr_review_dates_by_u.setdefault(uid, []).append(str(a.get("date") or ""))
+
+    # Validate manual overtime_overrides against organisation overtime payout policy
+    for ov_uid, ov_val in (body.overtime_overrides or {}).items():
+        ov_dec = D(ov_val)
+        if ov_dec < Decimal("0.00"):
+            raise HTTPException(400, "Manual overtime override cannot be negative")
+        if payout_mode == "disabled" and ov_dec > Decimal("0.00"):
+            raise HTTPException(400, "Overtime payment is disabled (Track Only mode); non-zero overtime overrides are not permitted")
+        if payout_mode == "approved_only":
+            u_approved = (ot_by_u.get(ov_uid) or {}).get("approved_hours", Decimal("0.00"))
+            if ov_dec > u_approved:
+                raise HTTPException(
+                    400,
+                    f"Manual overtime override ({ov_dec}h) cannot exceed HR-approved overtime hours ({u_approved}h) under HR Approval Required mode",
+                )
 
     lwp_rows = await db.leaves.find(
         {"org_id": oid, "status": "approved", "leave_type": "lwp", "from_date": {"$regex": f"^{body.month}"}},
@@ -699,7 +727,14 @@ async def _build_payroll_preview_rows(oid: str, body: PayrollRunIn) -> tuple[dic
             st = {"basic": str(basic), "hra": str(hra), "da": "0.00", "special_allowance": str(special), "other_earnings": "0.00", "epf_applicable": True, "esi_applicable": True, "pt_applicable": True}
 
         lop_d = body.lop_overrides.get(uid, float(lop_by_u.get(uid, Decimal("0.00"))))
-        ot_h = body.overtime_overrides.get(uid, float(ot_by_u.get(uid, Decimal("0.00"))))
+        u_ot = ot_by_u.get(uid) or {}
+        rec_ot_h = float(u_ot.get("recorded_hours", Decimal("0.00")))
+        pend_ot_h = float(u_ot.get("pending_hours", Decimal("0.00")))
+        appr_ot_h = float(u_ot.get("approved_hours", Decimal("0.00")))
+        rej_ot_h = float(u_ot.get("rejected_hours", Decimal("0.00")))
+        elig_payable_ot_h = float(u_ot.get("payable_hours", Decimal("0.00")))
+        ot_h = float(body.overtime_overrides[uid]) if uid in (body.overtime_overrides or {}) else elig_payable_ot_h
+
         calc = compute_employee_payroll_decimal(
             structure=st,
             statutory=statutory,
@@ -710,6 +745,8 @@ async def _build_payroll_preview_rows(oid: str, body: PayrollRunIn) -> tuple[dic
         )
         unresolved_dates = sorted(set(d for d in missed_dates_by_u.get(uid, []) if d))
         hr_review_dates = sorted(set(d for d in hr_review_dates_by_u.get(uid, []) if d))
+        pending_ot_cnt = int(u_ot.get("pending_count", 0))
+        pending_ot_dates = sorted(set(u_ot.get("pending_dates") or []))
         slips.append({
             "user_id": uid,
             "employee_name": emp.get("name"),
@@ -717,13 +754,22 @@ async def _build_payroll_preview_rows(oid: str, body: PayrollRunIn) -> tuple[dic
             "department": emp.get("department"),
             "designation": emp.get("designation"),
             "month": body.month,
+            "overtime_payout_mode": payout_mode,
+            "recorded_overtime_hours": rec_ot_h,
+            "pending_overtime_hours": pend_ot_h,
+            "approved_overtime_hours": appr_ot_h,
+            "rejected_overtime_hours": rej_ot_h,
+            "payable_overtime_hours": ot_h,
+            "pending_overtime_count": pending_ot_cnt,
+            "pending_overtime_dates": pending_ot_dates,
             "unresolved_missed_checkouts_count": len(unresolved_dates),
             "unresolved_missed_checkout_dates": unresolved_dates,
             "hr_review_pending_count": len(hr_review_dates),
             "hr_review_pending_dates": hr_review_dates,
-            "needs_hr_review": len(unresolved_dates) > 0 or len(hr_review_dates) > 0,
+            "needs_hr_review": len(unresolved_dates) > 0 or len(hr_review_dates) > 0 or pending_ot_cnt > 0,
             **calc,
         })
+    statutory["_overtime_payout_mode"] = payout_mode
     return statutory, slips
 
 
@@ -735,21 +781,27 @@ async def preview_payroll_run(body: PayrollRunIn, user: dict = Depends(require_r
     total_net = money(sum((D(s["net_pay_str"]) for s in slips), Decimal("0.00")))
     unresolved_total = sum(int(s.get("unresolved_missed_checkouts_count", 0)) for s in slips)
     hr_review_hours_total = sum(int(s.get("hr_review_pending_count", 0)) for s in slips)
+    pending_ot_total = sum(int(s.get("pending_overtime_count", 0)) for s in slips)
+    pending_ot_hours_total = round(sum(float(s.get("pending_overtime_hours", 0.0)) for s in slips), 2)
     affected_emps = sum(1 for s in slips if s.get("needs_hr_review"))
-    total_review_items = unresolved_total + hr_review_hours_total
+    total_review_items = unresolved_total + hr_review_hours_total + pending_ot_total
     return {
         "month": body.month,
         "employee_count": len(slips),
         "total_gross": str(total_gross),
         "total_net": str(total_net),
+        "overtime_payout_mode": statutory.get("_overtime_payout_mode", "approved_only"),
+        "overtime_hourly_multiplier": statutory.get("overtime_hourly_multiplier", "1.50"),
+        "pending_overtime_total": pending_ot_total,
+        "pending_overtime_hours_total": pending_ot_hours_total,
         "compliance_notice": statutory.get("compliance_notice"),
         "unresolved_missed_checkouts_total": unresolved_total,
         "hr_review_pending_attendance_total": hr_review_hours_total,
         "employees_with_unresolved_missed_checkouts": affected_emps,
         "hr_review_required": total_review_items > 0,
         "hr_review_warning": (
-            f"{total_review_items} HR-review-pending attendance record(s) "
-            f"({unresolved_total} missed checkout, {hr_review_hours_total} short/insufficient hours) "
+            f"{total_review_items} HR-review-pending item(s) "
+            f"({unresolved_total} missed checkout, {hr_review_hours_total} short/insufficient hours, {pending_ot_total} pending overtime [{pending_ot_hours_total}h]) "
             f"across {affected_emps} employee(s) require HR review before publishing payroll."
             if total_review_items > 0
             else None
@@ -807,6 +859,61 @@ async def generate_payroll_run(body: PayrollRunIn, user: dict = Depends(require_
     return {**run_doc, "slips_generated": len(slips)}
 
 
+@router.post("/payroll/runs/{run_id}/regenerate")
+async def regenerate_payroll_run(
+    run_id: str,
+    body: Optional[PayrollRunIn] = None,
+    user: dict = Depends(require_roles("hr_admin", "org_admin")),
+):
+    """Regenerate an unlocked, unpublished draft/stale payroll run with current overtime eligibility."""
+    oid = org_id_of(user)
+    run = await db.payroll_runs.find_one({"id": run_id, "org_id": oid}, NO_ID)
+    if not run:
+        raise HTTPException(404, "Payroll run not found")
+    if run.get("locked") or run.get("published"):
+        raise HTTPException(409, "Published or locked payroll runs are immutable and cannot be regenerated")
+
+    payload = body or PayrollRunIn(month=run["month"])
+    if payload.month != run["month"]:
+        raise HTTPException(400, "Regeneration month must match the existing payroll run month")
+
+    statutory, slips = await _build_payroll_preview_rows(oid, payload)
+    total_gross = money(sum((D(s["gross_earnings"]) for s in slips), Decimal("0.00")))
+    total_net = money(sum((D(s["net_pay_str"]) for s in slips), Decimal("0.00")))
+    ts = now_utc().isoformat()
+
+    await db.payroll_runs.update_one(
+        {"id": run_id, "org_id": oid, "locked": {"$ne": True}, "published": {"$ne": True}},
+        {
+            "$set": {
+                "status": "draft",
+                "stale_draft": False,
+                "stale_reason": None,
+                "employee_count": len(slips),
+                "total_gross": str(total_gross),
+                "total_net": str(total_net),
+                "statutory_snapshot": statutory,
+                "regenerated_by": user["id"],
+                "regenerated_at": ts,
+            }
+        },
+    )
+    for s in slips:
+        slip_doc = {
+            "id": new_id(),
+            "org_id": oid,
+            "run_id": run_id,
+            "published": False,
+            "status": "draft",
+            "created_at": ts,
+            **s,
+        }
+        await db.payslips.replace_one({"org_id": oid, "user_id": s["user_id"], "month": run["month"]}, slip_doc, upsert=True)
+
+    await record_audit(oid, user["id"], "payroll_regenerate", "payroll_run", run_id, after={"month": run["month"], "total_net": str(total_net)})
+    return {"ok": True, "id": run_id, "month": run["month"], "status": "draft", "stale_draft": False, "total_gross": str(total_gross), "total_net": str(total_net), "slips_generated": len(slips)}
+
+
 @router.post("/payroll/runs/{run_id}/approve")
 async def approve_payroll_run(run_id: str, user: dict = Depends(require_roles("org_admin", "principal", "hr_admin"))):
     oid = org_id_of(user)
@@ -834,8 +941,16 @@ async def publish_payroll_run(
         raise HTTPException(404, "Payroll run not found")
     if run.get("status") not in ("approved", "published"):
         raise HTTPException(400, "Payroll run must be approved before publication")
-    # Stage 5F.2E.3B + 3C + 3D.1: Always count HR-review-pending attendance (both short/insufficient hours
-    # AND unresolved missed checkouts) for strict gate, override reason & audit trail before finalization.
+    if run.get("stale_draft") is True and not run.get("published"):
+        raise HTTPException(
+            409,
+            f"Payroll draft for {run['month']} is stale because overtime approvals changed after generation. "
+            "Please regenerate and re-approve the payroll run before publishing.",
+        )
+    org = await db.organisations.find_one({"id": oid}, NO_ID) or {}
+    from services.overtime_service import resolve_overtime_payout_mode
+    ot_mode = resolve_overtime_payout_mode(org.get("attendance_policy") or {})
+    # Stage 5F.2E.3B + 3C + 3D.1 + 10B: Always count HR-review-pending attendance AND pending overtime
     pending_hr_cnt = await db.attendance.count_documents(
         {
             "org_id": oid,
@@ -847,21 +962,33 @@ async def publish_payroll_run(
             ],
         }
     )
+    pending_ot_cnt = (
+        await db.attendance.count_documents(
+            {
+                "org_id": oid,
+                "date": {"$regex": f"^{run['month']}"},
+                "overtime_hours": {"$gt": 0},
+                "overtime_approval_status": {"$in": ["pending", None, ""]},
+            }
+        )
+        if ot_mode == "approved_only"
+        else 0
+    )
+    total_gate_cnt = pending_hr_cnt + pending_ot_cnt
     clean_ack_reason = (acknowledge_reason or "").strip() or None
-    if pending_hr_cnt > 0:
+    if total_gate_cnt > 0:
         if not acknowledge_hr_review:
             raise HTTPException(
                 409,
-                f"{pending_hr_cnt} HR-review-pending attendance record(s) exist for {run['month']}. "
+                f"{total_gate_cnt} pending HR review item(s) ({pending_hr_cnt} attendance, {pending_ot_cnt} overtime) exist for {run['month']}. "
                 "Resolve them or pass acknowledge_hr_review=true with acknowledge_reason to finalize payroll.",
             )
         if not clean_ack_reason or len(clean_ack_reason) < 3:
             raise HTTPException(
                 400,
-                "An explicit acknowledge_reason (at least 3 characters) is required when publishing payroll with HR-review-pending attendance.",
+                "An explicit acknowledge_reason (at least 3 characters) is required when publishing payroll with pending HR review items.",
             )
     # Part D: Enforce versioned statutory validation gate & restrict demonstration payroll to isolated test/demo orgs
-    org = await db.organisations.find_one({"id": oid}, NO_ID) or {}
     stat_cfg = org.get("payroll_statutory_config") or {}
     if demo_mode:
         if not _is_isolated_demo_org(org):
@@ -1241,7 +1368,10 @@ async def unified_report_export(
         for r in await db.rosters.find(q, NO_ID).to_list(1000):
             w.writerow([r.get("scope"), r.get("department"), r.get("user_id") or "", r.get("shift_name"), r.get("effective_from"), r.get("effective_to") or ""])
     elif report_type == "overtime":
-        w.writerow(["Date", "User ID", "Status", "Hours", "Overtime Hours"])
+        from services.overtime_service import compute_record_overtime_breakdown, resolve_overtime_payout_mode
+        org_doc = await db.organisations.find_one({"id": oid}, NO_ID) or {}
+        ot_mode = resolve_overtime_payout_mode(org_doc.get("attendance_policy") or {})
+        w.writerow(["Date", "User ID", "Status", "Classification", "Hours", "Recorded Overtime", "Approval Status", "Approved Hours", "Payable Hours"])
         ot_q: dict[str, Any] = {"org_id": oid, "date": {"$regex": f"^{month_prefix}"}, "overtime_hours": {"$gt": 0}}
         if user.get("role") == "hod":
             dept_uids = [
@@ -1250,10 +1380,74 @@ async def unified_report_export(
             ]
             ot_q["user_id"] = {"$in": dept_uids}
         for a in await db.attendance.find(ot_q, NO_ID).to_list(5000):
-            w.writerow([a.get("date"), a.get("user_id"), a.get("status"), a.get("hours", 0), a.get("overtime_hours", 0)])
+            bd = compute_record_overtime_breakdown(a, ot_mode)
+            w.writerow([
+                a.get("date"),
+                a.get("user_id"),
+                a.get("status"),
+                a.get("attendance_classification", a.get("status")),
+                a.get("hours", 0),
+                float(bd["recorded_hours"]),
+                bd["effective_status"],
+                float(bd["approved_hours"]),
+                float(bd["payable_hours"]),
+            ])
 
     return Response(
         content=buf.getvalue(),
         media_type="text/csv",
         headers={"Content-Disposition": f'attachment; filename="clockin_{report_type}_{month_prefix}.csv"'},
     )
+
+
+class OvertimeDecisionIn(BaseModel):
+    action: Literal["approve", "partial", "reject"]
+    approved_hours: Optional[float] = Field(default=None, ge=0.0, le=24.0)
+    remarks: Optional[str] = Field(default=None, max_length=300)
+
+
+@router.get("/overtime/approvals")
+async def get_overtime_approvals_queue(
+    status: Optional[str] = Query(default="all"),
+    from_date: Optional[str] = Query(default=None),
+    to_date: Optional[str] = Query(default=None),
+    department: Optional[str] = Query(default=None),
+    search: Optional[str] = Query(default=None),
+    user: dict = Depends(require_roles("hr_admin", "org_admin", "principal")),
+):
+    from services.overtime_service import list_overtime_approvals
+    return await list_overtime_approvals(
+        org_id_of(user),
+        status_filter=status,
+        from_date=from_date,
+        to_date=to_date,
+        department=department,
+        search=search,
+    )
+
+
+@router.post("/overtime/approvals/{attendance_id}/decide")
+async def post_overtime_approval_decision(
+    attendance_id: str,
+    body: OvertimeDecisionIn,
+    user: dict = Depends(require_roles("hr_admin", "org_admin", "principal")),
+):
+    from services.overtime_service import decide_overtime_approval
+    return await decide_overtime_approval(
+        org_id_of(user),
+        attendance_id,
+        action=body.action,
+        approved_hours=body.approved_hours,
+        remarks=body.remarks,
+        actor=user,
+    )
+
+
+@router.get("/overtime/approvals/history")
+async def get_overtime_approvals_history(
+    limit: int = Query(default=50, ge=1, le=200),
+    user: dict = Depends(require_roles("hr_admin", "org_admin", "principal")),
+):
+    oid = org_id_of(user)
+    rows = await db.overtime_approvals.find({"org_id": oid}, NO_ID).sort("decided_at", -1).limit(limit).to_list(limit)
+    return {"items": rows}

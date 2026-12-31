@@ -207,6 +207,9 @@ class OrgPolicyIn(BaseModel):
     block_punch_without_campus: Optional[bool] = None
     weekly_off_work_exempt_penalties: Optional[bool] = None
     holiday_work_exempt_penalties: Optional[bool] = None
+    overtime_payout_mode: Optional[Literal["disabled", "approved_only", "auto"]] = None
+    overtime_hourly_multiplier: Optional[str] = None
+    allow_overtime_self_approval: Optional[bool] = None
 
 
 _POLICY_LOCKS: dict[str, asyncio.Lock] = {}
@@ -241,6 +244,9 @@ async def update_org_attendance_policy(
 ):
     oid = org_id_of(user)
     updates = {k: v for k, v in body.model_dump().items() if v is not None}
+    if "overtime_hourly_multiplier" in updates:
+        from services.overtime_service import validate_overtime_multiplier
+        updates["overtime_hourly_multiplier"] = validate_overtime_multiplier(updates["overtime_hourly_multiplier"])
     geofence_val = updates.pop("geofence", None)
 
     now_iso = now_utc().isoformat()

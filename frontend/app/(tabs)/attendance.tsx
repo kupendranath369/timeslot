@@ -330,17 +330,34 @@ export default function Attendance() {
           {Number(selLog?.overtime_hours || 0) > 0 && (
             <View
               testID="selected-date-overtime"
-              style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingTop: 2 }}
+              style={{ gap: 4, paddingTop: 4, borderTopWidth: 1, borderTopColor: "#C7ECE5" }}
             >
-              <View>
-                <Text style={{ fontFamily: serifFont, fontSize: 15, color: colors.onSurface }}>Overtime (Recorded)</Text>
-                <Text style={{ fontFamily: serifFont, fontSize: 11, color: colors.muted }}>
-                  Subject to institutional policy & HR approval
+              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+                <Text style={{ fontFamily: serifFont, fontSize: 15, fontWeight: "700", color: colors.onSurface }}>
+                  Overtime (Recorded)
+                </Text>
+                <Text style={{ fontFamily: serifFont, fontSize: 17, fontWeight: "700", color: "#047857" }}>
+                  {selLog.overtime_hours} hrs
                 </Text>
               </View>
-              <Text style={{ fontFamily: serifFont, fontSize: 17, fontWeight: "700", color: "#047857" }}>
-                {selLog.overtime_hours} hrs
-              </Text>
+              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 6 }}>
+                <Text style={{ fontFamily: serifFont, fontSize: 12, color: colors.muted }} testID="selected-date-overtime-status">
+                  Status: {formatStatusLabel(selLog.overtime_approval_status || "pending")}
+                </Text>
+                <Text style={{ fontFamily: serifFont, fontSize: 12, color: colors.onSurface }}>
+                  Approved: {selLog.overtime_approved_hours ?? 0}h · Payable: {selLog.overtime_payable_hours ?? 0}h
+                </Text>
+              </View>
+              {selLog.overtime_approval_status === "rejected" && !!selLog.overtime_remarks && (
+                <Text style={{ fontFamily: serifFont, fontSize: 12, color: "#DC2626" }} testID="selected-date-overtime-rejection">
+                  Rejection reason: {selLog.overtime_remarks}
+                </Text>
+              )}
+              {(!selLog.overtime_approval_status || selLog.overtime_approval_status === "pending" || selLog.overtime_approval_status === "track_only") && (
+                <Text style={{ fontFamily: serifFont, fontSize: 11, color: colors.muted }}>
+                  Recorded overtime is not guaranteed payment until approved under institutional policy.
+                </Text>
+              )}
             </View>
           )}
         </View>

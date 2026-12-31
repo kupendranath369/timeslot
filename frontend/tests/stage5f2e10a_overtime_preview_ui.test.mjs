@@ -20,7 +20,7 @@ test("2. Employee Attendance details display Recorded Overtime and Weekly Off / 
   const src = fs.readFileSync(path.join(FRONTEND_ROOT, "app/(tabs)/attendance.tsx"), "utf8");
   assert.match(src, /testID="selected-date-overtime"/);
   assert.match(src, /Overtime \(Recorded\)/);
-  assert.match(src, /Subject to institutional policy & HR approval/);
+  assert.match(src, /Recorded overtime is not guaranteed payment/);
   assert.match(src, /weekly_off_work/);
   assert.match(src, /holiday_work/);
 });

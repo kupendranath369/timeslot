@@ -1056,7 +1056,18 @@ async def attendance_month(month: str = Query(..., pattern=r"^\d{4}-\d{2}$"), us
             counts[st] += 1
         days.append({"date": k, "status": st, "holiday": hol.get(k)})
         d += timedelta(days=1)
-    logs = sorted(recs, key=lambda r: r["date"], reverse=True)
+    from services.overtime_service import compute_record_overtime_breakdown, resolve_overtime_payout_mode
+    ot_mode = resolve_overtime_payout_mode(org_policy)
+    logs = []
+    for r in sorted(recs, key=lambda x: x["date"], reverse=True):
+        bd = compute_record_overtime_breakdown(r, ot_mode)
+        logs.append({
+            **r,
+            "overtime_approval_status": bd["effective_status"],
+            "overtime_approved_hours": float(bd["approved_hours"]),
+            "overtime_payable_hours": float(bd["payable_hours"]),
+            "overtime_payout_mode": ot_mode,
+        })
     total_hours = round(sum(r.get("hours") or 0 for r in recs), 1)
     overtime_hours = round(sum(r.get("overtime_hours") or 0 for r in recs), 1)
     early_departures = sum(1 for r in recs if r.get("early_departure"))

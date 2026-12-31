@@ -8,6 +8,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { API_BASE, api, authHeaders, buildAuthorizedUrl } from "@/src/api";
 import { useAuth } from "@/src/auth";
 import { AttendancePoliciesCard } from "@/src/components/AttendancePoliciesCard";
+import { OvertimeApprovalsPanel } from "@/src/components/OvertimeApprovalsPanel";
 import { ShiftManagementPanel } from "@/src/components/ShiftManagementPanel";
 import { StackHeader } from "@/src/components/StackHeader";
 import {
@@ -898,6 +899,7 @@ export default function OrgAdminPortal() {
             </Card>
 
             <AttendancePoliciesCard policy={attPolicyQ.data} />
+            <OvertimeApprovalsPanel policy={attPolicyQ.data} />
 
             <Card style={{ gap: spacing.md }}>
               <T variant="h3">Attendance Channels &amp; Hardware Mode</T>

@@ -71,6 +71,9 @@ DEFAULT_EXTENDED_POLICY: dict[str, Any] = {
     "break_paid": True,                     # Only deduct when break_deduction_enabled=True AND break_paid=False
     "min_hours_for_break_deduction": 6.0,   # Only deduct unpaid break on shifts >= 6h
     "overtime_after_hours": 9.0,
+    "overtime_payout_mode": "approved_only",  # disabled | approved_only | auto
+    "overtime_hourly_multiplier": "1.50",
+    "allow_overtime_self_approval": False,
     "weekly_off_work_exempt_penalties": True,
     "holiday_work_exempt_penalties": True,
     "allow_overnight_shifts": True,
@@ -1372,6 +1375,8 @@ async def record_unified_punch(
                         "missed_checkout_action": str(policy.get("missed_checkout_action") or "flag_for_review"),
                         "weekly_off_work_exempt_penalties": bool(policy.get("weekly_off_work_exempt_penalties", True)),
                         "holiday_work_exempt_penalties": bool(policy.get("holiday_work_exempt_penalties", True)),
+                        "overtime_payout_mode": str(policy.get("overtime_payout_mode") or "approved_only"),
+                        "overtime_hourly_multiplier": str(policy.get("overtime_hourly_multiplier") or "1.50"),
                     },
                     "last_punch_at": server_now.isoformat(),
                 }
@@ -1466,6 +1471,16 @@ async def record_unified_punch(
             if cls_res["hr_review_required"] and next_verif == "verified":
                 next_verif = "needs_hr_review"
 
+            from services.overtime_service import FINALIZED_OT_STATUSES, initial_overtime_state
+            existing_ot_status = str(rec.get("overtime_approval_status") or "").lower()
+            if existing_ot_status in FINALIZED_OT_STATUSES:
+                ot_state = {
+                    "overtime_approval_status": existing_ot_status,
+                    "overtime_approved_hours": min(ot_h, float(rec.get("overtime_approved_hours") or 0.0)),
+                }
+            else:
+                ot_state = initial_overtime_state(ot_h, hist_policy)
+
             update_doc = {
                 "punch_in": min(rec["punch_in"], in_dt.isoformat()),
                 "sessions": sessions,
@@ -1477,6 +1492,10 @@ async def record_unified_punch(
                 "break_hours": break_h,
                 "deducted_break_hours": ded_break_h,
                 "overtime_hours": ot_h,
+                "overtime_approval_status": ot_state["overtime_approval_status"],
+                "overtime_approved_hours": ot_state["overtime_approved_hours"],
+                "additional_work_hours": work_h if nwd_out["is_non_working_day"] else 0.0,
+                "comp_off_eligible_candidate": bool(nwd_out["is_non_working_day"] and work_h > 0),
                 "early_departure": early_dep,
                 "early_departure_minutes": early_departure_minutes,
                 "status": new_status,

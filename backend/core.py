@@ -107,6 +107,9 @@ DEFAULT_ATTENDANCE_POLICY = {
     "max_gps_accuracy_m": 150,
     "block_punch_without_campus": True,
     "overtime_after_hours": 9.0,
+    "overtime_payout_mode": "approved_only",  # disabled | approved_only | auto
+    "overtime_hourly_multiplier": "1.50",
+    "allow_overtime_self_approval": False,
     "half_day_hours": 4.5,
     "early_departure_grace_min": 15,
     "weekly_off_days": [5, 6],  # 0=Mon .. 6=Sun (Sat, Sun)
