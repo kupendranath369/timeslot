@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from "react";
-import { ActivityIndicator, Pressable, StyleSheet, View } from "react-native";
+import { ActivityIndicator, Pressable, ScrollView, StyleSheet, View } from "react-native";
 import { Ionicons } from "@react-native-vector-icons/ionicons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/src/api";
@@ -8,13 +8,16 @@ import { radius, spacing, useTheme } from "@/src/theme";
 import { Button, Card, Field, T } from "./ui";
 import {
   EMPTY_SALARY_DRAFT,
+  SalaryBreakupTemplate,
   SalaryFormDraft,
+  applyBreakupTemplateToGross,
   computeAnnualisedGrossPaise,
   computeDraftMonthlyGrossPaise,
   formatINR,
   hydrateDraftFromStructure,
   isSalaryDraftDirty,
   paiseToDecimalString,
+  parseMoneyToPaise,
   validateSalaryDraft,
 } from "../utils/salaryFormatting";
 
@@ -30,6 +33,9 @@ interface EditOverlay {
   draft: SalaryFormDraft;
 }
 
+type StatusFilter = "all" | "configured" | "not_configured" | "pending_revision";
+type EntryMode = "detailed" | "gross_template";
+
 export function SalaryStructureCard({ employees, allowed, toast }: Props) {
   const { colors } = useTheme();
   const { user } = useAuth();
@@ -37,10 +43,27 @@ export function SalaryStructureCard({ employees, allowed, toast }: Props) {
   const orgId = user?.org_id ?? "unknown";
   const todayIso = useMemo(() => new Date().toISOString().slice(0, 10), []);
 
+  // Dashboard filters
+  const [searchText, setSearchText] = useState("");
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
+  const [deptFilter, setDeptFilter] = useState<string>("all");
+  const [desigFilter, setDesigFilter] = useState<string>("all");
+
+  // Selection & editor state
   const [explicitEmpId, setExplicitEmpId] = useState<string>("");
   const [pendingSwitchEmpId, setPendingSwitchEmpId] = useState<string | null>(null);
   const [editOverlay, setEditOverlay] = useState<EditOverlay | null>(null);
   const [configuringForEmpId, setConfiguringForEmpId] = useState<string | null>(null);
+  const [entryMode, setEntryMode] = useState<EntryMode>("detailed");
+  const [grossInput, setGrossInput] = useState<string>("");
+  const [selectedTemplateId, setSelectedTemplateId] = useState<string>("");
+  const [showTplBuilder, setShowTplBuilder] = useState(false);
+  const [newTplName, setNewTplName] = useState("");
+  const [newTplBasic, setNewTplBasic] = useState("50");
+  const [newTplHra, setNewTplHra] = useState("25");
+  const [newTplDa, setNewTplDa] = useState("10");
+  const [newTplSpl, setNewTplSpl] = useState("15");
+  const [confirmingSave, setConfirmingSave] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
   const selectedEmpId = explicitEmpId || employees[0]?.id || "";
@@ -48,6 +71,12 @@ export function SalaryStructureCard({ employees, allowed, toast }: Props) {
   const allStructuresQ = useQuery({
     queryKey: ["hr-sal-structures-all", orgId],
     queryFn: () => api<any>("/payroll/structures"),
+    enabled: allowed,
+  });
+
+  const templatesQ = useQuery({
+    queryKey: ["hr-sal-templates", orgId],
+    queryFn: () => api<{ templates: SalaryBreakupTemplate[] }>("/payroll/salary-templates"),
     enabled: allowed,
   });
 
@@ -79,6 +108,7 @@ export function SalaryStructureCard({ employees, allowed, toast }: Props) {
 
   const updateDraft = (updater: (prev: SalaryFormDraft) => SalaryFormDraft) => {
     if (!dataReady) return;
+    setConfirmingSave(false);
     setEditOverlay({
       empId: selectedEmpId,
       serverKey,
@@ -96,13 +126,30 @@ export function SalaryStructureCard({ employees, allowed, toast }: Props) {
     [employees, selectedEmpId],
   );
 
+  const dashboardItems: any[] = useMemo(() => allStructuresQ.data?.items ?? [], [allStructuresQ.data]);
   const summaryByEmpId = useMemo(() => {
     const map: Record<string, any> = {};
-    for (const item of allStructuresQ.data?.items ?? []) {
+    for (const item of dashboardItems) {
       map[item.user_id] = item;
     }
     return map;
-  }, [allStructuresQ.data]);
+  }, [dashboardItems]);
+
+  const filteredDashboardItems = useMemo(() => {
+    const q = searchText.trim().toLowerCase();
+    return dashboardItems.filter((item) => {
+      if (statusFilter === "configured" && !item.configured) return false;
+      if (statusFilter === "not_configured" && item.configured) return false;
+      if (statusFilter === "pending_revision" && !item.pending_revision) return false;
+      if (deptFilter !== "all" && item.department !== deptFilter) return false;
+      if (desigFilter !== "all" && item.designation !== desigFilter) return false;
+      if (q) {
+        const hay = `${item.employee_name ?? ""} ${item.employee_code ?? ""} ${item.department ?? ""} ${item.designation ?? ""}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [dashboardItems, searchText, statusFilter, deptFilter, desigFilter]);
 
   function handleSelectEmployee(empId: string) {
     if (empId === selectedEmpId) return;
@@ -117,8 +164,62 @@ export function SalaryStructureCard({ employees, allowed, toast }: Props) {
     setPendingSwitchEmpId(null);
     setEditOverlay(null);
     setConfiguringForEmpId(null);
+    setConfirmingSave(false);
     setFormError(null);
     setExplicitEmpId(empId);
+  }
+
+  const templates: SalaryBreakupTemplate[] = useMemo(() => templatesQ.data?.templates ?? [], [templatesQ.data]);
+  const activeTemplate = useMemo(
+    () => templates.find((t) => t.id === selectedTemplateId) ?? templates[0] ?? null,
+    [templates, selectedTemplateId],
+  );
+
+  const saveTemplateMut = useMutation({
+    mutationFn: async () => {
+      if (!newTplName.trim()) throw new Error("Template name is required");
+      const nextList: SalaryBreakupTemplate[] = [
+        ...templates,
+        {
+          name: newTplName.trim(),
+          basic_pct: newTplBasic.trim() || "0",
+          hra_pct: newTplHra.trim() || "0",
+          da_pct: newTplDa.trim() || "0",
+          special_allowance_pct: newTplSpl.trim() || "0",
+        },
+      ];
+      return api<any>("/payroll/salary-templates", { method: "PUT", body: nextList });
+    },
+    onSuccess: (res) => {
+      setNewTplName("");
+      setShowTplBuilder(false);
+      if (res?.templates?.length) {
+        setSelectedTemplateId(res.templates[res.templates.length - 1].id ?? "");
+      }
+      qc.invalidateQueries({ queryKey: ["hr-sal-templates", orgId] });
+      toast("Salary breakup template saved");
+    },
+    onError: (e: any) => toast(e?.message ?? "Could not save template", "error"),
+  });
+
+  function applySelectedTemplate() {
+    if (!activeTemplate) {
+      setFormError("Configure an institutional salary breakup template first.");
+      return;
+    }
+    const split = applyBreakupTemplateToGross(grossInput, activeTemplate);
+    if (!split) {
+      setFormError("Enter a valid non-negative monthly gross salary.");
+      return;
+    }
+    setFormError(null);
+    updateDraft((d) => ({
+      ...d,
+      basic: split.basic,
+      hra: split.hra,
+      da: split.da,
+      special_allowance: split.special_allowance,
+    }));
   }
 
   const saveSalaryStructure = useMutation({
@@ -138,10 +239,17 @@ export function SalaryStructureCard({ employees, allowed, toast }: Props) {
           da: draft.da.trim() || "0.00",
           special_allowance: draft.special_allowance.trim() || "0.00",
           other_earnings: draft.other_earnings.trim() || "0.00",
+          additional_allowances: draft.additional_allowances.map((a) => ({
+            name: a.name.trim(),
+            amount: a.amount.trim() || "0.00",
+            taxable: a.taxable,
+          })),
           epf_applicable: draft.epf_applicable,
           esi_applicable: draft.esi_applicable,
           pt_applicable: draft.pt_applicable,
           revision_reason: draft.revision_reason.trim() || "Salary structure update",
+          entry_mode: entryMode,
+          template_name: entryMode === "gross_template" ? activeTemplate?.name ?? null : null,
           expected_version: expectedVersion,
         },
       });
@@ -150,6 +258,7 @@ export function SalaryStructureCard({ employees, allowed, toast }: Props) {
       setFormError(null);
       setEditOverlay(null);
       setConfiguringForEmpId(null);
+      setConfirmingSave(false);
       qc.invalidateQueries({ queryKey: ["hr-sal-struct", orgId, selectedEmpId] });
       qc.invalidateQueries({ queryKey: ["hr-sal-structures-all", orgId] });
       qc.invalidateQueries({ queryKey: ["hr-payroll-preview"] });
@@ -166,6 +275,7 @@ export function SalaryStructureCard({ employees, allowed, toast }: Props) {
     onError: (e: any) => {
       const msg = e?.message ?? "Could not save salary structure";
       setFormError(msg);
+      setConfirmingSave(false);
       toast(msg, "error");
     },
   });
@@ -177,69 +287,198 @@ export function SalaryStructureCard({ employees, allowed, toast }: Props) {
   const liveAnnualisedGrossPaise =
     liveMonthlyGrossPaise !== null ? computeAnnualisedGrossPaise(liveMonthlyGrossPaise) : null;
 
+  const prevGrossRaw = salStructQ.data?.structure?.fixed_monthly_gross;
+  const prevGrossPaise = isConfigured && prevGrossRaw ? parseMoneyToPaise(prevGrossRaw) : null;
+
+  const incrementPaise =
+    prevGrossPaise !== null && liveMonthlyGrossPaise !== null ? liveMonthlyGrossPaise - prevGrossPaise : null;
+  const incrementPct =
+    prevGrossPaise !== null && prevGrossPaise > 0 && incrementPaise !== null
+      ? ((incrementPaise / prevGrossPaise) * 100).toFixed(2)
+      : null;
+
   const revisions: any[] = dataReady ? salStructQ.data?.revisions ?? [] : [];
   const upcomingRevisions: any[] = dataReady ? salStructQ.data?.upcoming_revisions ?? [] : [];
+  const selectedDashboardMeta = summaryByEmpId[selectedEmpId];
 
   return (
     <Card style={{ gap: spacing.md }} testID="salary-structure-card">
       <View style={styles.headerRow}>
         <View style={{ flex: 1 }}>
-          <T variant="h3">Individual Employee Salary Structure</T>
+          <T variant="h3">Employee Salary Management Dashboard</T>
           <T variant="caption" color="muted">
-            Organisation-scoped employee salary structures, effective dates, and revision history.
+            Manual salary configuration (optional for registration, attendance &amp; leave; required before payroll finalisation).
           </T>
         </View>
-        {allStructuresQ.data && (
+      </View>
+
+      {/* 4 Summary Cards */}
+      {allStructuresQ.data && (
+        <View style={styles.summaryGrid} testID="salary-dashboard-summary-cards">
+          <View style={[styles.kpiCard, { backgroundColor: colors.surfaceSecondary, borderColor: colors.border }]}>
+            <T variant="caption" color="muted">Total Employees</T>
+            <T variant="h3" color="onSurface">{allStructuresQ.data.employee_count}</T>
+          </View>
+          <View style={[styles.kpiCard, { backgroundColor: colors.successSoft, borderColor: colors.border }]}>
+            <T variant="caption" color="muted">Salary Configured</T>
+            <T variant="h3" color="success">{allStructuresQ.data.configured_count}</T>
+          </View>
+          <View
+            style={[
+              styles.kpiCard,
+              {
+                backgroundColor: allStructuresQ.data.unconfigured_count > 0 ? colors.warningSoft : colors.surfaceSecondary,
+                borderColor: allStructuresQ.data.unconfigured_count > 0 ? colors.warning : colors.border,
+              },
+            ]}
+          >
+            <T variant="caption" color="muted">Salary Not Configured</T>
+            <T variant="h3" color={allStructuresQ.data.unconfigured_count > 0 ? "warning" : "onSurface"}>
+              {allStructuresQ.data.unconfigured_count}
+            </T>
+          </View>
           <View
             testID="org-configured-gross-badge"
-            style={[styles.summaryBadge, { backgroundColor: colors.brandTertiary, borderColor: colors.border }]}
+            style={[styles.kpiCard, { backgroundColor: colors.brandTertiary, borderColor: colors.border }]}
           >
             <T variant="caption" color="muted">Combined Configured Gross</T>
-            <T variant="bodyMedium" color="brandPrimary">
+            <T variant="h3" color="brandPrimary">
               {formatINR(allStructuresQ.data.configured_monthly_gross_total)} / mo
             </T>
             <T variant="caption" color="muted">
               {allStructuresQ.data.configured_count}/{allStructuresQ.data.employee_count} configured
             </T>
           </View>
-        )}
-      </View>
+        </View>
+      )}
 
-      <T variant="label">Select Employee</T>
-      <View style={styles.pillRow}>
-        {employees.map((e: any) => {
-          const sel = selectedEmpId === e.id;
-          const meta = summaryByEmpId[e.id];
-          const subLabel = meta
-            ? meta.configured
-              ? formatINR(meta.fixed_monthly_gross, false)
-              : "Not configured"
-            : "";
-          return (
+      {/* Search & Filter Controls */}
+      <View style={{ gap: spacing.xs }} testID="salary-dashboard-filters">
+        <Field
+          label="Search Employee (Name, ID, Department, Designation)"
+          testID="salary-dashboard-search"
+          value={searchText}
+          onChangeText={setSearchText}
+          placeholder="Search EMP5D01, Assistant Professor..."
+        />
+        <View style={styles.pillRow}>
+          {(
+            [
+              ["all", "All"],
+              ["configured", "Configured"],
+              ["not_configured", "Not Configured"],
+              ["pending_revision", "Pending Revision"],
+            ] as const
+          ).map(([key, label]) => (
             <Pressable
-              key={e.id}
-              testID={`sal-emp-pill-${e.employee_code}`}
-              onPress={() => handleSelectEmployee(e.id)}
+              key={key}
+              testID={`sal-filter-${key}`}
+              onPress={() => setStatusFilter(key)}
               style={[
-                styles.empPill,
+                styles.filterPill,
                 {
-                  backgroundColor: sel ? colors.brandPrimary : colors.surfaceSecondary,
-                  borderColor: sel ? colors.brandPrimary : colors.border,
+                  backgroundColor: statusFilter === key ? colors.brandPrimary : colors.surfaceSecondary,
+                  borderColor: colors.border,
                 },
               ]}
             >
-              <T variant="caption" color={sel ? "#FFFFFF" : "onSurface"} style={{ fontWeight: "600" }}>
-                {e.name} ({e.employee_code})
-              </T>
-              {!!subLabel && (
-                <T variant="caption" color={sel ? "#E0F2FE" : "muted"} style={{ fontSize: 11 }}>
-                  {e.designation} · {subLabel}
-                </T>
-              )}
+              <T variant="caption" color={statusFilter === key ? "#FFFFFF" : "onSurface"}>{label}</T>
             </Pressable>
-          );
-        })}
+          ))}
+          {(allStructuresQ.data?.departments ?? []).length > 1 && (
+            <Pressable
+              onPress={() => {
+                const depts: string[] = ["all", ...(allStructuresQ.data?.departments ?? [])];
+                setDeptFilter(depts[(depts.indexOf(deptFilter) + 1) % depts.length]);
+              }}
+              style={[styles.filterPill, { backgroundColor: colors.surfaceSecondary, borderColor: colors.border }]}
+            >
+              <T variant="caption" color="onSurface">Dept: {deptFilter === "all" ? "All" : deptFilter}</T>
+            </Pressable>
+          )}
+          {(allStructuresQ.data?.designations ?? []).length > 1 && (
+            <Pressable
+              onPress={() => {
+                const desigs: string[] = ["all", ...(allStructuresQ.data?.designations ?? [])];
+                setDesigFilter(desigs[(desigs.indexOf(desigFilter) + 1) % desigs.length]);
+              }}
+              style={[styles.filterPill, { backgroundColor: colors.surfaceSecondary, borderColor: colors.border }]}
+            >
+              <T variant="caption" color="onSurface">Role: {desigFilter === "all" ? "All" : desigFilter}</T>
+            </Pressable>
+          )}
+        </View>
       </View>
+
+      {/* Employee-Wise Salary Table */}
+      {filteredDashboardItems.length > 0 && (
+        <ScrollView horizontal showsHorizontalScrollIndicator testID="salary-dashboard-table">
+          <View style={[styles.table, { borderColor: colors.border }]}>
+            <View style={[styles.tRow, styles.tHeader, { backgroundColor: colors.brandTertiary, borderBottomColor: colors.border }]}>
+              <T variant="caption" style={[styles.colEmp, styles.th]}>Employee</T>
+              <T variant="caption" style={[styles.colDept, styles.th]}>Department / Role</T>
+              <T variant="caption" style={[styles.colNum, styles.th]}>Monthly Gross</T>
+              <T variant="caption" style={[styles.colNum, styles.th]}>Annualised Gross</T>
+              <T variant="caption" style={[styles.colDate, styles.th]}>Effective</T>
+              <T variant="caption" style={[styles.colStatus, styles.th]}>Status</T>
+              <T variant="caption" style={[styles.colAct, styles.th]}>Action</T>
+            </View>
+            {filteredDashboardItems.map((item: any) => {
+              const sel = selectedEmpId === item.user_id;
+              return (
+                <View
+                  key={item.user_id}
+                  testID={`sal-dash-row-${item.employee_code}`}
+                  style={[
+                    styles.tRow,
+                    {
+                      borderBottomColor: colors.divider,
+                      backgroundColor: sel ? colors.surfaceSecondary : colors.surface,
+                    },
+                  ]}
+                >
+                  <View style={styles.colEmp}>
+                    <T variant="caption" color="onSurface" style={{ fontWeight: "600" }}>{item.employee_name}</T>
+                    <T variant="caption" color="muted">{item.employee_code}</T>
+                  </View>
+                  <View style={styles.colDept}>
+                    <T variant="caption" color="onSurface">{item.department}</T>
+                    <T variant="caption" color="muted">{item.designation}</T>
+                  </View>
+                  <T variant="caption" style={styles.colNum}>
+                    {item.configured ? formatINR(item.fixed_monthly_gross) : "—"}
+                  </T>
+                  <T variant="caption" style={styles.colNum}>
+                    {item.configured ? formatINR(item.annualised_gross) : "—"}
+                  </T>
+                  <T variant="caption" style={styles.colDate}>
+                    {item.effective_from || "—"}
+                  </T>
+                  <View style={styles.colStatus}>
+                    <T variant="caption" color={item.configured ? "success" : "warning"} style={{ fontWeight: "600" }}>
+                      {item.configured ? "Configured" : "Salary Not Configured"}
+                    </T>
+                    {item.pending_revision && (
+                      <T variant="caption" color="brandPrimary" style={{ fontSize: 11 }}>
+                        Rev {item.next_revision_effective_from}
+                      </T>
+                    )}
+                  </View>
+                  <View style={styles.colAct}>
+                    <Button
+                      small
+                      variant={sel ? "primary" : "secondary"}
+                      title={item.configured ? "Edit Salary" : "Configure Salary"}
+                      testID={`sal-emp-pill-${item.employee_code}`}
+                      onPress={() => handleSelectEmployee(item.user_id)}
+                    />
+                  </View>
+                </View>
+              );
+            })}
+          </View>
+        </ScrollView>
+      )}
 
       {/* Unsaved changes protection banner */}
       {pendingSwitchEmpId && (
@@ -254,20 +493,8 @@ export function SalaryStructureCard({ employees, allowed, toast }: Props) {
             </T>
           </View>
           <View style={{ flexDirection: "row", gap: 8 }}>
-            <Button
-              small
-              variant="secondary"
-              title="Stay & Edit"
-              testID="salary-stay-btn"
-              onPress={() => setPendingSwitchEmpId(null)}
-            />
-            <Button
-              small
-              variant="danger"
-              title="Discard & Switch"
-              testID="salary-discard-switch-btn"
-              onPress={() => commitSwitchEmployee(pendingSwitchEmpId)}
-            />
+            <Button small variant="secondary" title="Stay & Edit" testID="salary-stay-btn" onPress={() => setPendingSwitchEmpId(null)} />
+            <Button small variant="danger" title="Discard & Switch" testID="salary-discard-switch-btn" onPress={() => commitSwitchEmployee(pendingSwitchEmpId)} />
           </View>
         </View>
       )}
@@ -282,31 +509,60 @@ export function SalaryStructureCard({ employees, allowed, toast }: Props) {
         </View>
       )}
 
-      {/* Not Configured state — never shows fabricated default values */}
+      {/* Not Configured state — never fabricates salary */}
       {dataReady && !isConfigured && !configuringNew && (
         <View
           testID="salary-not-configured-banner"
           style={[styles.notConfiguredBox, { backgroundColor: colors.surfaceSecondary, borderColor: colors.border }]}
         >
           <Ionicons name="document-text-outline" size={24} color={colors.brandPrimary} />
-          <T variant="bodyMedium" color="onSurface">Salary Structure Not Configured</T>
+          <T variant="bodyMedium" color="onSurface">Salary Not Configured</T>
           <T variant="caption" color="muted" style={{ textAlign: "center" }}>
-            {salStructQ.data?.employee_name} ({salStructQ.data?.employee_code}) · {salStructQ.data?.designation} does not have a saved salary structure yet.
+            {salStructQ.data?.employee_name} ({salStructQ.data?.employee_code}) · {salStructQ.data?.designation} has no verified salary structure. Excluded from payroll totals until configured.
           </T>
-          <Button
-            small
-            title="Configure Salary Structure"
-            icon="add-circle-outline"
-            testID="salary-configure-new-btn"
-            onPress={() => {
-              setEditOverlay({ empId: selectedEmpId, serverKey, draft: EMPTY_SALARY_DRAFT(todayIso) });
-              setConfiguringForEmpId(selectedEmpId);
-            }}
-          />
+          {selectedDashboardMeta?.legacy_profile_monthly_gross && (
+            <T variant="caption" color="warning" style={{ textAlign: "center" }}>
+              Legacy profile salary on record: {formatINR(selectedDashboardMeta.legacy_profile_monthly_gross)} (not used in payroll until reviewed and confirmed).
+            </T>
+          )}
+          <View style={styles.pillRow}>
+            <Button
+              small
+              title="Configure Salary Structure"
+              icon="add-circle-outline"
+              testID="salary-configure-new-btn"
+              onPress={() => {
+                setEditOverlay({ empId: selectedEmpId, serverKey, draft: EMPTY_SALARY_DRAFT(todayIso) });
+                setConfiguringForEmpId(selectedEmpId);
+                setEntryMode("detailed");
+              }}
+            />
+            {selectedDashboardMeta?.legacy_profile_monthly_gross && (
+              <Button
+                small
+                variant="secondary"
+                title="Review & Adopt Legacy Gross"
+                testID="salary-adopt-legacy-btn"
+                onPress={() => {
+                  setEditOverlay({
+                    empId: selectedEmpId,
+                    serverKey,
+                    draft: {
+                      ...EMPTY_SALARY_DRAFT(todayIso),
+                      revision_reason: "Adopted from legacy profile salary after HR review",
+                    },
+                  });
+                  setGrossInput(String(selectedDashboardMeta.legacy_profile_monthly_gross));
+                  setConfiguringForEmpId(selectedEmpId);
+                  setEntryMode("gross_template");
+                }}
+              />
+            )}
+          </View>
         </View>
       )}
 
-      {/* Salary Summary & Editor */}
+      {/* Salary Summary & Dual-Mode Editor */}
       {showEditor && (
         <View style={{ gap: spacing.md }}>
           {/* Aqua Crystal Salary Summary Panel */}
@@ -325,10 +581,7 @@ export function SalaryStructureCard({ employees, allowed, toast }: Props) {
               </View>
               <View
                 testID="salary-config-status-badge"
-                style={[
-                  styles.statusChip,
-                  { backgroundColor: isConfigured ? colors.successSoft : colors.warningSoft },
-                ]}
+                style={[styles.statusChip, { backgroundColor: isConfigured ? colors.successSoft : colors.warningSoft }]}
               >
                 <T variant="caption" color={isConfigured ? "success" : "warning"} style={{ fontWeight: "600" }}>
                   {isConfigured ? "Configured" : "New Structure"}
@@ -370,63 +623,210 @@ export function SalaryStructureCard({ employees, allowed, toast }: Props) {
             )}
           </View>
 
-          {/* Editable Components */}
+          {/* Dual Entry Mode Selector */}
+          <View style={styles.pillRow} testID="salary-entry-mode-selector">
+            <Pressable
+              testID="entry-mode-gross-template"
+              onPress={() => setEntryMode("gross_template")}
+              style={[
+                styles.filterPill,
+                { backgroundColor: entryMode === "gross_template" ? colors.brandPrimary : colors.surfaceSecondary, borderColor: colors.border },
+              ]}
+            >
+              <T variant="caption" color={entryMode === "gross_template" ? "#FFFFFF" : "onSurface"}>
+                Mode A: Monthly Gross + Template
+              </T>
+            </Pressable>
+            <Pressable
+              testID="entry-mode-detailed"
+              onPress={() => setEntryMode("detailed")}
+              style={[
+                styles.filterPill,
+                { backgroundColor: entryMode === "detailed" ? colors.brandPrimary : colors.surfaceSecondary, borderColor: colors.border },
+              ]}
+            >
+              <T variant="caption" color={entryMode === "detailed" ? "#FFFFFF" : "onSurface"}>
+                Mode B: Detailed Structure
+              </T>
+            </Pressable>
+          </View>
+
+          {/* Mode A Panel — Institution-Configured Breakup Templates */}
+          {entryMode === "gross_template" && (
+            <View
+              testID="salary-mode-a-panel"
+              style={[styles.modeAPanel, { backgroundColor: colors.surfaceSecondary, borderColor: colors.border }]}
+            >
+              <View style={styles.pillRow}>
+                <View style={{ flex: 1, minWidth: 160 }}>
+                  <Field
+                    label="Target Monthly Gross (₹)"
+                    testID="sal-mode-a-gross-input"
+                    value={grossInput}
+                    onChangeText={setGrossInput}
+                    placeholder="e.g. 60000.00"
+                  />
+                </View>
+                <Button
+                  small
+                  title="Apply Template"
+                  testID="sal-apply-template-btn"
+                  onPress={applySelectedTemplate}
+                />
+                <Button
+                  small
+                  variant="secondary"
+                  title={showTplBuilder ? "Close Template Form" : "New Template"}
+                  testID="sal-new-template-toggle"
+                  onPress={() => setShowTplBuilder((v) => !v)}
+                />
+              </View>
+
+              {templates.length === 0 ? (
+                <T variant="caption" color="warning">
+                  No institutional breakup templates configured yet. Create a template (percentages must sum to 100%) or switch to Mode B for manual entry.
+                </T>
+              ) : (
+                <View style={styles.pillRow}>
+                  {templates.map((t) => {
+                    const sel = activeTemplate?.id === t.id;
+                    return (
+                      <Pressable
+                        key={t.id || t.name}
+                        testID={`sal-template-pill-${t.name}`}
+                        onPress={() => setSelectedTemplateId(t.id || "")}
+                        style={[
+                          styles.filterPill,
+                          { backgroundColor: sel ? colors.brandPrimary : colors.surface, borderColor: colors.border },
+                        ]}
+                      >
+                        <T variant="caption" color={sel ? "#FFFFFF" : "onSurface"}>
+                          {t.name} ({t.basic_pct}/{t.hra_pct}/{t.da_pct}/{t.special_allowance_pct}%)
+                        </T>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              )}
+
+              {showTplBuilder && (
+                <View style={{ gap: spacing.xs, paddingTop: spacing.xs }} testID="sal-template-builder">
+                  <Field label="Template Name" testID="tpl-name-input" value={newTplName} onChangeText={setNewTplName} placeholder="e.g. Faculty Standard" />
+                  <View style={styles.pillRow}>
+                    <View style={{ flex: 1, minWidth: 80 }}><Field label="Basic %" testID="tpl-basic-input" value={newTplBasic} onChangeText={setNewTplBasic} /></View>
+                    <View style={{ flex: 1, minWidth: 80 }}><Field label="HRA %" testID="tpl-hra-input" value={newTplHra} onChangeText={setNewTplHra} /></View>
+                    <View style={{ flex: 1, minWidth: 80 }}><Field label="DA %" testID="tpl-da-input" value={newTplDa} onChangeText={setNewTplDa} /></View>
+                    <View style={{ flex: 1, minWidth: 80 }}><Field label="Special %" testID="tpl-spl-input" value={newTplSpl} onChangeText={setNewTplSpl} /></View>
+                  </View>
+                  <View style={{ alignSelf: "flex-start" }}>
+                    <Button
+                      small
+                      title="Save Institutional Template"
+                      testID="save-template-btn"
+                      loading={saveTemplateMut.isPending}
+                      onPress={() => saveTemplateMut.mutate()}
+                    />
+                  </View>
+                </View>
+              )}
+            </View>
+          )}
+
+          {/* Editable Core Components (Always reviewable/adjustable before confirmation) */}
           <View style={styles.pillRow}>
             <View style={{ flex: 1, minWidth: 110 }}>
-              <Field
-                label="Basic (₹)"
-                testID="sal-input-basic"
-                value={draft.basic}
-                onChangeText={(v) => updateDraft((d) => ({ ...d, basic: v }))}
-                placeholder="0.00"
-              />
+              <Field label="Basic (₹)" testID="sal-input-basic" value={draft.basic} onChangeText={(v) => updateDraft((d) => ({ ...d, basic: v }))} placeholder="0.00" />
             </View>
             <View style={{ flex: 1, minWidth: 110 }}>
-              <Field
-                label="HRA (₹)"
-                testID="sal-input-hra"
-                value={draft.hra}
-                onChangeText={(v) => updateDraft((d) => ({ ...d, hra: v }))}
-                placeholder="0.00"
-              />
+              <Field label="HRA (₹)" testID="sal-input-hra" value={draft.hra} onChangeText={(v) => updateDraft((d) => ({ ...d, hra: v }))} placeholder="0.00" />
             </View>
             <View style={{ flex: 1, minWidth: 110 }}>
-              <Field
-                label="DA (₹)"
-                testID="sal-input-da"
-                value={draft.da}
-                onChangeText={(v) => updateDraft((d) => ({ ...d, da: v }))}
-                placeholder="0.00"
-              />
+              <Field label="DA (₹)" testID="sal-input-da" value={draft.da} onChangeText={(v) => updateDraft((d) => ({ ...d, da: v }))} placeholder="0.00" />
             </View>
             <View style={{ flex: 1, minWidth: 110 }}>
-              <Field
-                label="Special Allow (₹)"
-                testID="sal-input-special"
-                value={draft.special_allowance}
-                onChangeText={(v) => updateDraft((d) => ({ ...d, special_allowance: v }))}
-                placeholder="0.00"
+              <Field label="Special Allow (₹)" testID="sal-input-special" value={draft.special_allowance} onChangeText={(v) => updateDraft((d) => ({ ...d, special_allowance: v }))} placeholder="0.00" />
+            </View>
+          </View>
+
+          {/* Additional Named Allowances */}
+          <View style={{ gap: spacing.xs }} testID="additional-allowances-section">
+            <View style={styles.summaryTopRow}>
+              <T variant="label">Additional Named Allowances ({draft.additional_allowances.length})</T>
+              <Button
+                small
+                variant="secondary"
+                title="Add Allowance"
+                icon="add-outline"
+                testID="add-allowance-btn"
+                onPress={() =>
+                  updateDraft((d) => ({
+                    ...d,
+                    additional_allowances: [...d.additional_allowances, { name: "", amount: "0.00", taxable: true }],
+                  }))
+                }
               />
             </View>
+            {draft.additional_allowances.map((al, idx) => (
+              <View key={`al-${idx}`} style={styles.pillRow}>
+                <View style={{ flex: 2, minWidth: 140 }}>
+                  <Field
+                    label="Allowance Name"
+                    testID={`allowance-name-${idx}`}
+                    value={al.name}
+                    onChangeText={(v) =>
+                      updateDraft((d) => ({
+                        ...d,
+                        additional_allowances: d.additional_allowances.map((x, i) => (i === idx ? { ...x, name: v } : x)),
+                      }))
+                    }
+                    placeholder="e.g. Academic Allowance"
+                  />
+                </View>
+                <View style={{ flex: 1, minWidth: 100 }}>
+                  <Field
+                    label="Amount (₹)"
+                    testID={`allowance-amount-${idx}`}
+                    value={al.amount}
+                    onChangeText={(v) =>
+                      updateDraft((d) => ({
+                        ...d,
+                        additional_allowances: d.additional_allowances.map((x, i) => (i === idx ? { ...x, amount: v } : x)),
+                      }))
+                    }
+                  />
+                </View>
+                <Pressable
+                  onPress={() =>
+                    updateDraft((d) => ({
+                      ...d,
+                      additional_allowances: d.additional_allowances.map((x, i) => (i === idx ? { ...x, taxable: !x.taxable } : x)),
+                    }))
+                  }
+                  style={[styles.filterPill, { backgroundColor: colors.surfaceSecondary, borderColor: colors.border }]}
+                >
+                  <T variant="caption" color="onSurface">{al.taxable ? "Taxable" : "Non-Taxable"}</T>
+                </Pressable>
+                <Button
+                  small
+                  variant="danger"
+                  title="Remove"
+                  onPress={() =>
+                    updateDraft((d) => ({
+                      ...d,
+                      additional_allowances: d.additional_allowances.filter((_, i) => i !== idx),
+                    }))
+                  }
+                />
+              </View>
+            ))}
           </View>
 
           <View style={styles.pillRow}>
             <View style={{ flex: 1, minWidth: 130 }}>
-              <Field
-                label="Effective From (YYYY-MM-DD)"
-                testID="sal-input-effective-from"
-                value={draft.effective_from}
-                onChangeText={(v) => updateDraft((d) => ({ ...d, effective_from: v }))}
-              />
+              <Field label="Effective From (YYYY-MM-DD)" testID="sal-input-effective-from" value={draft.effective_from} onChangeText={(v) => updateDraft((d) => ({ ...d, effective_from: v }))} />
             </View>
             <View style={{ flex: 2, minWidth: 160 }}>
-              <Field
-                label="Revision Reason"
-                testID="sal-input-reason"
-                value={draft.revision_reason}
-                onChangeText={(v) => updateDraft((d) => ({ ...d, revision_reason: v }))}
-                placeholder="e.g. Annual increment or initial setup"
-              />
+              <Field label="Revision Reason" testID="sal-input-reason" value={draft.revision_reason} onChangeText={(v) => updateDraft((d) => ({ ...d, revision_reason: v }))} placeholder="e.g. Annual increment or initial setup" />
             </View>
           </View>
 
@@ -444,10 +844,7 @@ export function SalaryStructureCard({ employees, allowed, toast }: Props) {
                   key={field}
                   testID={`sal-toggle-${label.toLowerCase()}`}
                   onPress={() => updateDraft((d) => ({ ...d, [field]: !d[field] }))}
-                  style={[
-                    styles.flagPill,
-                    { backgroundColor: on ? colors.brandPrimary : colors.surfaceSecondary },
-                  ]}
+                  style={[styles.flagPill, { backgroundColor: on ? colors.brandPrimary : colors.surfaceSecondary }]}
                 >
                   <T variant="caption" color={on ? "#FFFFFF" : "muted"}>
                     {label}: {on ? "Enabled" : "Disabled"}
@@ -463,27 +860,64 @@ export function SalaryStructureCard({ employees, allowed, toast }: Props) {
             </T>
           )}
 
-          <View style={styles.pillRow}>
-            <Button
-              small
-              title="Save Salary Structure"
-              icon="save-outline"
-              testID="save-salary-structure-btn"
-              loading={saveSalaryStructure.isPending}
-              onPress={() => saveSalaryStructure.mutate()}
-            />
-            {isDirty && (
+          {/* Save Confirmation Summary */}
+          {confirmingSave ? (
+            <View
+              testID="salary-save-confirmation-box"
+              style={[styles.banner, { backgroundColor: colors.brandTertiary, borderColor: colors.brandPrimary }]}
+            >
+              <View style={{ flex: 1, gap: 2 }}>
+                <T variant="bodyMedium" color="brandPrimary">Confirm Salary Structure Save</T>
+                <T variant="caption" color="onSurface">
+                  {salStructQ.data?.employee_name} ({salStructQ.data?.employee_code}) · Effective {draft.effective_from} · New Monthly Gross{" "}
+                  {liveMonthlyGrossPaise !== null ? formatINR(paiseToDecimalString(liveMonthlyGrossPaise)) : "—"}
+                  {prevGrossPaise !== null && incrementPaise !== null
+                    ? ` (Previous ${formatINR(paiseToDecimalString(prevGrossPaise))}, Δ ${incrementPaise >= 0 ? "+" : ""}${formatINR(paiseToDecimalString(incrementPaise))}${incrementPct ? ` / ${incrementPct}%` : ""})`
+                    : " (Initial Verified Structure)"}
+                </T>
+              </View>
+              <View style={{ flexDirection: "row", gap: 8 }}>
+                <Button small variant="secondary" title="Cancel" onPress={() => setConfirmingSave(false)} />
+                <Button
+                  small
+                  title="Confirm & Save"
+                  icon="checkmark-circle-outline"
+                  testID="confirm-save-salary-btn"
+                  loading={saveSalaryStructure.isPending}
+                  onPress={() => saveSalaryStructure.mutate()}
+                />
+              </View>
+            </View>
+          ) : (
+            <View style={styles.pillRow}>
               <Button
                 small
-                variant="secondary"
-                title="Reset Changes"
+                title="Save Salary Structure"
+                icon="save-outline"
+                testID="save-salary-structure-btn"
                 onPress={() => {
-                  setEditOverlay(null);
+                  const err = validateSalaryDraft(draft);
+                  if (err) {
+                    setFormError(err);
+                    return;
+                  }
                   setFormError(null);
+                  setConfirmingSave(true);
                 }}
               />
-            )}
-          </View>
+              {isDirty && (
+                <Button
+                  small
+                  variant="secondary"
+                  title="Reset Changes"
+                  onPress={() => {
+                    setEditOverlay(null);
+                    setFormError(null);
+                  }}
+                />
+              )}
+            </View>
+          )}
 
           {/* Salary Revision History */}
           <View style={{ gap: spacing.xs }} testID="salary-revision-history">
@@ -499,10 +933,13 @@ export function SalaryStructureCard({ employees, allowed, toast }: Props) {
                   <View style={{ flex: 1 }}>
                     <T variant="caption" color="onSurface" style={{ fontWeight: "600" }}>
                       Effective {rev.effective_from} · {formatINR(rev.new_gross)}/mo
-                      {rev.previous_gross ? ` (from ${formatINR(rev.previous_gross)})` : " (Initial)"}
+                      {rev.previous_gross
+                        ? ` (from ${formatINR(rev.previous_gross)}${rev.increment_amount ? `, Δ ${formatINR(rev.increment_amount)}${rev.increment_pct ? ` / ${rev.increment_pct}%` : ""}` : ""})`
+                        : " (Initial)"}
                     </T>
                     <T variant="caption" color="muted">
                       {rev.reason || "Salary structure update"} · Basic {formatINR(rev.basic ?? 0, false)}, HRA {formatINR(rev.hra ?? 0, false)}, DA {formatINR(rev.da ?? 0, false)}, Spl {formatINR(rev.special_allowance ?? 0, false)}
+                      {Number(rev.additional_allowances_total || 0) > 0 ? `, Other Allow ${formatINR(rev.additional_allowances_total, false)}` : ""}
                     </T>
                   </View>
                 </View>
@@ -517,10 +954,21 @@ export function SalaryStructureCard({ employees, allowed, toast }: Props) {
 
 const styles = StyleSheet.create({
   headerRow: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: spacing.sm },
-  summaryBadge: { paddingHorizontal: spacing.md, paddingVertical: spacing.xs, borderRadius: radius.md, borderWidth: 1, alignItems: "flex-end" },
+  summaryGrid: { flexDirection: "row", flexWrap: "wrap", gap: spacing.sm },
+  kpiCard: { flex: 1, minWidth: 145, padding: spacing.md, borderRadius: radius.md, borderWidth: 1, gap: 2 },
   pillRow: { flexDirection: "row", flexWrap: "wrap", gap: spacing.sm, alignItems: "center" },
-  empPill: { paddingHorizontal: 12, paddingVertical: 8, borderRadius: radius.md, borderWidth: 1 },
+  filterPill: { paddingHorizontal: 10, paddingVertical: 6, borderRadius: radius.pill, borderWidth: 1 },
   flagPill: { paddingHorizontal: 12, paddingVertical: 7, borderRadius: radius.pill },
+  table: { borderWidth: 1, borderRadius: radius.md, overflow: "hidden" },
+  tRow: { flexDirection: "row", alignItems: "center", paddingHorizontal: 10, paddingVertical: 8, borderBottomWidth: 1, gap: 8 },
+  tHeader: { paddingVertical: 10 },
+  th: { fontWeight: "700" },
+  colEmp: { width: 145 },
+  colDept: { width: 135 },
+  colNum: { width: 105, textAlign: "right" },
+  colDate: { width: 92 },
+  colStatus: { width: 135 },
+  colAct: { width: 135 },
   banner: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: spacing.sm, padding: spacing.md, borderRadius: radius.md, borderWidth: 1 },
   loadingBox: { flexDirection: "row", alignItems: "center", gap: spacing.sm, paddingVertical: spacing.lg, justifyContent: "center" },
   notConfiguredBox: { alignItems: "center", gap: spacing.sm, padding: spacing.lg, borderRadius: radius.md, borderWidth: 1 },
@@ -529,6 +977,7 @@ const styles = StyleSheet.create({
   statusChip: { paddingHorizontal: 10, paddingVertical: 4, borderRadius: radius.pill },
   metricsGrid: { flexDirection: "row", flexWrap: "wrap", gap: spacing.sm },
   metricBox: { flex: 1, minWidth: 140, padding: spacing.sm, borderRadius: radius.sm },
+  modeAPanel: { padding: spacing.md, borderRadius: radius.md, borderWidth: 1, gap: spacing.sm },
   upcomingNote: { padding: spacing.sm, borderRadius: radius.sm, borderWidth: 1 },
   revRow: { padding: spacing.sm, borderRadius: radius.sm, borderWidth: 1 },
 });

@@ -249,16 +249,18 @@ class Stage5F2E10E7SalaryPayrollTests(unittest.IsolatedAsyncioTestCase):
         await approve_payroll_run(run["id"], self.emp_hr)
         await publish_payroll_run(run["id"], demo_mode=True, acknowledge_hr_review=False, acknowledge_reason=None, user=self.emp_hr)
 
-        post_pub = await upsert_salary_structure(
-            self.emp_ap["id"],
-            SalaryStructureIn(
-                effective_from="2026-12-01",
-                basic="30000.00", hra="15000.00", da="5000.00", special_allowance="5000.00",
-                revision_reason="Post-publish attempt",
-            ),
-            self.emp_hr,
-        )
-        self.assertGreaterEqual(post_pub["published_periods_protected"], 1)
+        # Retroactive salary edit into published month 2026-12 is strictly blocked (409)
+        with self.assertRaises(HTTPException) as ctx_retro:
+            await upsert_salary_structure(
+                self.emp_ap["id"],
+                SalaryStructureIn(
+                    effective_from="2026-12-01",
+                    basic="30000.00", hra="15000.00", da="5000.00", special_allowance="5000.00",
+                    revision_reason="Post-publish attempt",
+                ),
+                self.emp_hr,
+            )
+        self.assertEqual(ctx_retro.exception.status_code, 409)
         pub_run = await db.payroll_runs.find_one({"id": run["id"]})
         self.assertEqual(pub_run["total_gross"], "276000.00")
         with self.assertRaises(HTTPException) as ctx2:

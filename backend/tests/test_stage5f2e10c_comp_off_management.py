@@ -139,21 +139,15 @@ class Stage5F2E10CCompOffTests(unittest.IsolatedAsyncioTestCase):
         self.hr_b = {"id": "hr_b1", "org_id": self.org_b, "name": "HR Beta", "email": "hr@b.test", "employee_code": "HRB1", "department": "Admin", "role": "hr_admin", "active": True}
         await db.users.insert_many([self.emp_a, self.emp_a2, self.hr_a, self.pri_a, self.hr_b])
 
-        await db.salary_structures.insert_one({
-            "id": "sal_a1",
-            "org_id": self.org_a,
-            "user_id": "emp_a1",
-            "effective_from": "2027-01-01",
-            "basic": "24000.00",
-            "hra": "12000.00",
-            "da": "0.00",
-            "special_allowance": "12000.00",
-            "other_earnings": "0.00",
-            "epf_applicable": False,
-            "esi_applicable": False,
-            "pt_applicable": False,
-            "created_at": now_iso,
-        })
+        await db.salary_structures.insert_many([
+            {
+                "id": f"sal_{uid}", "org_id": self.org_a, "user_id": uid, "effective_from": "2027-01-01",
+                "basic": "24000.00", "hra": "12000.00", "da": "0.00", "special_allowance": "12000.00",
+                "other_earnings": "0.00", "epf_applicable": False, "esi_applicable": False, "pt_applicable": False,
+                "created_at": now_iso,
+            }
+            for uid in ("emp_a1", "emp_a2", "hr_a1", "pri_a1")
+        ])
 
     async def _punch_span(self, user: dict, year: int, month: int, day: int, in_hm: tuple[int, int], out_hm: tuple[int, int], key: str) -> dict:
         t_in = datetime(year, month, day, in_hm[0], in_hm[1], tzinfo=IST)

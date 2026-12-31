@@ -278,6 +278,8 @@ class Stage5F2E10E8SalaryProrationTests(unittest.IsolatedAsyncioTestCase):
         # EMP01 only has a revision starting mid-April (Apr 16) with NO prior historical revision
         await self._set_sal(self.emp1["id"], "2026-04-16", 50000, "Mid-month without prior rev")
         await self._set_sal(self.hr["id"], "2026-01-01", 50000, "HR 50k")
+        await self._set_sal(self.emp_join["id"], "2026-04-16", 60000, "Joiner 60k")
+        await self._set_sal(self.emp_exit["id"], "2026-01-01", 60000, "Exit staff 60k")
 
         prev = await preview_payroll_run(PayrollRunIn(month="2026-04"), self.hr)
         s1 = next(x for x in prev["slips"] if x["employee_code"] == "EMP01")

@@ -105,20 +105,18 @@ class Stage5F2E10BOvertimePayrollGovernanceTests(unittest.IsolatedAsyncioTestCas
         self.hr_b = {"id": "hr_b1", "org_id": self.org_b, "name": "HR Beta", "email": "hr@b.test", "employee_code": "HRB1", "department": "Admin", "role": "hr_admin", "active": True}
         await db.users.insert_many([self.emp_a, self.hr_a, self.hr_b])
 
-        await db.salary_structures.insert_one({
-            "id": "sal_a1",
-            "org_id": self.org_a,
-            "user_id": "emp_a1",
-            "effective_from": "2027-01-01",
-            "basic": "24000.00",
-            "hra": "12000.00",
-            "da": "0.00",
-            "special_allowance": "12000.00",
-            "other_earnings": "0.00",
-            "epf_applicable": False,
-            "esi_applicable": False,
-            "pt_applicable": False,
-        })
+        await db.salary_structures.insert_many([
+            {
+                "id": "sal_a1", "org_id": self.org_a, "user_id": "emp_a1", "effective_from": "2027-01-01",
+                "basic": "24000.00", "hra": "12000.00", "da": "0.00", "special_allowance": "12000.00",
+                "other_earnings": "0.00", "epf_applicable": False, "esi_applicable": False, "pt_applicable": False,
+            },
+            {
+                "id": "sal_hr_a1", "org_id": self.org_a, "user_id": "hr_a1", "effective_from": "2027-01-01",
+                "basic": "25000.00", "hra": "12500.00", "da": "0.00", "special_allowance": "12500.00",
+                "other_earnings": "0.00", "epf_applicable": False, "esi_applicable": False, "pt_applicable": False,
+            },
+        ])
         await db.holidays.insert_many([
             {"id": "h_rep", "org_id": self.org_a, "name": "Republic Day", "date": "2027-01-26"},
             {"id": "h_sat", "org_id": self.org_a, "name": "Founder's Day", "date": "2027-01-09"},

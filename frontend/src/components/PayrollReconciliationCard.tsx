@@ -252,6 +252,21 @@ export function PayrollReconciliationCard({
         </View>
       )}
 
+      {/* Missing Salary Configuration Warning (Blocks Final Approval & Publication) */}
+      {payrollPreview?.unconfigured_employees_count > 0 && (
+        <View
+          testID="payroll-missing-salary-warning"
+          style={[styles.alertBox, { backgroundColor: colors.warningSoft, borderColor: colors.warning, flexDirection: "column", alignItems: "stretch" }]}
+        >
+          <T variant="bodyMedium" color="warning">
+            Incomplete Salary Data — {payrollPreview.unconfigured_employees_count} Employee(s) Excluded
+          </T>
+          <T variant="caption" color="onSurfaceSecondary">
+            {payrollPreview.missing_salary_warning}
+          </T>
+        </View>
+      )}
+
       {/* Stale / Outdated Draft Warning */}
       {hasDraftDiff && existingRun && (
         <View

@@ -19,7 +19,7 @@ test("SalaryStructureCard eliminates hardcoded 25000 defaults and hydrates per-e
 
   // SalaryStructureCard enforces race-condition guard, clear-on-switch, unsaved warning, not-configured state, and Annualised Gross (not CTC)
   assert.match(salCard, /salStructQ\.data\?\.user_id === selectedEmpId/);
-  assert.match(salCard, /Salary Structure Not Configured/);
+  assert.match(salCard, /Salary Not Configured/);
   assert.match(salCard, /salary-unsaved-warning/);
   assert.match(salCard, /Annualised Gross Salary/);
   assert.match(salCard, /not CTC/);

@@ -1,7 +1,23 @@
 /**
  * Pure Indian currency formatting, paise-safe salary arithmetic,
- * validation, dirty-state tracking, and payroll reconciliation helpers.
+ * breakup template computation, validation, dirty-state tracking,
+ * and payroll reconciliation helpers.
  */
+
+export interface AdditionalAllowanceDraft {
+  name: string;
+  amount: string;
+  taxable: boolean;
+}
+
+export interface SalaryBreakupTemplate {
+  id?: string;
+  name: string;
+  basic_pct: string;
+  hra_pct: string;
+  da_pct: string;
+  special_allowance_pct: string;
+}
 
 export interface SalaryFormDraft {
   basic: string;
@@ -9,6 +25,7 @@ export interface SalaryFormDraft {
   da: string;
   special_allowance: string;
   other_earnings: string;
+  additional_allowances: AdditionalAllowanceDraft[];
   effective_from: string;
   revision_reason: string;
   epf_applicable: boolean;
@@ -22,6 +39,7 @@ export const EMPTY_SALARY_DRAFT = (todayIso: string): SalaryFormDraft => ({
   da: "",
   special_allowance: "",
   other_earnings: "0.00",
+  additional_allowances: [],
   effective_from: todayIso,
   revision_reason: "",
   epf_applicable: true,
@@ -71,7 +89,42 @@ export function formatINR(value: string | number | null | undefined, showDecimal
   return `${neg ? "-" : ""}₹${formatted}`;
 }
 
-export function computeDraftMonthlyGrossPaise(draft: Pick<SalaryFormDraft, "basic" | "hra" | "da" | "special_allowance" | "other_earnings">): number | null {
+/**
+ * Apply an institution-configured breakup template (sum == 100.00%) to a target monthly gross.
+ * Remainder paise is absorbed into special_allowance so component sum matches gross exactly.
+ */
+export function applyBreakupTemplateToGross(
+  grossStr: string,
+  tpl: SalaryBreakupTemplate,
+): { basic: string; hra: string; da: string; special_allowance: string } | null {
+  const grossPaise = parseMoneyToPaise(grossStr);
+  const bPct = parseMoneyToPaise(tpl.basic_pct);
+  const hPct = parseMoneyToPaise(tpl.hra_pct);
+  const dPct = parseMoneyToPaise(tpl.da_pct);
+  const sPct = parseMoneyToPaise(tpl.special_allowance_pct);
+  if (grossPaise === null || bPct === null || hPct === null || dPct === null || sPct === null) {
+    return null;
+  }
+  if (bPct + hPct + dPct + sPct !== 10000) {
+    return null;
+  }
+  const basicP = Math.round((grossPaise * bPct) / 10000);
+  const hraP = Math.round((grossPaise * hPct) / 10000);
+  const daP = Math.round((grossPaise * dPct) / 10000);
+  const specialP = grossPaise - basicP - hraP - daP;
+  return {
+    basic: paiseToDecimalString(basicP),
+    hra: paiseToDecimalString(hraP),
+    da: paiseToDecimalString(daP),
+    special_allowance: paiseToDecimalString(Math.max(0, specialP)),
+  };
+}
+
+export function computeDraftMonthlyGrossPaise(
+  draft: Pick<SalaryFormDraft, "basic" | "hra" | "da" | "special_allowance" | "other_earnings"> & {
+    additional_allowances?: AdditionalAllowanceDraft[];
+  },
+): number | null {
   const parts = [
     parseMoneyToPaise(draft.basic),
     parseMoneyToPaise(draft.hra),
@@ -79,6 +132,9 @@ export function computeDraftMonthlyGrossPaise(draft: Pick<SalaryFormDraft, "basi
     parseMoneyToPaise(draft.special_allowance),
     parseMoneyToPaise(draft.other_earnings),
   ];
+  for (const al of draft.additional_allowances ?? []) {
+    parts.push(parseMoneyToPaise(al.amount));
+  }
   if (parts.some((p) => p === null)) return null;
   return (parts as number[]).reduce((acc, v) => acc + v, 0);
 }
@@ -89,12 +145,20 @@ export function computeAnnualisedGrossPaise(monthlyGrossPaise: number): number {
 
 export function hydrateDraftFromStructure(structure: any, todayIso: string): SalaryFormDraft {
   if (!structure) return EMPTY_SALARY_DRAFT(todayIso);
+  const allowances: AdditionalAllowanceDraft[] = Array.isArray(structure.additional_allowances)
+    ? structure.additional_allowances.map((a: any) => ({
+        name: String(a?.name ?? ""),
+        amount: String(a?.amount ?? "0.00"),
+        taxable: a?.taxable !== false,
+      }))
+    : [];
   return {
     basic: String(structure.basic ?? "0.00"),
     hra: String(structure.hra ?? "0.00"),
     da: String(structure.da ?? "0.00"),
     special_allowance: String(structure.special_allowance ?? "0.00"),
     other_earnings: String(structure.other_earnings ?? "0.00"),
+    additional_allowances: allowances,
     effective_from: String(structure.effective_from || todayIso),
     revision_reason: String(structure.revision_reason || ""),
     epf_applicable: structure.epf_applicable !== false,
@@ -108,12 +172,15 @@ export function isSalaryDraftDirty(current: SalaryFormDraft, baseline: SalaryFor
     const p = parseMoneyToPaise(v);
     return p === null ? v.trim() : paiseToDecimalString(p);
   };
+  const normAllow = (arr: AdditionalAllowanceDraft[]) =>
+    JSON.stringify(arr.map((a) => ({ n: a.name.trim(), a: normMoney(a.amount), t: a.taxable })));
   return (
     normMoney(current.basic) !== normMoney(baseline.basic) ||
     normMoney(current.hra) !== normMoney(baseline.hra) ||
     normMoney(current.da) !== normMoney(baseline.da) ||
     normMoney(current.special_allowance) !== normMoney(baseline.special_allowance) ||
     normMoney(current.other_earnings) !== normMoney(baseline.other_earnings) ||
+    normAllow(current.additional_allowances) !== normAllow(baseline.additional_allowances) ||
     current.effective_from.trim() !== baseline.effective_from.trim() ||
     current.revision_reason.trim() !== baseline.revision_reason.trim() ||
     current.epf_applicable !== baseline.epf_applicable ||
@@ -136,6 +203,13 @@ export function validateSalaryDraft(draft: SalaryFormDraft): string | null {
   for (const [label, val] of fields) {
     if (parseMoneyToPaise(val) === null) {
       return `${label} must be a valid non-negative amount (up to 2 decimal places).`;
+    }
+  }
+  for (let i = 0; i < (draft.additional_allowances ?? []).length; i += 1) {
+    const al = draft.additional_allowances[i];
+    if (!al.name.trim()) return `Additional allowance #${i + 1} requires a name.`;
+    if (parseMoneyToPaise(al.amount) === null) {
+      return `Allowance '${al.name}' must have a valid non-negative amount.`;
     }
   }
   return null;

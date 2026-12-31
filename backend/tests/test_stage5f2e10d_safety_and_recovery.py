@@ -106,21 +106,15 @@ class Stage5F2E10DSafetyAndRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.emp_a = {"id": "emp_d1", "org_id": self.org_a, "name": "Diya", "email": "diya@d.test", "employee_code": "ED01", "department": "CSE", "role": "employee", "active": True}
         self.hr_a = {"id": "hr_d1", "org_id": self.org_a, "name": "HR Delta", "email": "hr@d.test", "employee_code": "HRD1", "department": "Admin", "role": "hr_admin", "active": True}
         await db.users.insert_many([self.emp_a, self.hr_a])
-        await db.salary_structures.insert_one({
-            "id": "sal_d1",
-            "org_id": self.org_a,
-            "user_id": "emp_d1",
-            "effective_from": "2027-01-01",
-            "basic": "24000.00",
-            "hra": "12000.00",
-            "da": "0.00",
-            "special_allowance": "12000.00",
-            "other_earnings": "0.00",
-            "epf_applicable": False,
-            "esi_applicable": False,
-            "pt_applicable": False,
-            "created_at": now_iso,
-        })
+        await db.salary_structures.insert_many([
+            {
+                "id": f"sal_{uid}", "org_id": self.org_a, "user_id": uid, "effective_from": "2027-01-01",
+                "basic": "24000.00", "hra": "12000.00", "da": "0.00", "special_allowance": "12000.00",
+                "other_earnings": "0.00", "epf_applicable": False, "esi_applicable": False, "pt_applicable": False,
+                "created_at": now_iso,
+            }
+            for uid in ("emp_d1", "hr_d1")
+        ])
 
     async def _punch(self, user: dict, day: int, in_h: int, out_h: int, key: str) -> dict:
         t_in = datetime(2027, 1, day, in_h, 0, tzinfo=IST)

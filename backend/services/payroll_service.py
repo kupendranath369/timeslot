@@ -46,6 +46,14 @@ def normalize_proration_policy(raw: Optional[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def sum_additional_allowances(structure: dict[str, Any]) -> Decimal:
+    total = Decimal("0.00")
+    for item in structure.get("additional_allowances") or []:
+        if isinstance(item, dict):
+            total += money(D(item.get("amount", 0)))
+    return money(total)
+
+
 def _iter_dates(d1: date, d2: date):
     cur = d1
     while cur <= d2:
@@ -153,6 +161,8 @@ def compute_segmented_employee_payroll(
     total_da = Decimal("0.00")
     total_special = Decimal("0.00")
     total_other_earn = Decimal("0.00")
+    total_add_allow = Decimal("0.00")
+    add_allow_totals: dict[str, dict[str, Any]] = {}
     total_lop_ded = Decimal("0.00")
     total_lop_days = Decimal("0.00")
     total_ot_pay = Decimal("0.00")
@@ -177,7 +187,8 @@ def compute_segmented_employee_payroll(
         s_da_full = money(D(st.get("da", 0)))
         s_special_full = money(D(st.get("special_allowance", 0)))
         s_other_full = money(D(st.get("other_earnings", 0)))
-        s_monthly_gross = money(s_basic_full + s_hra_full + s_da_full + s_special_full + s_other_full)
+        s_add_allow_full = sum_additional_allowances(st)
+        s_monthly_gross = money(s_basic_full + s_hra_full + s_da_full + s_special_full + s_other_full + s_add_allow_full)
 
         # Full-month exactness when single segment covers entire denominator
         if len(segments) == 1 and units == denom_dec:
@@ -186,14 +197,30 @@ def compute_segmented_employee_payroll(
             p_da = s_da_full
             p_special = s_special_full
             p_other = s_other_full
+            p_add_allow = s_add_allow_full
+            for item in st.get("additional_allowances") or []:
+                if isinstance(item, dict) and item.get("name"):
+                    nm = str(item["name"])
+                    amt = money(D(item.get("amount", 0)))
+                    cur_entry = add_allow_totals.setdefault(nm, {"name": nm, "amount": Decimal("0.00"), "taxable": bool(item.get("taxable", True))})
+                    cur_entry["amount"] += amt
         else:
             p_basic = money(s_basic_full * ratio)
             p_hra = money(s_hra_full * ratio)
             p_da = money(s_da_full * ratio)
             p_special = money(s_special_full * ratio)
             p_other = money(s_other_full * ratio)
+            p_add_allow = Decimal("0.00")
+            for item in st.get("additional_allowances") or []:
+                if isinstance(item, dict) and item.get("name"):
+                    nm = str(item["name"])
+                    amt = money(money(D(item.get("amount", 0))) * ratio)
+                    p_add_allow += amt
+                    cur_entry = add_allow_totals.setdefault(nm, {"name": nm, "amount": Decimal("0.00"), "taxable": bool(item.get("taxable", True))})
+                    cur_entry["amount"] += amt
+            p_add_allow = money(p_add_allow)
 
-        p_gross_before_lop = money(p_basic + p_hra + p_da + p_special + p_other)
+        p_gross_before_lop = money(p_basic + p_hra + p_da + p_special + p_other + p_add_allow)
         p_lop_ded = money((s_monthly_gross / denom_dec) * s_lop) if (s_lop > 0 and denom_dec > 0) else Decimal("0.00")
 
         # Date-accurate overtime pay using the salary structure active on each OT date
@@ -215,6 +242,7 @@ def compute_segmented_employee_payroll(
         total_da += p_da
         total_special += p_special
         total_other_earn += p_other
+        total_add_allow += p_add_allow
         total_lop_ded += p_lop_ded
         total_lop_days += s_lop
         total_ot_hours += p_ot_h
@@ -242,6 +270,7 @@ def compute_segmented_employee_payroll(
             "da": str(p_da),
             "special_allowance": str(p_special),
             "other_earnings": str(p_other),
+            "additional_allowances_total": str(p_add_allow),
             "lop_deduction": str(p_lop_ded),
             "overtime_hours": float(money(p_ot_h)),
             "overtime_pay": str(p_ot_pay),
@@ -260,6 +289,7 @@ def compute_segmented_employee_payroll(
                 + D(last_st.get("da", 0))
                 + D(last_st.get("special_allowance", 0))
                 + D(last_st.get("other_earnings", 0))
+                + sum_additional_allowances(last_st)
             )
             hourly_rate = last_mg / (D(std_days_for_ot) * D(std_hours))
             total_ot_pay = money(hourly_rate * ot_h_ov * ot_mult)
@@ -269,12 +299,13 @@ def compute_segmented_employee_payroll(
     total_da = money(total_da)
     total_special = money(total_special)
     total_other_earn = money(total_other_earn)
+    total_add_allow = money(total_add_allow)
     total_lop_ded = money(total_lop_ded)
     total_ot_pay = money(total_ot_pay)
     bonus_d = money(D(bonus))
     inc_d = money(D(incentives) + total_default_inc)
 
-    prorated_fixed_gross = money(total_basic + total_hra + total_da + total_special + total_other_earn)
+    prorated_fixed_gross = money(total_basic + total_hra + total_da + total_special + total_other_earn + total_add_allow)
     gross_earnings = money(max(Decimal("0.00"), prorated_fixed_gross - total_lop_ded + total_ot_pay + bonus_d + inc_d))
     payable_days = max(Decimal("0.00"), total_eligible_days - total_lop_days)
 
@@ -325,6 +356,11 @@ def compute_segmented_employee_payroll(
             "da": str(total_da),
             "special_allowance": str(total_special),
             "other_earnings": str(total_other_earn),
+            "additional_allowances_total": str(total_add_allow),
+            "additional_allowances": [
+                {"name": v["name"], "amount": str(money(v["amount"])), "taxable": v["taxable"]}
+                for v in add_allow_totals.values()
+            ],
             "overtime_pay": str(total_ot_pay),
             "bonus": str(bonus_d),
             "incentives": str(inc_d),
