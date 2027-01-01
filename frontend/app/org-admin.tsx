@@ -308,7 +308,11 @@ export default function OrgAdminPortal() {
       qc.invalidateQueries({ queryKey: ["hr-payroll-preview"] });
       toast(`Payroll run ${vars.act}d`);
     },
-    onError: (e: any) => toast(e.message ?? "Payroll action failed", "error"),
+    onError: (e: any) => {
+      qc.invalidateQueries({ queryKey: ["hr-payroll-runs"] });
+      qc.invalidateQueries({ queryKey: ["hr-payroll-preview"] });
+      toast(e.message ?? "Payroll action failed", "error");
+    },
   });
   const validateStatutory = useMutation({
     mutationFn: () =>

@@ -11,9 +11,11 @@ import {
   SalaryBreakupTemplate,
   SalaryFormDraft,
   applyBreakupTemplateToGross,
+  classifySalaryChange,
   computeAnnualisedGrossPaise,
   computeDraftMonthlyGrossPaise,
   formatINR,
+  hasMeaningfulSalaryChanges,
   hydrateDraftFromStructure,
   isSalaryDraftDirty,
   paiseToDecimalString,
@@ -64,6 +66,7 @@ export function SalaryStructureCard({ employees, allowed, toast }: Props) {
   const [newTplDa, setNewTplDa] = useState("10");
   const [newTplSpl, setNewTplSpl] = useState("15");
   const [confirmingSave, setConfirmingSave] = useState(false);
+  const [showAllHistory, setShowAllHistory] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
   const selectedEmpId = explicitEmpId || employees[0]?.id || "";
@@ -120,6 +123,10 @@ export function SalaryStructureCard({ employees, allowed, toast }: Props) {
     () => dataReady && isSalaryDraftDirty(draft, baseline),
     [dataReady, draft, baseline],
   );
+  const hasMeaningfulChanges = useMemo(
+    () => (dataReady ? (!isConfigured || hasMeaningfulSalaryChanges(draft, baseline)) : false),
+    [dataReady, isConfigured, draft, baseline],
+  );
 
   const selectedEmp = useMemo(
     () => employees.find((e) => e.id === selectedEmpId) ?? null,
@@ -165,6 +172,7 @@ export function SalaryStructureCard({ employees, allowed, toast }: Props) {
     setEditOverlay(null);
     setConfiguringForEmpId(null);
     setConfirmingSave(false);
+    setShowAllHistory(false);
     setFormError(null);
     setExplicitEmpId(empId);
   }
@@ -276,6 +284,10 @@ export function SalaryStructureCard({ employees, allowed, toast }: Props) {
       const msg = e?.message ?? "Could not save salary structure";
       setFormError(msg);
       setConfirmingSave(false);
+      // Refresh structure metadata on version conflict while preserving form input in editOverlay
+      if (/concurrently/i.test(msg)) {
+        qc.invalidateQueries({ queryKey: ["hr-sal-struct", orgId, selectedEmpId] });
+      }
       toast(msg, "error");
     },
   });
@@ -289,15 +301,11 @@ export function SalaryStructureCard({ employees, allowed, toast }: Props) {
 
   const prevGrossRaw = salStructQ.data?.structure?.fixed_monthly_gross;
   const prevGrossPaise = isConfigured && prevGrossRaw ? parseMoneyToPaise(prevGrossRaw) : null;
-
-  const incrementPaise =
-    prevGrossPaise !== null && liveMonthlyGrossPaise !== null ? liveMonthlyGrossPaise - prevGrossPaise : null;
-  const incrementPct =
-    prevGrossPaise !== null && prevGrossPaise > 0 && incrementPaise !== null
-      ? ((incrementPaise / prevGrossPaise) * 100).toFixed(2)
-      : null;
+  const prevAnnualisedPaise = prevGrossPaise !== null ? computeAnnualisedGrossPaise(prevGrossPaise) : null;
+  const changeInfo = classifySalaryChange(isConfigured, prevGrossPaise, liveMonthlyGrossPaise);
 
   const revisions: any[] = dataReady ? salStructQ.data?.revisions ?? [] : [];
+  const visibleRevisions = showAllHistory ? revisions : revisions.slice(0, 6);
   const upcomingRevisions: any[] = dataReady ? salStructQ.data?.upcoming_revisions ?? [] : [];
   const selectedDashboardMeta = summaryByEmpId[selectedEmpId];
 
@@ -860,31 +868,87 @@ export function SalaryStructureCard({ employees, allowed, toast }: Props) {
             </T>
           )}
 
-          {/* Save Confirmation Summary */}
+          {/* Rich Responsive Save Confirmation Summary */}
           {confirmingSave ? (
             <View
               testID="salary-save-confirmation-box"
-              style={[styles.banner, { backgroundColor: colors.brandTertiary, borderColor: colors.brandPrimary }]}
+              style={[styles.confirmPanel, { backgroundColor: colors.brandTertiary, borderColor: colors.brandPrimary }]}
             >
-              <View style={{ flex: 1, gap: 2 }}>
-                <T variant="bodyMedium" color="brandPrimary">Confirm Salary Structure Save</T>
-                <T variant="caption" color="onSurface">
-                  {salStructQ.data?.employee_name} ({salStructQ.data?.employee_code}) · Effective {draft.effective_from} · New Monthly Gross{" "}
-                  {liveMonthlyGrossPaise !== null ? formatINR(paiseToDecimalString(liveMonthlyGrossPaise)) : "—"}
-                  {prevGrossPaise !== null && incrementPaise !== null
-                    ? ` (Previous ${formatINR(paiseToDecimalString(prevGrossPaise))}, Δ ${incrementPaise >= 0 ? "+" : ""}${formatINR(paiseToDecimalString(incrementPaise))}${incrementPct ? ` / ${incrementPct}%` : ""})`
-                    : " (Initial Verified Structure)"}
+              <View style={styles.summaryTopRow}>
+                <T variant="bodyMedium" color="brandPrimary" style={{ fontWeight: "700" }}>
+                  Confirm Salary Structure Save
                 </T>
+                <View style={[styles.statusChip, { backgroundColor: colors.surface }]}>
+                  <T variant="caption" color="brandPrimary" style={{ fontWeight: "600" }} testID="confirm-change-type-label">
+                    {changeInfo.label}
+                  </T>
+                </View>
               </View>
-              <View style={{ flexDirection: "row", gap: 8 }}>
-                <Button small variant="secondary" title="Cancel" onPress={() => setConfirmingSave(false)} />
+
+              <T variant="caption" color="onSurface" style={{ fontWeight: "600" }}>
+                {salStructQ.data?.employee_name} ({salStructQ.data?.employee_code}) · {salStructQ.data?.department} · {salStructQ.data?.designation}
+              </T>
+              <T variant="caption" color="onSurfaceSecondary">
+                Effective From: {draft.effective_from} · Reason: {draft.revision_reason.trim() || "Salary structure update"}
+              </T>
+
+              <View style={styles.metricsGrid}>
+                <View style={[styles.metricBox, { backgroundColor: colors.surface }]}>
+                  <T variant="caption" color="muted">Monthly Gross</T>
+                  <T variant="bodyMedium" color="brandPrimary">
+                    {prevGrossPaise !== null ? `${formatINR(paiseToDecimalString(prevGrossPaise))} → ` : ""}
+                    {liveMonthlyGrossPaise !== null ? formatINR(paiseToDecimalString(liveMonthlyGrossPaise)) : "—"}
+                  </T>
+                  {changeInfo.diffPaise !== null && (
+                    <T variant="caption" color={changeInfo.diffPaise >= 0 ? "success" : "warning"}>
+                      Δ {changeInfo.diffPaise >= 0 ? "+" : ""}{formatINR(paiseToDecimalString(changeInfo.diffPaise))} ({changeInfo.pctLabel})
+                    </T>
+                  )}
+                </View>
+                <View style={[styles.metricBox, { backgroundColor: colors.surface }]}>
+                  <T variant="caption" color="muted">Annualised Gross (not CTC)</T>
+                  <T variant="bodyMedium" color="onSurface">
+                    {prevAnnualisedPaise !== null ? `${formatINR(paiseToDecimalString(prevAnnualisedPaise))} → ` : ""}
+                    {liveAnnualisedGrossPaise !== null ? formatINR(paiseToDecimalString(liveAnnualisedGrossPaise)) : "—"}
+                  </T>
+                </View>
+              </View>
+
+              <T variant="caption" color="onSurface">
+                Components: Basic {formatINR(draft.basic || 0)} · HRA {formatINR(draft.hra || 0)} · DA {formatINR(draft.da || 0)} · Special {formatINR(draft.special_allowance || 0)}
+                {Number(draft.other_earnings || 0) > 0 ? ` · Other ${formatINR(draft.other_earnings)}` : ""}
+              </T>
+              {draft.additional_allowances.length > 0 && (
+                <T variant="caption" color="onSurface">
+                  Additional Allowances:{" "}
+                  {draft.additional_allowances
+                    .map((a) => `${a.name.trim() || "Unnamed"} ${formatINR(a.amount || 0)} (${a.taxable ? "Taxable" : "Non-Taxable"})`)
+                    .join(" · ")}
+                </T>
+              )}
+              <T variant="caption" color="muted">
+                Statutory: EPF {draft.epf_applicable ? "Enabled" : "Disabled"} · ESI {draft.esi_applicable ? "Enabled" : "Disabled"} · PT {draft.pt_applicable ? "Enabled" : "Disabled"}
+              </T>
+
+              <View style={{ flexDirection: "row", gap: 8, flexWrap: "wrap" }}>
+                <Button
+                  small
+                  variant="secondary"
+                  title="Cancel"
+                  testID="cancel-confirm-salary-btn"
+                  disabled={saveSalaryStructure.isPending}
+                  onPress={() => setConfirmingSave(false)}
+                />
                 <Button
                   small
                   title="Confirm & Save"
                   icon="checkmark-circle-outline"
                   testID="confirm-save-salary-btn"
                   loading={saveSalaryStructure.isPending}
-                  onPress={() => saveSalaryStructure.mutate()}
+                  disabled={saveSalaryStructure.isPending}
+                  onPress={() => {
+                    if (!saveSalaryStructure.isPending) saveSalaryStructure.mutate();
+                  }}
                 />
               </View>
             </View>
@@ -895,7 +959,9 @@ export function SalaryStructureCard({ employees, allowed, toast }: Props) {
                 title="Save Salary Structure"
                 icon="save-outline"
                 testID="save-salary-structure-btn"
+                disabled={saveSalaryStructure.isPending || (isConfigured && !hasMeaningfulChanges)}
                 onPress={() => {
+                  if (isConfigured && !hasMeaningfulChanges) return;
                   const err = validateSalaryDraft(draft);
                   if (err) {
                     setFormError(err);
@@ -905,6 +971,11 @@ export function SalaryStructureCard({ employees, allowed, toast }: Props) {
                   setConfirmingSave(true);
                 }}
               />
+              {isConfigured && !hasMeaningfulChanges && (
+                <T variant="caption" color="muted" testID="salary-no-changes-hint">
+                  No unsaved changes
+                </T>
+              )}
               {isDirty && (
                 <Button
                   small
@@ -921,29 +992,83 @@ export function SalaryStructureCard({ employees, allowed, toast }: Props) {
 
           {/* Salary Revision History */}
           <View style={{ gap: spacing.xs }} testID="salary-revision-history">
-            <T variant="label">Salary Revision History ({revisions.length})</T>
+            <View style={styles.summaryTopRow}>
+              <T variant="label">Salary Revision History ({revisions.length})</T>
+              {revisions.length > 6 && (
+                <Pressable
+                  testID="salary-history-toggle-btn"
+                  onPress={() => setShowAllHistory((v) => !v)}
+                >
+                  <T variant="caption" color="brandPrimary" style={{ fontWeight: "600" }}>
+                    {showAllHistory ? "Show Less" : `Show All (${revisions.length})`}
+                  </T>
+                </Pressable>
+              )}
+            </View>
             {revisions.length === 0 ? (
               <T variant="caption" color="muted">No saved salary revisions yet.</T>
             ) : (
-              revisions.slice(0, 6).map((rev: any) => (
-                <View
-                  key={rev.id}
-                  style={[styles.revRow, { borderColor: colors.divider, backgroundColor: colors.surfaceSecondary }]}
-                >
-                  <View style={{ flex: 1 }}>
-                    <T variant="caption" color="onSurface" style={{ fontWeight: "600" }}>
-                      Effective {rev.effective_from} · {formatINR(rev.new_gross)}/mo
-                      {rev.previous_gross
-                        ? ` (from ${formatINR(rev.previous_gross)}${rev.increment_amount ? `, Δ ${formatINR(rev.increment_amount)}${rev.increment_pct ? ` / ${rev.increment_pct}%` : ""}` : ""})`
-                        : " (Initial)"}
-                    </T>
-                    <T variant="caption" color="muted">
-                      {rev.reason || "Salary structure update"} · Basic {formatINR(rev.basic ?? 0, false)}, HRA {formatINR(rev.hra ?? 0, false)}, DA {formatINR(rev.da ?? 0, false)}, Spl {formatINR(rev.special_allowance ?? 0, false)}
-                      {Number(rev.additional_allowances_total || 0) > 0 ? `, Other Allow ${formatINR(rev.additional_allowances_total, false)}` : ""}
-                    </T>
+              visibleRevisions.map((rev: any) => {
+                const rawType = rev.change_type;
+                const typeLabel =
+                  rawType === "initial"
+                    ? "Initial"
+                    : rawType === "increment"
+                    ? "Increment"
+                    : rawType === "decrement"
+                    ? "Decrement"
+                    : rawType === "structural_revision"
+                    ? "Structural Revision"
+                    : !rev.previous_gross
+                    ? "Initial"
+                    : Number(rev.new_gross) > Number(rev.previous_gross)
+                    ? "Increment"
+                    : Number(rev.new_gross) < Number(rev.previous_gross)
+                    ? "Decrement"
+                    : "Revision";
+                const changedFields: string[] = Array.isArray(rev.changed_fields) ? rev.changed_fields : [];
+                const hasStatFlags =
+                  typeof rev.epf_applicable === "boolean" ||
+                  typeof rev.esi_applicable === "boolean" ||
+                  typeof rev.pt_applicable === "boolean";
+                return (
+                  <View
+                    key={rev.id}
+                    testID={`sal-rev-item-${rev.id}`}
+                    style={[styles.revRow, { borderColor: colors.divider, backgroundColor: colors.surfaceSecondary }]}
+                  >
+                    <View style={{ flex: 1, gap: 2 }}>
+                      <T variant="caption" color="onSurface" style={{ fontWeight: "600" }}>
+                        [{typeLabel}] Effective {rev.effective_from} · {formatINR(rev.new_gross)}/mo
+                        {rev.previous_gross
+                          ? ` (from ${formatINR(rev.previous_gross)}${rev.increment_amount ? `, Δ ${formatINR(rev.increment_amount)}${rev.increment_pct ? ` / ${rev.increment_pct}%` : " / N/A"}` : ""})`
+                          : ""}
+                      </T>
+                      <T variant="caption" color="muted">
+                        {rev.reason || "Salary structure update"}
+                        {rev.revised_by_name ? ` · By ${rev.revised_by_name}` : ""}
+                        {rev.template_name ? ` · Template: ${rev.template_name}` : rev.entry_mode ? ` · Mode: ${rev.entry_mode}` : ""}
+                      </T>
+                      {"basic" in rev && (
+                        <T variant="caption" color="muted">
+                          Basic {formatINR(rev.basic ?? 0, false)}, HRA {formatINR(rev.hra ?? 0, false)}, DA {formatINR(rev.da ?? 0, false)}, Spl {formatINR(rev.special_allowance ?? 0, false)}
+                          {Number(rev.additional_allowances_total || 0) > 0 ? `, Add. Allow ${formatINR(rev.additional_allowances_total, false)}` : ""}
+                        </T>
+                      )}
+                      {changedFields.length > 0 && (
+                        <T variant="caption" color="brandPrimary">
+                          Changed: {changedFields.join(", ")}
+                        </T>
+                      )}
+                      {hasStatFlags && (
+                        <T variant="caption" color="muted">
+                          Statutory: EPF {rev.epf_applicable !== false ? "ON" : "OFF"} · ESI {rev.esi_applicable !== false ? "ON" : "OFF"} · PT {rev.pt_applicable !== false ? "ON" : "OFF"}
+                        </T>
+                      )}
+                    </View>
                   </View>
-                </View>
-              ))
+                );
+              })
             )}
           </View>
         </View>
@@ -970,6 +1095,7 @@ const styles = StyleSheet.create({
   colStatus: { width: 135 },
   colAct: { width: 135 },
   banner: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: spacing.sm, padding: spacing.md, borderRadius: radius.md, borderWidth: 1 },
+  confirmPanel: { gap: spacing.sm, padding: spacing.md, borderRadius: radius.md, borderWidth: 1 },
   loadingBox: { flexDirection: "row", alignItems: "center", gap: spacing.sm, paddingVertical: spacing.lg, justifyContent: "center" },
   notConfiguredBox: { alignItems: "center", gap: spacing.sm, padding: spacing.lg, borderRadius: radius.md, borderWidth: 1 },
   summaryPanel: { padding: spacing.md, borderRadius: radius.md, borderWidth: 1, gap: spacing.sm },
