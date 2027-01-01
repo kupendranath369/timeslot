@@ -7,7 +7,7 @@ import uuid
 from contextlib import suppress
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import List, Literal, Optional
+from typing import Any, List, Literal, Optional
 from zoneinfo import ZoneInfo
 
 import bcrypt
