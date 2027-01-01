@@ -353,9 +353,15 @@ async def global_exception_handler(request: Request, exc: Exception):
     from utils.monitoring import record_system_error
     record_system_error(request.url.path, 500, type(exc).__name__, request_id=req_id)
     capture_exception_safe(exc, request_id=req_id)
+    headers: dict[str, str] = {}
+    origin = request.headers.get("origin")
+    if origin and origin in _cors_origins:
+        headers["Access-Control-Allow-Origin"] = origin
+        headers["Vary"] = "Origin"
     return JSONResponse(
         status_code=500,
         content={"detail": "Internal server error", "request_id": req_id},
+        headers=headers,
     )
 
 
@@ -1337,9 +1343,140 @@ async def leave_preview(from_date: str, to_date: str, half_day: bool = False, us
 # ---------------------------------------------------------------- payslips & documents
 
 
+def _format_month_label(ym: Optional[str]) -> str:
+    if not ym or len(str(ym)) < 7:
+        return str(ym or "Payslip")
+    try:
+        dt = datetime.strptime(str(ym)[:7], "%Y-%m")
+        return dt.strftime("%B %Y")
+    except ValueError:
+        return str(ym)
+
+
+def _extract_tds_from_payslip(slip: dict) -> float:
+    """Safely extract TDS amount from either legacy list-based or canonical dict-based payslips."""
+    deds = slip.get("deductions")
+    if isinstance(deds, dict):
+        try:
+            return float(deds.get("tds") or 0)
+        except (TypeError, ValueError):
+            return 0.0
+    if isinstance(deds, list):
+        total = 0.0
+        for d in deds:
+            if isinstance(d, dict) and "TDS" in str(d.get("label") or "").upper():
+                try:
+                    total += float(d.get("amount") or 0)
+                except (TypeError, ValueError):
+                    pass
+        return total
+    return 0.0
+
+
+def _normalize_payslip_for_client(p: dict, org_name: Optional[str] = None) -> dict:
+    """Ensure canonical dict-based and legacy list-based payslips both expose safe UI fields."""
+    out = dict(p)
+    out.setdefault("month_label", _format_month_label(p.get("month")))
+    if org_name:
+        out.setdefault("organisation_name", org_name)
+    out.setdefault("pan", "Not Provided")
+    out.setdefault("uan", "Not Provided")
+    out.setdefault("bank", "Registered Bank Account")
+
+    # Normalize gross / total_deductions / net_pay / paid_days / total_days
+    if out.get("gross") is None:
+        raw_gross = p.get("gross_earnings", p.get("gross_pay", 0))
+        try:
+            out["gross"] = float(raw_gross or 0)
+        except (TypeError, ValueError):
+            out["gross"] = 0.0
+    try:
+        out["total_deductions"] = float(p.get("total_deductions") or 0)
+    except (TypeError, ValueError):
+        out["total_deductions"] = 0.0
+    try:
+        out["net_pay"] = float(p.get("net_pay", p.get("net_pay_str", 0)) or 0)
+    except (TypeError, ValueError):
+        out["net_pay"] = 0.0
+    if out.get("paid_days") is None:
+        out["paid_days"] = p.get("payable_days", p.get("eligible_days", 0))
+    if out.get("total_days") is None:
+        out["total_days"] = p.get("standard_days", 30)
+
+    # Convert canonical earnings dict to display list while preserving raw dict under earnings_breakdown
+    earn = p.get("earnings")
+    if isinstance(earn, dict):
+        out["earnings_breakdown"] = earn
+        items: list[dict] = []
+        for key, label in [
+            ("basic", "Basic Salary"),
+            ("hra", "House Rent Allowance (HRA)"),
+            ("da", "Dearness Allowance (DA)"),
+            ("special_allowance", "Special Allowance"),
+            ("other_earnings", "Other Earnings"),
+            ("overtime_pay", "Overtime Pay"),
+            ("bonus", "Bonus"),
+            ("incentives", "Incentives"),
+        ]:
+            try:
+                val = float(earn.get(key) or 0)
+            except (TypeError, ValueError):
+                val = 0.0
+            if val > 0 or key == "basic":
+                items.append({"label": label, "amount": val})
+        add_list = earn.get("additional_allowances")
+        if isinstance(add_list, list) and add_list:
+            for al in add_list:
+                if isinstance(al, dict):
+                    try:
+                        val = float(al.get("amount") or 0)
+                    except (TypeError, ValueError):
+                        val = 0.0
+                    if val > 0:
+                        items.append({"label": str(al.get("name") or "Additional Allowance"), "amount": val})
+        else:
+            try:
+                add_tot = float(earn.get("additional_allowances_total") or 0)
+            except (TypeError, ValueError):
+                add_tot = 0.0
+            if add_tot > 0:
+                items.append({"label": "Additional Allowances", "amount": add_tot})
+        out["earnings"] = items
+
+    # Convert canonical deductions dict to display list while preserving raw dict under deductions_breakdown
+    ded = p.get("deductions")
+    if isinstance(ded, dict):
+        out["deductions_breakdown"] = ded
+        d_items: list[dict] = []
+        for key, label in [
+            ("epf_employee", "Employee Provident Fund (EPF)"),
+            ("esi_employee", "Employee State Insurance (ESI)"),
+            ("professional_tax", "Professional Tax (PT)"),
+            ("tds", "Tax Deducted at Source (TDS)"),
+            ("lop_deduction", "Loss of Pay (LOP)"),
+            ("salary_advance", "Salary Advance"),
+            ("other_deductions", "Other Deductions"),
+        ]:
+            try:
+                val = float(ded.get(key) or 0)
+            except (TypeError, ValueError):
+                val = 0.0
+            if val > 0:
+                d_items.append({"label": label, "amount": val})
+        out["deductions"] = d_items
+
+    return out
+
+
 @api.get("/payslips")
 async def my_payslips(user: dict = Depends(current_user)):
-    return await db.payslips.find(org_filter(user, {"user_id": user["id"], "published": True}), NO_ID).sort("month", -1).to_list(36)
+    oid = org_id_of(user)
+    org_doc = await db.organisations.find_one({"id": oid}, {"_id": 0, "name": 1})
+    org_name = (org_doc or {}).get("name")
+    raw_slips = await db.payslips.find(
+        org_filter(user, {"user_id": user["id"], "published": True}), NO_ID
+    ).sort("month", -1).to_list(36)
+    return [_normalize_payslip_for_client(s, org_name=org_name) for s in raw_slips]
 
 
 @api.get("/payslips/{pid}")
@@ -1350,7 +1487,8 @@ async def payslip(pid: str, user: dict = Depends(current_user)):
         raise HTTPException(404, "Payslip not found")
     if not is_hr and not p.get("published"):
         raise HTTPException(403, "Payslip is not published yet")
-    return p
+    org_doc = await db.organisations.find_one({"id": org_id_of(user)}, {"_id": 0, "name": 1})
+    return _normalize_payslip_for_client(p, org_name=(org_doc or {}).get("name"))
 
 
 POLICIES = [
@@ -1371,15 +1509,24 @@ async def documents(user: dict = Depends(current_user)):
     employer_name = (org_doc or {}).get("name") or "Your Organisation"
     slips = await db.payslips.find(
         org_filter(user, {"user_id": user["id"], "published": True}),
-        {"_id": 0, "gross": 1, "total_deductions": 1, "net_pay": 1, "deductions": 1},
+        {"_id": 0, "gross": 1, "gross_earnings": 1, "total_deductions": 1, "net_pay": 1, "deductions": 1},
     ).to_list(36)
-    annual_gross = float(user.get("monthly_gross", 50000)) * 12
-    tds = round(sum(sum(d["amount"] for d in s["deductions"] if "TDS" in d["label"]) for s in slips) * 2)
+    try:
+        monthly_gross = float(user.get("monthly_gross") or 0)
+    except (TypeError, ValueError):
+        monthly_gross = 0.0
+    if monthly_gross <= 0 and slips:
+        try:
+            monthly_gross = float(slips[0].get("gross_earnings") or slips[0].get("gross") or 0)
+        except (TypeError, ValueError):
+            monthly_gross = 0.0
+    annual_gross = monthly_gross * 12
+    tds = round(sum(_extract_tds_from_payslip(s) for s in slips))
     from utils.pii_crypto import mask_pan
     pan_display = mask_pan(user.get("pan")) or "Not Provided"
     form16 = {
         "id": "form16-fy2526", "title": "Form 16 · FY 2025-26", "category": "Tax",
-        "body": f"Certificate under Section 203 of the Income-tax Act, 1961 for tax deducted at source on salary.\n\nEmployer: {employer_name}\nEmployee: {user['name']} ({pan_display})\nAssessment Year: 2026-27\n\nGross salary: ₹{annual_gross:,.0f}\nStandard deduction: ₹75,000\nTaxable income: ₹{max(0, annual_gross - 75000):,.0f}\nTotal tax deducted (TDS): ₹{tds:,.0f}\n\nThis is a system-generated document.",
+        "body": f"Certificate under Section 203 of the Income-tax Act, 1961 for tax deducted at source on salary.\n\nEmployer: {employer_name}\nEmployee: {user.get('name') or 'Employee'} ({pan_display})\nAssessment Year: 2026-27\n\nGross salary: ₹{annual_gross:,.0f}\nStandard deduction: ₹75,000\nTaxable income: ₹{max(0, annual_gross - 75000):,.0f}\nTotal tax deducted (TDS): ₹{tds:,.0f}\n\nThis is a system-generated document.",
     }
     return [form16, *POLICIES]
 

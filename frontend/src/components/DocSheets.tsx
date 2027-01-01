@@ -9,32 +9,22 @@ import { Button, Sheet, T } from "@/src/components/ui";
 import { inr } from "@/src/format";
 import { useToast } from "@/src/toast";
 import { radius, spacing, useTheme } from "@/src/theme";
+import {
+  formatPayslipMonthLabel,
+  normalizeLineItems,
+  resolvePayslipDisplay,
+  type Payslip,
+  type PayslipLineItem,
+} from "@/src/utils/payslipFormatting";
 
-export type Payslip = {
-  id: string;
-  month: string;
-  month_label: string;
-  employee_name: string;
-  employee_code: string;
-  designation: string;
-  department: string;
-  pan: string;
-  uan: string;
-  bank: string;
-  paid_days: number;
-  total_days: number;
-  earnings: { label: string; amount: number }[];
-  deductions: { label: string; amount: number }[];
-  gross: number;
-  total_deductions: number;
-  net_pay: number;
-};
+export { formatPayslipMonthLabel, normalizeLineItems, resolvePayslipDisplay, type Payslip, type PayslipLineItem };
 
 export type Doc = { id: string; title: string; category: string; body: string };
 
 // Printed documents use fixed print colours (paper is always white).
 function payslipHtml(p: Payslip) {
-  const rows = (items: { label: string; amount: number }[]) => items.map((i) => `<tr><td>${i.label}</td><td class="r">${inr(i.amount)}</td></tr>`).join("");
+  const d = resolvePayslipDisplay(p);
+  const rows = (items: PayslipLineItem[]) => items.map((i) => `<tr><td>${i.label}</td><td class="r">${inr(i.amount)}</td></tr>`).join("");
   return `<html><head><meta name="viewport" content="width=device-width, initial-scale=1"/><style>
   body{font-family:-apple-system,Helvetica,Arial,sans-serif;color:#1C1C1E;padding:32px;}
   h1{color:#1B4332;margin:0;font-size:22px} .muted{color:#8E8E93;font-size:12px}
@@ -43,14 +33,14 @@ function payslipHtml(p: Payslip) {
   .r{text-align:right} .cols{display:flex;gap:24px} .cols>div{flex:1}
   .net{margin-top:24px;background:#D8F3DC;padding:16px;border-radius:12px;display:flex;justify-content:space-between;font-size:18px;font-weight:700;color:#081C15}
   </style></head><body>
-  <h1>Clock-iN Technologies Pvt. Ltd.</h1><div class="muted">Koramangala, Bengaluru 560034 · Payslip for ${p.month_label}</div>
-  <div class="grid"><div><div class="muted">Employee</div><b>${p.employee_name}</b> (${p.employee_code})</div>
-  <div><div class="muted">Designation</div>${p.designation} · ${p.department}</div>
-  <div><div class="muted">PAN / UAN</div>${p.pan} / ${p.uan}</div><div><div class="muted">Bank</div>${p.bank}</div>
-  <div><div class="muted">Paid days</div>${p.paid_days} / ${p.total_days}</div></div>
-  <div class="cols"><div><b>Earnings</b><table>${rows(p.earnings)}<tr><th>Gross earnings</th><th class="r">${inr(p.gross)}</th></tr></table></div>
-  <div><b>Deductions</b><table>${rows(p.deductions)}<tr><th>Total deductions</th><th class="r">${inr(p.total_deductions)}</th></tr></table></div></div>
-  <div class="net"><span>Net Pay</span><span>${inr(p.net_pay)}</span></div>
+  <h1>${d.orgName}</h1><div class="muted">Payslip for ${d.monthLabel}</div>
+  <div class="grid"><div><div class="muted">Employee</div><b>${d.employeeName}</b> (${d.employeeCode})</div>
+  <div><div class="muted">Designation</div>${d.designation} · ${d.department}</div>
+  <div><div class="muted">PAN / UAN</div>${d.pan} / ${d.uan}</div><div><div class="muted">Bank</div>${d.bank}</div>
+  <div><div class="muted">Paid days</div>${d.paidDays} / ${d.totalDays}</div></div>
+  <div class="cols"><div><b>Earnings</b><table>${rows(d.earnings)}<tr><th>Gross earnings</th><th class="r">${inr(d.gross)}</th></tr></table></div>
+  <div><b>Deductions</b><table>${rows(d.deductions)}<tr><th>Total deductions</th><th class="r">${inr(d.totalDeductions)}</th></tr></table></div></div>
+  <div class="net"><span>Net Pay</span><span>${inr(d.netPay)}</span></div>
   <p class="muted">This is a computer-generated payslip and does not require a signature.</p></body></html>`;
 }
 
@@ -153,48 +143,49 @@ function PdfActions({ html, fileName, title, testID }: { html: string; fileName:
   );
 }
 
-const safeName = (s: string) => s.replace(/[^A-Za-z0-9]+/g, "-").replace(/^-|-$/g, "");
+const safeName = (s?: string | null) => String(s || "Document").replace(/[^A-Za-z0-9]+/g, "-").replace(/^-|-$/g, "") || "Document";
 
 export function PayslipSheet({ slip, onClose }: { slip: Payslip | null; onClose: () => void }) {
   const { colors } = useTheme();
+  const d = slip ? resolvePayslipDisplay(slip) : null;
   return (
     <Sheet
       visible={!!slip}
       onClose={onClose}
-      title={slip?.month_label ?? "Payslip"}
+      title={d?.monthLabel ?? "Payslip"}
       testID="payslip-sheet"
       footer={
-        slip && (
+        slip && d && (
           <PdfActions
             testID="payslip"
             html={payslipHtml(slip)}
-            fileName={`Payslip-${safeName(slip.month_label)}-${slip.employee_code}.pdf`}
-            title={`payslip for ${slip.month_label}`}
+            fileName={`Payslip-${safeName(d.monthLabel)}-${safeName(d.employeeCode)}.pdf`}
+            title={`payslip for ${d.monthLabel}`}
           />
         )
       }
     >
-      {slip && (
+      {slip && d && (
         <>
           <View style={[styles.net, { backgroundColor: colors.brandPrimary }]}>
             <T variant="label" color="onBrandPrimary" style={{ opacity: 0.8 }}>
               Net pay
             </T>
             <T variant="display" color="onBrandPrimary" testID="payslip-net-pay">
-              {inr(slip.net_pay)}
+              {inr(d.netPay)}
             </T>
             <T variant="caption" color="onBrandPrimary" style={{ opacity: 0.8 }}>
-              {slip.paid_days}/{slip.total_days} paid days · {slip.bank}
+              {d.paidDays}/{d.totalDays} paid days · {d.bank}
             </T>
           </View>
-          <Section title="Earnings" items={slip.earnings} total={slip.gross} totalLabel="Gross earnings" />
-          <Section title="Deductions" items={slip.deductions} total={slip.total_deductions} totalLabel="Total deductions" negative />
+          <Section title="Earnings" items={d.earnings} total={d.gross} totalLabel="Gross earnings" />
+          <Section title="Deductions" items={d.deductions} total={d.totalDeductions} totalLabel="Total deductions" negative />
           <View style={{ gap: 4 }}>
             <T variant="caption">
-              {slip.employee_name} · {slip.employee_code} · {slip.designation}
+              {d.employeeName} · {d.employeeCode} · {d.designation}
             </T>
             <T variant="caption">
-              PAN {slip.pan} · UAN {slip.uan}
+              PAN {d.pan} · UAN {d.uan}
             </T>
           </View>
         </>
@@ -203,19 +194,24 @@ export function PayslipSheet({ slip, onClose }: { slip: Payslip | null; onClose:
   );
 }
 
-function Section({ title, items, total, totalLabel, negative }: { title: string; items: { label: string; amount: number }[]; total: number; totalLabel: string; negative?: boolean }) {
+function Section({ title, items, total, totalLabel, negative }: { title: string; items: PayslipLineItem[]; total: number; totalLabel: string; negative?: boolean }) {
   const { colors } = useTheme();
+  const safeItems = Array.isArray(items) ? items : [];
   return (
     <View style={[styles.section, { backgroundColor: colors.surfaceSecondary }]}>
       <T variant="label">{title}</T>
-      {items.map((i) => (
-        <View key={i.label} style={styles.line}>
-          <T variant="body" color="onSurfaceTertiary">
-            {i.label}
-          </T>
-          <T variant="mono">{(negative ? "- " : "") + inr(i.amount)}</T>
-        </View>
-      ))}
+      {safeItems.length === 0 ? (
+        <T variant="caption" color="muted">None</T>
+      ) : (
+        safeItems.map((i, idx) => (
+          <View key={`${i.label}-${idx}`} style={styles.line}>
+            <T variant="body" color="onSurfaceTertiary">
+              {i.label}
+            </T>
+            <T variant="mono">{(negative ? "- " : "") + inr(i.amount)}</T>
+          </View>
+        ))
+      )}
       <View style={[styles.line, styles.total, { borderTopColor: colors.divider }]}>
         <T variant="bodyMedium">{totalLabel}</T>
         <T variant="mono" color={negative ? "error" : "onSurface"}>

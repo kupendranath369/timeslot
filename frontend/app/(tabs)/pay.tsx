@@ -22,6 +22,7 @@ import {
   DocumentSheet,
   Payslip,
   PayslipSheet,
+  formatPayslipMonthLabel,
 } from "@/src/components/DocSheets";
 import {
   Card,
@@ -81,14 +82,17 @@ export default function Pay() {
   const slips = useQuery({
     queryKey: ["payslips"],
     queryFn: () => api<Payslip[]>("/payslips"),
+    enabled: seg === "payslips",
   });
   const claims = useQuery({
     queryKey: ["claims"],
     queryFn: () => api<any[]>("/claims"),
+    enabled: seg === "claims",
   });
   const docs = useQuery({
     queryKey: ["documents"],
     queryFn: () => api<Doc[]>("/documents"),
+    enabled: seg === "documents",
   });
   const active = seg === "payslips" ? slips : seg === "claims" ? claims : docs;
 
@@ -180,7 +184,7 @@ export default function Pay() {
                       Net Payable
                     </Text>
                     <Text style={{ fontFamily: serifFont, fontSize: 14, fontWeight: "700", color: "#0F766E" }}>
-                      {filteredSlips[0].month_label}
+                      {formatPayslipMonthLabel(filteredSlips[0])}
                     </Text>
                   </View>
                   <Text
@@ -192,21 +196,21 @@ export default function Pay() {
                       fontVariant: ["tabular-nums"],
                     }}
                   >
-                    {inr(filteredSlips[0].net_pay)}
+                    {inr(Number(filteredSlips[0].net_pay ?? 0))}
                   </Text>
                   <View style={{ height: 1, backgroundColor: "#B8E4DC", marginVertical: 2 }} />
                   <View style={{ flexDirection: "row", alignItems: "center" }}>
                     <View style={{ flex: 1 }}>
                       <Text style={{ fontFamily: serifFont, fontSize: 13, color: colors.muted }}>Gross Salary</Text>
                       <Text style={{ fontFamily: serifFont, fontSize: 18, fontWeight: "700", color: colors.onSurface }}>
-                        {inr(filteredSlips[0].gross)}
+                        {inr(Number(filteredSlips[0].gross ?? filteredSlips[0].gross_earnings ?? 0))}
                       </Text>
                     </View>
                     <View style={{ width: 1, height: 34, backgroundColor: "#B8E4DC", marginHorizontal: spacing.md }} />
                     <View style={{ flex: 1 }}>
                       <Text style={{ fontFamily: serifFont, fontSize: 13, color: colors.muted }}>Deductions</Text>
                       <Text style={{ fontFamily: serifFont, fontSize: 18, fontWeight: "700", color: colors.onSurface }}>
-                        {inr(filteredSlips[0].total_deductions)}
+                        {inr(Number(filteredSlips[0].total_deductions ?? 0))}
                       </Text>
                     </View>
                   </View>
@@ -274,10 +278,10 @@ export default function Pay() {
                     </View>
                     <View style={{ flex: 1, gap: 2 }}>
                       <Text style={{ fontFamily: serifFont, fontSize: 16, fontWeight: "700", color: colors.onSurface }}>
-                        {p.month_label}
+                        {formatPayslipMonthLabel(p)}
                       </Text>
                       <Text style={{ fontFamily: serifFont, fontSize: 13, color: colors.muted }}>
-                        Net {inr(p.net_pay)} · Gross {inr(p.gross)}
+                        Net {inr(Number(p.net_pay ?? 0))} · Gross {inr(Number(p.gross ?? p.gross_earnings ?? 0))}
                       </Text>
                     </View>
                     <Pressable
