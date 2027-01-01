@@ -802,6 +802,9 @@ async def set_employee_status(eid: str, body: StatusToggleIn, user: dict = Depen
         raise HTTPException(404, "Employee not found")
     upd = {"active": body.active, "employment_status": "Active" if body.active else body.employment_status}
     await db.users.update_one(org_filter(user, {"id": eid}), {"$set": upd})
+    from routers.stage3c_hr_payroll import invalidate_affected_payroll_drafts
+    eff_month = str(emp.get("joining_date") or "")[:7] if body.active else now_utc().date().isoformat()[:7]
+    await invalidate_affected_payroll_drafts(org_id_of(user), from_month=eff_month or None, reason="employee_status_changed")
     await record_audit(org_id_of(user), user["id"], "employee_status_changed", "user", eid, before={"active": emp.get("active")}, after=upd, meta={"reason": body.reason})
     return public_user(await db.users.find_one({"id": eid}, NO_ID), admin=True)
 

@@ -711,15 +711,23 @@ class TestStage5F2E3BShiftManagement(unittest.IsolatedAsyncioTestCase):
             {"id": self.oid_a},
             {"$set": {"payroll_statutory_config": {"statutory_validated": True, "validated_config_version": "v1", "validated_config_version_hash": stat_hash}}},
         )
-        run_id = "pr-run-2026-12"
-        await self.tdb.payroll_runs.insert_one({
-            "id": run_id,
-            "org_id": self.oid_a,
-            "month": "2026-12",
-            "status": "approved",
-            "published": False,
-            "locked": False,
-        })
+        # Seed verified salary structures for active employees so live finalisation check passes
+        active_emps = await self.tdb.users.find({"org_id": self.oid_a, "active": True}, {"_id": 0, "id": 1}).to_list(100)
+        for u in active_emps:
+            await self.tdb.salary_structures.replace_one(
+                {"org_id": self.oid_a, "user_id": u["id"]},
+                {
+                    "id": f"sal_{u['id']}", "org_id": self.oid_a, "user_id": u["id"],
+                    "effective_from": "2026-01-01", "basic": "25000.00", "hra": "12500.00",
+                    "da": "0.00", "special_allowance": "12500.00", "other_earnings": "0.00",
+                    "epf_applicable": True, "esi_applicable": False, "pt_applicable": True,
+                    "fixed_monthly_gross": "50000.00", "version": 1,
+                },
+                upsert=True,
+            )
+        gen_run = await hr_router.generate_payroll_run(hr_router.PayrollRunIn(month="2026-12"), user=self.hr_a)
+        run_id = gen_run["id"]
+        await hr_router.approve_payroll_run(run_id, user=self.hr_a)
 
         # Employees and HODs CANNOT publish or override payroll (403)
         pub_guard = core.require_roles("org_admin", "hr_admin")

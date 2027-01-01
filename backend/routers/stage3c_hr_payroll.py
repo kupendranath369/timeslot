@@ -139,6 +139,7 @@ async def onboard_employee(
         await release_org_employee_slot(oid)
         raise HTTPException(409, "Employee email or employee_code already exists in this organisation")
 
+    await invalidate_affected_payroll_drafts(oid, from_month=body.joining_date[:7], reason="employee_onboarded")
     await record_audit(oid, user["id"], "employee_onboard", "user", doc["id"], after={"employee_code": code_u, "department": doc["department"], "status": doc["employment_status"]})
     return public_user(doc, admin=True)
 
@@ -200,6 +201,7 @@ async def exit_employee(
             "$inc": {"token_version": 1},
         },
     )
+    await invalidate_affected_payroll_drafts(oid, from_month=body.last_working_day[:7], reason="employee_exited")
     await record_audit(oid, user["id"], "employee_exit", "user", emp_id, after={"exit_type": body.exit_type, "last_working_day": body.last_working_day})
     return {"ok": True, "user_id": emp_id, "employment_status": "exited", "exit_record": exit_record}
 
@@ -1045,6 +1047,101 @@ def _build_employee_salary_segments(
     }
 
 
+async def invalidate_affected_payroll_drafts(
+    oid: str,
+    *,
+    from_month: Optional[str],
+    reason: str,
+    ts: Optional[str] = None,
+) -> int:
+    """
+    Invalidate unlocked, unpublished payroll drafts for `oid` from `from_month` onward.
+    Never modifies unrelated earlier months or published/locked payroll records.
+    """
+    q: dict[str, Any] = {
+        "org_id": oid,
+        "locked": {"$ne": True},
+        "published": {"$ne": True},
+    }
+    if from_month and len(from_month) == 7:
+        q["month"] = {"$gte": from_month}
+    res = await db.payroll_runs.update_many(
+        q,
+        {
+            "$set": {
+                "status": "draft",
+                "stale_draft": True,
+                "stale_reason": reason,
+                "stale_updated_at": ts or now_utc().isoformat(),
+            }
+        },
+    )
+    return int(res.modified_count)
+
+
+def _canonical_salary_snapshot(doc: dict[str, Any]) -> dict[str, Any]:
+    """
+    Canonical decimal-normalized representation of all salary structure fields
+    for exact-duplicate detection and changed_fields diffing.
+    """
+    allowances_norm = sorted(
+        [
+            (
+                str(a.get("name") or "").strip(),
+                str(money(D(a.get("amount", 0)))),
+                bool(a.get("taxable", True)),
+            )
+            for a in (doc.get("additional_allowances") or [])
+            if isinstance(a, dict)
+        ],
+        key=lambda x: (x[0], x[1], x[2]),
+    )
+    return {
+        "effective_from": str(doc.get("effective_from") or "").strip(),
+        "basic": str(money(D(doc.get("basic", 0)))),
+        "hra": str(money(D(doc.get("hra", 0)))),
+        "da": str(money(D(doc.get("da", 0)))),
+        "special_allowance": str(money(D(doc.get("special_allowance", 0)))),
+        "other_earnings": str(money(D(doc.get("other_earnings", 0)))),
+        "additional_allowances": allowances_norm,
+        "default_incentive": str(money(D(doc.get("default_incentive", 0)))),
+        "epf_applicable": bool(doc.get("epf_applicable", True)),
+        "esi_applicable": bool(doc.get("esi_applicable", True)),
+        "pt_applicable": bool(doc.get("pt_applicable", True)),
+        "tds_monthly": str(money(D(doc.get("tds_monthly", 0)))),
+        "salary_advance_deduction": str(money(D(doc.get("salary_advance_deduction", 0)))),
+        "other_deductions": str(money(D(doc.get("other_deductions", 0)))),
+    }
+
+
+def _diff_salary_snapshots(prev_snap: dict[str, Any], new_snap: dict[str, Any]) -> list[str]:
+    return sorted(k for k in new_snap.keys() if prev_snap.get(k) != new_snap.get(k))
+
+
+def _compute_payroll_snapshot_digest(slips: list[dict[str, Any]]) -> tuple[list[str], str]:
+    """Deterministic identity list and SHA-256 digest of eligible payroll rows."""
+    rows = sorted(
+        [
+            {
+                "u": str(s.get("user_id") or ""),
+                "cfg": bool(s.get("salary_configured")),
+                "fmg": str(s.get("fixed_monthly_gross") or "0.00"),
+                "g": str(s.get("gross_earnings") or "0.00"),
+                "d": str(s.get("total_deductions") or "0.00"),
+                "n": str(s.get("net_pay_str") or "0.00"),
+                "rev": str(s.get("applicable_revision_id") or ""),
+                "eff": str(s.get("applicable_effective_from") or ""),
+                "pm": str(s.get("proration_method") or ""),
+            }
+            for s in slips
+        ],
+        key=lambda r: r["u"],
+    )
+    user_ids = [r["u"] for r in rows]
+    digest = hashlib.sha256(json.dumps(rows, sort_keys=True).encode("utf-8")).hexdigest()[:24]
+    return user_ids, digest
+
+
 @router.get("/payroll/salary-templates")
 async def get_salary_templates(user: dict = Depends(require_roles("hr_admin", "org_admin"))):
     """Institution-configured salary breakup templates (no arbitrary hardcoded defaults)."""
@@ -1251,10 +1348,46 @@ async def upsert_salary_structure(
         and body.effective_from > today_iso
     )
 
+    # Canonical exact-duplicate detection (including scheduled future revisions & reordered equivalent allowances)
+    new_snap = _canonical_salary_snapshot(normalized_fields)
+    ref_doc = prev
+    if is_future_revision:
+        existing_future = await db.salary_revisions.find_one(
+            {"org_id": oid, "user_id": emp_id, "effective_from": body.effective_from},
+            NO_ID,
+            sort=[("created_at", -1)],
+        )
+        if existing_future and "basic" in existing_future:
+            ref_doc = existing_future
+    elif prev is not None and str(prev.get("effective_from") or "") != body.effective_from:
+        existing_same_eff = await db.salary_revisions.find_one(
+            {"org_id": oid, "user_id": emp_id, "effective_from": body.effective_from},
+            NO_ID,
+            sort=[("created_at", -1)],
+        )
+        if existing_same_eff and "basic" in existing_same_eff:
+            ref_doc = existing_same_eff
+
+    if ref_doc is not None:
+        ref_snap = _canonical_salary_snapshot(ref_doc)
+        changed_fields = _diff_salary_snapshots(ref_snap, new_snap)
+        if not changed_fields:
+            raise HTTPException(
+                409,
+                "No salary structure changes detected; duplicate revision not created.",
+            )
+    else:
+        changed_fields = sorted(new_snap.keys())
+
     if is_future_revision:
         # Preserve the currently active structure in salary_structures while scheduling the future revision
+        fut_match: dict[str, Any] = {"org_id": oid, "user_id": emp_id}
+        if "version" in prev:
+            fut_match["version"] = prev["version"]
+        else:
+            fut_match["version"] = {"$exists": False}
         updated_doc = await db.salary_structures.find_one_and_update(
-            {"org_id": oid, "user_id": emp_id, "version": prev.get("version", 1)} if "version" in prev else {"org_id": oid, "user_id": emp_id},
+            fut_match,
             {
                 "$set": {
                     "version": next_version,
@@ -1290,6 +1423,8 @@ async def upsert_salary_structure(
             match_q: dict[str, Any] = {"org_id": oid, "user_id": emp_id}
             if "version" in prev:
                 match_q["version"] = prev["version"]
+            else:
+                match_q["version"] = {"$exists": False}
             replaced = await db.salary_structures.find_one_and_replace(
                 match_q,
                 dict(doc),
@@ -1301,7 +1436,7 @@ async def upsert_salary_structure(
             doc = replaced
         await db.users.update_one({"id": emp_id, "org_id": oid}, {"$set": {"monthly_gross": float(gross)}})
 
-    # Record immutable salary revision snapshot with increment amount & percentage
+    # Record immutable salary revision snapshot with classification (initial/increment/decrement/structural_revision) & changed_fields
     prev_gross_dec = D(prev.get("fixed_monthly_gross")) if prev and prev.get("fixed_monthly_gross") is not None else None
     inc_amt_str = str(money(gross - prev_gross_dec)) if prev_gross_dec is not None else None
     inc_pct_str = (
@@ -1309,6 +1444,15 @@ async def upsert_salary_structure(
         if (prev_gross_dec is not None and prev_gross_dec > Decimal("0.00"))
         else None
     )
+    if prev is None:
+        change_type = "initial"
+    elif prev_gross_dec is not None and gross > prev_gross_dec:
+        change_type = "increment"
+    elif prev_gross_dec is not None and gross < prev_gross_dec:
+        change_type = "decrement"
+    else:
+        change_type = "structural_revision"
+
     rev_doc = {
         "id": new_id(),
         "org_id": oid,
@@ -1318,6 +1462,8 @@ async def upsert_salary_structure(
         "new_gross": str(gross),
         "increment_amount": inc_amt_str,
         "increment_pct": inc_pct_str,
+        "change_type": change_type,
+        "changed_fields": changed_fields,
         "reason": reason_clean,
         "version": next_version,
         "revised_by": user["id"],
@@ -1327,22 +1473,11 @@ async def upsert_salary_structure(
     await db.salary_revisions.insert_one(dict(rev_doc))
 
     # Invalidate unlocked, unpublished payroll drafts for affected months (month >= effective_from[:7])
-    eff_month = body.effective_from[:7]
-    stale_res = await db.payroll_runs.update_many(
-        {
-            "org_id": oid,
-            "month": {"$gte": eff_month},
-            "locked": {"$ne": True},
-            "published": {"$ne": True},
-        },
-        {
-            "$set": {
-                "status": "draft",
-                "stale_draft": True,
-                "stale_reason": "salary_structure_changed",
-                "stale_updated_at": ts,
-            }
-        },
+    stale_count = await invalidate_affected_payroll_drafts(
+        oid,
+        from_month=eff_month,
+        reason="salary_structure_changed",
+        ts=ts,
     )
     published_affected = await db.payroll_runs.count_documents(
         {
@@ -1363,15 +1498,19 @@ async def upsert_salary_structure(
             "fixed_monthly_gross": str(gross),
             "effective_from": body.effective_from,
             "version": next_version,
+            "change_type": change_type,
+            "changed_fields": changed_fields,
             "future_scheduled": is_future_revision,
-            "stale_drafts_flagged": stale_res.modified_count,
+            "stale_drafts_flagged": stale_count,
         },
     )
     return {
         **doc,
         "revision_id": rev_doc["id"],
+        "change_type": change_type,
+        "changed_fields": changed_fields,
         "future_scheduled": is_future_revision,
-        "stale_drafts_flagged": stale_res.modified_count,
+        "stale_drafts_flagged": stale_count,
         "published_periods_protected": published_affected,
     }
 
@@ -1842,6 +1981,7 @@ async def generate_payroll_run(body: PayrollRunIn, user: dict = Depends(require_
     total_net = money(sum((D(s["net_pay_str"]) for s in slips), Decimal("0.00")))
 
     unconfigured_codes = [str(s.get("employee_code") or s["user_id"]) for s in slips if not s.get("salary_configured")]
+    eligible_user_ids, snapshot_digest = _compute_payroll_snapshot_digest(slips)
     run_id = new_id()
     run_doc = {
         "id": run_id,
@@ -1851,6 +1991,8 @@ async def generate_payroll_run(body: PayrollRunIn, user: dict = Depends(require_
         "locked": False,
         "published": False,
         "employee_count": len(slips),
+        "eligible_user_ids": eligible_user_ids,
+        "snapshot_digest": snapshot_digest,
         "unconfigured_employees_count": len(unconfigured_codes),
         "unconfigured_employee_codes": unconfigured_codes,
         "total_gross": str(total_gross),
@@ -1904,6 +2046,7 @@ async def regenerate_payroll_run(
     ts = now_utc().isoformat()
 
     unconfigured_codes = [str(s.get("employee_code") or s["user_id"]) for s in slips if not s.get("salary_configured")]
+    eligible_user_ids, snapshot_digest = _compute_payroll_snapshot_digest(slips)
     await db.payroll_runs.update_one(
         {"id": run_id, "org_id": oid, "locked": {"$ne": True}, "published": {"$ne": True}},
         {
@@ -1912,6 +2055,8 @@ async def regenerate_payroll_run(
                 "stale_draft": False,
                 "stale_reason": None,
                 "employee_count": len(slips),
+                "eligible_user_ids": eligible_user_ids,
+                "snapshot_digest": snapshot_digest,
                 "unconfigured_employees_count": len(unconfigured_codes),
                 "unconfigured_employee_codes": unconfigured_codes,
                 "total_gross": str(total_gross),
@@ -1938,6 +2083,61 @@ async def regenerate_payroll_run(
     return {"ok": True, "id": run_id, "month": run["month"], "status": "draft", "stale_draft": False, "total_gross": str(total_gross), "total_net": str(total_net), "slips_generated": len(slips)}
 
 
+async def _verify_live_payroll_consistency(oid: str, run: dict[str, Any]) -> None:
+    """
+    Live-verify eligible employee identities, salary coverage, and calculation snapshot
+    before approving or publishing payroll. Detects newly added, removed/exited, or
+    same-count substituted employees as well as changed salary/attendance calculations.
+    """
+    _, live_slips = await _build_payroll_preview_rows(oid, PayrollRunIn(month=run["month"]))
+    live_unconf = [str(s.get("employee_code") or s["user_id"]) for s in live_slips if not s.get("salary_configured")]
+    if live_unconf:
+        codes = ", ".join(live_unconf[:5])
+        raise HTTPException(
+            409,
+            f"Cannot finalize payroll for {run['month']}: {len(live_unconf)} employee(s) have Salary Not Configured ({codes}). Configure verified salary structures and regenerate the draft first.",
+        )
+
+    live_ids, live_digest = _compute_payroll_snapshot_digest(live_slips)
+    stored_ids = run.get("eligible_user_ids")
+    if stored_ids is None:
+        # Backward compatibility for pre-12H runs: derive stored employee IDs from generated payslips
+        stored_slips = await db.payslips.find(
+            {"org_id": oid, "run_id": run["id"]},
+            {"_id": 0, "user_id": 1},
+        ).to_list(2000)
+        stored_ids = sorted(str(s["user_id"]) for s in stored_slips)
+
+    live_set = set(live_ids)
+    stored_set = set(str(x) for x in stored_ids)
+    if live_set != stored_set:
+        added = len(live_set - stored_set)
+        removed = len(stored_set - live_set)
+        raise HTTPException(
+            409,
+            f"Payroll draft for {run['month']} is out of sync with current eligible employees "
+            f"(+{added} added, -{removed} removed). Please regenerate the payroll draft before finalising.",
+        )
+
+    stored_digest = run.get("snapshot_digest")
+    if stored_digest:
+        if live_digest != stored_digest:
+            raise HTTPException(
+                409,
+                f"Payroll draft for {run['month']} no longer matches live salary or attendance calculations. "
+                "Please regenerate the payroll draft before finalising.",
+            )
+    else:
+        live_gross = str(money(sum((D(s["gross_earnings"]) for s in live_slips), Decimal("0.00"))))
+        live_net = str(money(sum((D(s["net_pay_str"]) for s in live_slips), Decimal("0.00"))))
+        if live_gross != str(run.get("total_gross")) or live_net != str(run.get("total_net")):
+            raise HTTPException(
+                409,
+                f"Payroll draft for {run['month']} totals differ from live calculations. "
+                "Please regenerate the payroll draft before finalising.",
+            )
+
+
 @router.post("/payroll/runs/{run_id}/approve")
 async def approve_payroll_run(run_id: str, user: dict = Depends(require_roles("org_admin", "principal", "hr_admin"))):
     oid = org_id_of(user)
@@ -1959,7 +2159,24 @@ async def approve_payroll_run(run_id: str, user: dict = Depends(require_roles("o
             409,
             f"Cannot approve payroll for {run['month']}: {unconf_cnt} employee(s) have Salary Not Configured ({codes}). Configure verified salary structures and regenerate the draft first.",
         )
-    await db.payroll_runs.update_one({"id": run_id, "org_id": oid}, {"$set": {"status": "approved", "approved_by": user["id"], "approved_at": now_utc().isoformat()}})
+    await _verify_live_payroll_consistency(oid, run)
+
+    cond: dict[str, Any] = {
+        "id": run_id,
+        "org_id": oid,
+        "locked": {"$ne": True},
+        "stale_draft": {"$ne": True},
+    }
+    if run.get("snapshot_digest"):
+        cond["snapshot_digest"] = run["snapshot_digest"]
+    approved_doc = await db.payroll_runs.find_one_and_update(
+        cond,
+        {"$set": {"status": "approved", "approved_by": user["id"], "approved_at": now_utc().isoformat()}},
+        projection=NO_ID,
+        return_document=ReturnDocument.AFTER,
+    )
+    if not approved_doc:
+        raise HTTPException(409, "Payroll draft changed concurrently during approval. Please regenerate and retry.")
     await record_audit(oid, user["id"], "payroll_approve", "payroll_run", run_id)
     return {"ok": True, "id": run_id, "status": "approved"}
 
@@ -1992,6 +2209,8 @@ async def publish_payroll_run(
             409,
             f"Cannot publish payroll for {run['month']}: {unconf_cnt} employee(s) have Salary Not Configured ({codes}). Configure verified salary structures and regenerate the draft first.",
         )
+    if not run.get("published"):
+        await _verify_live_payroll_consistency(oid, run)
     org = await db.organisations.find_one({"id": oid}, NO_ID) or {}
     from services.overtime_service import resolve_overtime_payout_mode
     ot_mode = resolve_overtime_payout_mode(org.get("attendance_policy") or {})
@@ -2053,13 +2272,17 @@ async def publish_payroll_run(
             )
     pub_ts = now_utc().isoformat()
     ack_applied = bool(acknowledge_hr_review and pending_hr_cnt > 0)
+    pub_cond: dict[str, Any] = {
+        "id": run_id,
+        "org_id": oid,
+        "status": {"$in": ["approved", "published"]},
+        "stale_draft": {"$ne": True},
+        "unconfigured_employees_count": {"$in": [0, None]},
+    }
+    if run.get("snapshot_digest"):
+        pub_cond["snapshot_digest"] = run["snapshot_digest"]
     pub_updated = await db.payroll_runs.find_one_and_update(
-        {
-            "id": run_id,
-            "org_id": oid,
-            "status": {"$in": ["approved", "published"]},
-            "stale_draft": {"$ne": True},
-        },
+        pub_cond,
         {
             "$set": {
                 "status": "published",
@@ -2115,7 +2338,31 @@ async def lock_payroll_run(run_id: str, user: dict = Depends(require_roles("org_
     run = await db.payroll_runs.find_one({"id": run_id, "org_id": oid}, NO_ID)
     if not run:
         raise HTTPException(404, "Payroll run not found")
-    await db.payroll_runs.update_one({"id": run_id, "org_id": oid}, {"$set": {"locked": True, "locked_by": user["id"], "locked_at": now_utc().isoformat()}})
+    if run.get("locked"):
+        raise HTTPException(409, "Payroll run is already locked")
+    if not run.get("published") or run.get("status") != "published":
+        raise HTTPException(400, "Only approved and published payroll runs can be locked.")
+    if run.get("stale_draft") is True:
+        raise HTTPException(409, "Cannot lock a stale payroll run. Regenerate and republish first.")
+    if int(run.get("unconfigured_employees_count") or 0) > 0:
+        raise HTTPException(409, "Cannot lock an incomplete payroll run with unconfigured employees.")
+
+    locked_doc = await db.payroll_runs.find_one_and_update(
+        {
+            "id": run_id,
+            "org_id": oid,
+            "locked": {"$ne": True},
+            "published": True,
+            "status": "published",
+            "stale_draft": {"$ne": True},
+            "unconfigured_employees_count": {"$in": [0, None]},
+        },
+        {"$set": {"locked": True, "locked_by": user["id"], "locked_at": now_utc().isoformat()}},
+        projection=NO_ID,
+        return_document=ReturnDocument.AFTER,
+    )
+    if not locked_doc:
+        raise HTTPException(409, "Payroll run state changed concurrently and cannot be locked.")
     await record_audit(oid, user["id"], "payroll_lock", "payroll_run", run_id)
     return {"ok": True, "id": run_id, "locked": True}
 

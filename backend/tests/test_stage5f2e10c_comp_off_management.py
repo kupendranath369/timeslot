@@ -502,7 +502,6 @@ class Stage5F2E10CCompOffTests(unittest.IsolatedAsyncioTestCase):
         run_regen = await db.payroll_runs.find_one({"id": gen["id"]}, {"_id": 0})
         self.assertFalse(run_regen.get("stale_draft", False))
         await approve_payroll_run(gen["id"], user=self.hr_a)
-        await lock_payroll_run(gen["id"], user=self.hr_a)
         await publish_payroll_run(
             gen["id"],
             demo_mode=True,
@@ -510,6 +509,7 @@ class Stage5F2E10CCompOffTests(unittest.IsolatedAsyncioTestCase):
             acknowledge_reason=None,
             user=self.hr_a,
         )
+        await lock_payroll_run(gen["id"], user=self.hr_a)
         pub_before = await db.payroll_runs.find_one({"id": gen["id"]}, {"_id": 0})
 
         rec4 = await self._punch_span(self.emp_a, 2027, 1, 10, (9, 0), (18, 0), "after-pub")

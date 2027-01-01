@@ -253,8 +253,8 @@ class Stage5F2E10DSafetyAndRecoveryTests(unittest.IsolatedAsyncioTestCase):
         )
         gen = await generate_payroll_run(PayrollRunIn(month="2027-01"), user=self.hr_a)
         await approve_payroll_run(gen["id"], user=self.hr_a)
-        await lock_payroll_run(gen["id"], user=self.hr_a)
         await publish_payroll_run(gen["id"], demo_mode=True, acknowledge_hr_review=False, acknowledge_reason=None, user=self.hr_a)
+        await lock_payroll_run(gen["id"], user=self.hr_a)
 
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)

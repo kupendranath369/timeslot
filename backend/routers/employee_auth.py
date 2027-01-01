@@ -1253,6 +1253,8 @@ async def hr_create_employee_master(
     except Exception:
         await release_org_employee_slot(oid)
         raise HTTPException(409, f"Employee ID '{code_u}' or email '{email_l}' was just registered")
+    from routers.stage3c_hr_payroll import invalidate_affected_payroll_drafts
+    await invalidate_affected_payroll_drafts(oid, from_month=body.joining_date[:7], reason="employee_created")
     await record_audit(oid, user["id"], "hr_create_employee_master", "user", doc["id"], after={"employee_code": code_u, "email": email_l, "account_status": "pending_registration"})
 
     if body.send_invite:
@@ -1329,6 +1331,9 @@ async def hr_update_account_status(
         upd["$inc"] = {"token_version": 1}  # Automatically revoke active sessions
 
     await db.users.update_one({"id": emp_id, "org_id": oid}, upd)
+    from routers.stage3c_hr_payroll import invalidate_affected_payroll_drafts
+    eff_month = str(emp.get("joining_date") or "")[:7] if is_active else now_utc().date().isoformat()[:7]
+    await invalidate_affected_payroll_drafts(oid, from_month=eff_month or None, reason=f"employee_status_{body.status}")
     if not is_active:
         await db.auth_tokens.update_many(
             {"user_id": emp_id, "org_id": oid, "used": False},
