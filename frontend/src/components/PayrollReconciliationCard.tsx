@@ -279,6 +279,43 @@ export function PayrollReconciliationCard({
         </View>
       )}
 
+      {/* Mid-Month Proration Policy Unconfirmed Blocker (Blocks Approval & Publication) */}
+      {payrollPreview?.mid_month_policy_block_required && (
+        <View
+          testID="payroll-mid-month-policy-block-banner"
+          style={[styles.alertBox, { backgroundColor: colors.warningSoft, borderColor: colors.warning }]}
+        >
+          <View style={{ flex: 1, gap: 2 }}>
+            <T variant="bodyMedium" color="warning">
+              Mid-Month Salary Revision — Proration Policy Confirmation Required ({payMonth})
+            </T>
+            <T variant="caption" color="onSurfaceSecondary">
+              Payroll approval is blocked because this month contains a mid-month salary revision (
+              {payrollPreview.mid_month_revision_employees_count} employee(s):{" "}
+              {(payrollPreview.mid_month_revision_employee_codes ?? []).slice(0, 5).join(", ")}). Confirm your salary
+              proration policy before proceeding.
+            </T>
+          </View>
+          {onSaveProrationPolicy && (
+            <Button
+              small
+              variant="secondary"
+              title="Proration Settings ↑"
+              icon="options-outline"
+              testID="payroll-open-proration-settings-btn"
+              onPress={() => {
+                if (typeof document !== "undefined") {
+                  const el = document.querySelector('[data-testid="payroll-proration-policy-box"]');
+                  if (el && typeof (el as any).scrollIntoView === "function") {
+                    (el as any).scrollIntoView({ behavior: "smooth", block: "center" });
+                  }
+                }
+              }}
+            />
+          )}
+        </View>
+      )}
+
       {/* Missing Salary Configuration Warning (Blocks Final Approval & Publication) */}
       {unconfCount > 0 && (
         <View

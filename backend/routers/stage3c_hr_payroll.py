@@ -1994,6 +1994,11 @@ async def preview_payroll_run(body: PayrollRunIn, user: dict = Depends(require_r
             "published_at": existing_run_doc.get("published_at"),
         }
 
+    proration_pol = statutory.get("_proration_policy", DEFAULT_PRORATION_POLICY)
+    mid_month_codes = [str(s.get("employee_code") or s["user_id"]) for s in slips if s.get("mid_month_revision")]
+    mid_month_confirmed = bool(proration_pol.get("mid_month_revision_confirmed", False))
+    mid_month_block = len(mid_month_codes) > 0 and not mid_month_confirmed
+
     return {
         "month": body.month,
         "employee_count": len(slips),
@@ -2001,6 +2006,10 @@ async def preview_payroll_run(body: PayrollRunIn, user: dict = Depends(require_r
         "unconfigured_employees_count": unconfigured_emps,
         "excluded_unconfigured_employees": excluded_unconfigured,
         "missing_salary_warning": missing_salary_warning,
+        "mid_month_revision_employees_count": len(mid_month_codes),
+        "mid_month_revision_employee_codes": mid_month_codes,
+        "mid_month_policy_confirmed": mid_month_confirmed,
+        "mid_month_policy_block_required": mid_month_block,
         "configured_monthly_gross_total": str(total_fixed_gross),
         "total_gross": str(total_gross),
         "total_deductions": str(total_deductions),
@@ -2014,7 +2023,7 @@ async def preview_payroll_run(body: PayrollRunIn, user: dict = Depends(require_r
         "existing_run": existing_run,
         "draft_diff_gross": draft_diff_gross,
         "draft_diff_net": draft_diff_net,
-        "proration_policy": statutory.get("_proration_policy", DEFAULT_PRORATION_POLICY),
+        "proration_policy": proration_pol,
         "overtime_payout_mode": statutory.get("_overtime_payout_mode", "approved_only"),
         "overtime_hourly_multiplier": statutory.get("overtime_hourly_multiplier", "1.50"),
         "pending_overtime_total": pending_ot_total,
@@ -2049,6 +2058,9 @@ async def generate_payroll_run(body: PayrollRunIn, user: dict = Depends(require_
     total_net = money(sum((D(s["net_pay_str"]) for s in slips), Decimal("0.00")))
 
     unconfigured_codes = [str(s.get("employee_code") or s["user_id"]) for s in slips if not s.get("salary_configured")]
+    mid_month_codes = [str(s.get("employee_code") or s["user_id"]) for s in slips if s.get("mid_month_revision")]
+    proration_pol = statutory.get("_proration_policy", DEFAULT_PRORATION_POLICY)
+    mid_month_confirmed = bool(proration_pol.get("mid_month_revision_confirmed", False))
     eligible_user_ids, snapshot_digest = _compute_payroll_snapshot_digest(slips)
     run_id = new_id()
     run_doc = {
@@ -2063,6 +2075,10 @@ async def generate_payroll_run(body: PayrollRunIn, user: dict = Depends(require_
         "snapshot_digest": snapshot_digest,
         "unconfigured_employees_count": len(unconfigured_codes),
         "unconfigured_employee_codes": unconfigured_codes,
+        "mid_month_revision_employees_count": len(mid_month_codes),
+        "mid_month_revision_employee_codes": mid_month_codes,
+        "mid_month_policy_confirmed": mid_month_confirmed,
+        "mid_month_policy_block_required": len(mid_month_codes) > 0 and not mid_month_confirmed,
         "total_gross": str(total_gross),
         "total_net": str(total_net),
         "statutory_snapshot": statutory,
@@ -2114,6 +2130,9 @@ async def regenerate_payroll_run(
     ts = now_utc().isoformat()
 
     unconfigured_codes = [str(s.get("employee_code") or s["user_id"]) for s in slips if not s.get("salary_configured")]
+    mid_month_codes = [str(s.get("employee_code") or s["user_id"]) for s in slips if s.get("mid_month_revision")]
+    proration_pol = statutory.get("_proration_policy", DEFAULT_PRORATION_POLICY)
+    mid_month_confirmed = bool(proration_pol.get("mid_month_revision_confirmed", False))
     eligible_user_ids, snapshot_digest = _compute_payroll_snapshot_digest(slips)
     await db.payroll_runs.update_one(
         {"id": run_id, "org_id": oid, "locked": {"$ne": True}, "published": {"$ne": True}},
@@ -2127,6 +2146,10 @@ async def regenerate_payroll_run(
                 "snapshot_digest": snapshot_digest,
                 "unconfigured_employees_count": len(unconfigured_codes),
                 "unconfigured_employee_codes": unconfigured_codes,
+                "mid_month_revision_employees_count": len(mid_month_codes),
+                "mid_month_revision_employee_codes": mid_month_codes,
+                "mid_month_policy_confirmed": mid_month_confirmed,
+                "mid_month_policy_block_required": len(mid_month_codes) > 0 and not mid_month_confirmed,
                 "total_gross": str(total_gross),
                 "total_net": str(total_net),
                 "statutory_snapshot": statutory,
@@ -2153,17 +2176,29 @@ async def regenerate_payroll_run(
 
 async def _verify_live_payroll_consistency(oid: str, run: dict[str, Any]) -> None:
     """
-    Live-verify eligible employee identities, salary coverage, and calculation snapshot
-    before approving or publishing payroll. Detects newly added, removed/exited, or
-    same-count substituted employees as well as changed salary/attendance calculations.
+    Live-verify eligible employee identities, salary coverage, mid-month proration policy
+    confirmation, and calculation snapshot before approving or publishing payroll.
+    Detects newly added, removed/exited, or same-count substituted employees as well as
+    changed salary/attendance calculations and unconfirmed mid-month proration policies.
     """
-    _, live_slips = await _build_payroll_preview_rows(oid, PayrollRunIn(month=run["month"]))
+    live_statutory, live_slips = await _build_payroll_preview_rows(oid, PayrollRunIn(month=run["month"]))
     live_unconf = [str(s.get("employee_code") or s["user_id"]) for s in live_slips if not s.get("salary_configured")]
     if live_unconf:
         codes = ", ".join(live_unconf[:5])
         raise HTTPException(
             409,
             f"Cannot finalize payroll for {run['month']}: {len(live_unconf)} employee(s) have Salary Not Configured ({codes}). Configure verified salary structures and regenerate the draft first.",
+        )
+
+    live_proration = live_statutory.get("_proration_policy") or DEFAULT_PRORATION_POLICY
+    live_mid_month = [str(s.get("employee_code") or s["user_id"]) for s in live_slips if s.get("mid_month_revision")]
+    if live_mid_month and not bool(live_proration.get("mid_month_revision_confirmed", False)):
+        codes = ", ".join(live_mid_month[:5])
+        raise HTTPException(
+            409,
+            f"Payroll approval is blocked for {run['month']} because {len(live_mid_month)} employee(s) ({codes}) "
+            "have a mid-month salary revision and your salary proration policy is not yet confirmed. "
+            "Confirm your salary proration policy under Payroll Reconciliation before proceeding.",
         )
 
     live_ids, live_digest = _compute_payroll_snapshot_digest(live_slips)
@@ -2269,8 +2304,6 @@ async def publish_payroll_run(
         raise HTTPException(404, "Payroll run not found")
     if run.get("published") or run.get("status") == "published":
         raise HTTPException(409, f"Payroll run for {run['month']} is already published.")
-    if run.get("status") != "approved":
-        raise HTTPException(400, "Payroll run must be approved before publication")
     if run.get("stale_draft") is True and not run.get("published"):
         reason_lbl = (run.get("stale_reason") or "underlying payroll data changed").replace("_", " ")
         raise HTTPException(
@@ -2278,6 +2311,8 @@ async def publish_payroll_run(
             f"Payroll draft for {run['month']} is stale ({reason_lbl}) after generation. "
             "Please regenerate and re-approve the payroll run before publishing.",
         )
+    if run.get("status") != "approved":
+        raise HTTPException(400, "Payroll run must be approved before publication")
     unconf_cnt = int(run.get("unconfigured_employees_count") or 0)
     if unconf_cnt > 0 and not run.get("published"):
         codes = ", ".join((run.get("unconfigured_employee_codes") or [])[:5])
@@ -2473,7 +2508,25 @@ async def add_payroll_adjustment(
 
 @router.get("/payroll/runs")
 async def list_payroll_runs(user: dict = Depends(require_roles("hr_admin", "org_admin", "principal"))):
-    return await db.payroll_runs.find(org_filter(user), NO_ID).sort("month", -1).to_list(36)
+    oid = org_id_of(user)
+    org = await db.organisations.find_one({"id": oid}, NO_ID) or {}
+    proration_pol = normalize_proration_policy(org.get("payroll_proration_policy"))
+    policy_confirmed = bool(proration_pol.get("mid_month_revision_confirmed", False))
+    runs = await db.payroll_runs.find(org_filter(user), NO_ID).sort("month", -1).to_list(36)
+    for r in runs:
+        if r.get("published") or r.get("locked"):
+            r.setdefault("mid_month_policy_block_required", False)
+            continue
+        mm_cnt = r.get("mid_month_revision_employees_count")
+        if mm_cnt is None:
+            # Backward compatibility for runs generated before Stage 12M.5F (e.g. existing March staging run)
+            mm_cnt = await db.payslips.count_documents(
+                {"org_id": oid, "run_id": r["id"], "mid_month_revision": True}
+            )
+            r["mid_month_revision_employees_count"] = int(mm_cnt)
+        r["mid_month_policy_confirmed"] = policy_confirmed
+        r["mid_month_policy_block_required"] = int(mm_cnt or 0) > 0 and not policy_confirmed
+    return runs
 
 
 @router.get("/payroll/payslips/{slip_id}")

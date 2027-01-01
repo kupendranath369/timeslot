@@ -492,6 +492,13 @@ export function getPayrollRunActionEligibility(
       ? Number(previewForMonth?.unconfigured_employees_count ?? 0)
       : 0,
   );
+  const midMonthBlocked =
+    !isPublished &&
+    (Boolean(run?.mid_month_policy_block_required) ||
+      (previewForMonth &&
+        previewForMonth.month === run?.month &&
+        Boolean(previewForMonth?.mid_month_policy_block_required)) ||
+      (Number(run?.mid_month_revision_employees_count ?? 0) > 0 && run?.mid_month_policy_confirmed === false));
   const liveMismatch =
     Boolean(previewForMonth && previewForMonth.month === run?.month && !isPublished) &&
     (!reconciliationOk ||
@@ -502,14 +509,20 @@ export function getPayrollRunActionEligibility(
   else if (run?.status !== "draft") approveReason = null;
   else if (isStale) approveReason = "Stale draft — regenerate before approving";
   else if (unconf > 0) approveReason = `${unconf} employee(s) have Salary Not Configured`;
-  else if (liveMismatch) approveReason = "Draft out of sync with live preview — regenerate first";
+  else if (midMonthBlocked) {
+    approveReason =
+      "Payroll approval is blocked because this month contains a mid-month salary revision. Confirm your salary proration policy before proceeding.";
+  } else if (liveMismatch) approveReason = "Draft out of sync with live preview — regenerate first";
 
   let publishReason: string | null = null;
   if (isLocked || isPublished) publishReason = null;
   else if (run?.status !== "approved") publishReason = "Must be approved before publishing";
   else if (isStale) publishReason = "Stale draft — regenerate and re-approve before publishing";
   else if (unconf > 0) publishReason = `${unconf} employee(s) have Salary Not Configured`;
-  else if (liveMismatch) publishReason = "Draft out of sync with live preview — regenerate first";
+  else if (midMonthBlocked) {
+    publishReason =
+      "Payroll publication is blocked because this month contains a mid-month salary revision. Confirm your salary proration policy and regenerate before proceeding.";
+  } else if (liveMismatch) publishReason = "Draft out of sync with live preview — regenerate first";
 
   let lockReason: string | null = null;
   if (isLocked) lockReason = "Already locked";
