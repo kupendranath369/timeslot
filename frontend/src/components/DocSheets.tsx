@@ -2,12 +2,16 @@ import { File, Paths } from "expo-file-system";
 import * as MailComposer from "expo-mail-composer";
 import * as Print from "expo-print";
 import * as Sharing from "expo-sharing";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Platform, StyleSheet, View } from "react-native";
 
 import { Button, Sheet, T } from "@/src/components/ui";
 import { useToast } from "@/src/toast";
 import { radius, spacing, useTheme } from "@/src/theme";
+import {
+  downloadAuthenticatedPayslipPdf,
+  type PayslipDownloadAction,
+} from "@/src/utils/payslipDownload";
 import {
   formatInrExact,
   formatPayslipMonthLabel,
@@ -20,29 +24,6 @@ import {
 export { formatInrExact, formatPayslipMonthLabel, normalizeLineItems, resolvePayslipDisplay, type Payslip, type PayslipLineItem };
 
 export type Doc = { id: string; title: string; category: string; body: string };
-
-// Printed documents use fixed print colours (paper is always white).
-function payslipHtml(p: Payslip) {
-  const d = resolvePayslipDisplay(p);
-  const rows = (items: PayslipLineItem[]) => items.map((i) => `<tr><td>${i.label}</td><td class="r">${formatInrExact(i.amount)}</td></tr>`).join("");
-  return `<html><head><meta name="viewport" content="width=device-width, initial-scale=1"/><style>
-  body{font-family:-apple-system,Helvetica,Arial,sans-serif;color:#1C1C1E;padding:32px;}
-  h1{color:#1B4332;margin:0;font-size:22px} .muted{color:#8E8E93;font-size:12px}
-  .grid{display:flex;gap:24px;margin:20px 0;flex-wrap:wrap} .grid div{min-width:160px}
-  table{width:100%;border-collapse:collapse;margin-top:8px} td,th{padding:8px 4px;border-bottom:1px solid #E5E5EA;font-size:13px;text-align:left}
-  .r{text-align:right} .cols{display:flex;gap:24px} .cols>div{flex:1}
-  .net{margin-top:24px;background:#D8F3DC;padding:16px;border-radius:12px;display:flex;justify-content:space-between;font-size:18px;font-weight:700;color:#081C15}
-  </style></head><body>
-  <h1>${d.orgName}</h1><div class="muted">Payslip for ${d.monthLabel} (${d.financialYear})</div>
-  <div class="grid"><div><div class="muted">Employee</div><b>${d.employeeName}</b> (${d.employeeCode})</div>
-  <div><div class="muted">Designation</div>${d.designation} · ${d.department}</div>
-  <div><div class="muted">PAN / UAN</div>${d.pan} / ${d.uan}</div><div><div class="muted">Bank</div>${d.bank}</div>
-  <div><div class="muted">Paid days</div>${d.paidDays} / ${d.totalDays}</div></div>
-  <div class="cols"><div><b>Earnings</b><table>${rows(d.earnings)}<tr><th>Gross earnings</th><th class="r">${formatInrExact(d.gross)}</th></tr></table></div>
-  <div><b>Deductions</b><table>${rows(d.deductions)}<tr><th>Total deductions</th><th class="r">${formatInrExact(d.totalDeductions)}</th></tr></table></div></div>
-  <div class="net"><span>Net Pay</span><span>${formatInrExact(d.netPay)}</span></div>
-  <p class="muted">This is a computer-generated payslip and does not require a signature.</p></body></html>`;
-}
 
 function docHtml(d: Doc) {
   return `<html><body style="font-family:-apple-system,Helvetica,Arial,sans-serif;padding:32px;color:#1C1C1E"><h1 style="color:#1B4332;font-size:22px">${d.title}</h1>
@@ -145,9 +126,87 @@ function PdfActions({ html, fileName, title, testID }: { html: string; fileName:
 
 const safeName = (s?: string | null) => String(s || "Document").replace(/[^A-Za-z0-9]+/g, "-").replace(/^-|-$/g, "") || "Document";
 
+const PAYSLIP_PRINT_STYLE_ID = "clockin-payslip-a4-print-style";
+const PAYSLIP_PRINT_CSS = `
+@page { size: A4 portrait; margin: 12mm; }
+@media print {
+  html, body {
+    background: #FFFFFF !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+  body * {
+    visibility: hidden !important;
+  }
+  [data-testid="payslip-printable-root"],
+  [data-testid="payslip-printable-root"] * {
+    visibility: visible !important;
+  }
+  [data-testid="payslip-printable-root"] {
+    position: fixed !important;
+    top: 0 !important;
+    left: 0 !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    background: #FFFFFF !important;
+    color: #0F172A !important;
+    padding: 16px !important;
+    box-shadow: none !important;
+    z-index: 999999 !important;
+  }
+  [data-testid="payslip-print-hide"],
+  [data-testid="payslip-print-hide"] * {
+    display: none !important;
+    visibility: hidden !important;
+  }
+}
+`;
+
 export function PayslipSheet({ slip, onClose }: { slip: Payslip | null; onClose: () => void }) {
   const { colors } = useTheme();
+  const toast = useToast();
+  const [busyAction, setBusyAction] = useState<PayslipDownloadAction | null>(null);
   const d = slip ? resolvePayslipDisplay(slip) : null;
+
+  // Scope A4 Ctrl+P print rules strictly while the detailed payslip sheet is open on web.
+  useEffect(() => {
+    if (Platform.OS !== "web" || !slip || typeof document === "undefined") return;
+    let styleEl = document.getElementById(PAYSLIP_PRINT_STYLE_ID) as HTMLStyleElement | null;
+    if (!styleEl) {
+      styleEl = document.createElement("style");
+      styleEl.id = PAYSLIP_PRINT_STYLE_ID;
+      styleEl.textContent = PAYSLIP_PRINT_CSS;
+      document.head.appendChild(styleEl);
+    }
+    return () => {
+      const existing = document.getElementById(PAYSLIP_PRINT_STYLE_ID);
+      if (existing && existing.parentNode) existing.parentNode.removeChild(existing);
+    };
+  }, [slip]);
+
+  const handleBackendPdf = async (action: PayslipDownloadAction) => {
+    if (!slip || !d || !d.financialDataComplete || busyAction) return;
+    setBusyAction(action);
+    try {
+      const res = await downloadAuthenticatedPayslipPdf({
+        slipId: slip.id,
+        employeeCode: d.employeeCode,
+        month: slip.month,
+        monthLabel: d.monthLabel,
+        action,
+      });
+      if (!res.skippedDuplicate && Platform.OS === "web") {
+        toast(`Downloaded ${res.filename}`, "success");
+      }
+    } catch (err: any) {
+      toast(err?.message || "Couldn't download the payslip PDF. Please try again.", "error");
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
   return (
     <Sheet
       visible={!!slip}
@@ -156,34 +215,64 @@ export function PayslipSheet({ slip, onClose }: { slip: Payslip | null; onClose:
       testID="payslip-sheet"
       footer={
         slip && d && (
-          d.financialDataComplete ? (
-            <PdfActions
-              testID="payslip"
-              html={payslipHtml(slip)}
-              fileName={`Payslip_${safeName(d.employeeCode)}_${safeName(slip.month)}.pdf`}
-              title={`payslip for ${d.monthLabel}`}
-            />
-          ) : (
-            <View
-              testID="payslip-pdf-blocked-notice"
-              style={{
-                padding: spacing.md,
-                borderRadius: radius.md,
-                backgroundColor: "#FEF3C7",
-                borderWidth: 1,
-                borderColor: "#F59E0B",
-              }}
-            >
-              <T variant="caption" style={{ color: "#92400E", fontWeight: "600" }}>
-                PDF download is unavailable because required financial data is incomplete. Please contact HR.
-              </T>
-            </View>
-          )
+          <View testID="payslip-print-hide">
+            {d.financialDataComplete ? (
+              <View style={{ gap: spacing.sm }}>
+                {Platform.OS !== "web" && (
+                  <View style={{ flexDirection: "row", gap: spacing.sm }}>
+                    <Button
+                      testID="payslip-share-button"
+                      variant="secondary"
+                      icon="logo-whatsapp"
+                      title="Share"
+                      loading={busyAction === "share"}
+                      disabled={!!busyAction}
+                      onPress={() => handleBackendPdf("share")}
+                      style={{ flex: 1 }}
+                    />
+                    <Button
+                      testID="payslip-email-button"
+                      variant="secondary"
+                      icon="mail-outline"
+                      title="Email"
+                      loading={busyAction === "email"}
+                      disabled={!!busyAction}
+                      onPress={() => handleBackendPdf("email")}
+                      style={{ flex: 1 }}
+                    />
+                  </View>
+                )}
+                <Button
+                  testID="payslip-download-button"
+                  title="Download PDF"
+                  icon="download-outline"
+                  loading={busyAction === "download"}
+                  disabled={!!busyAction}
+                  onPress={() => handleBackendPdf("download")}
+                />
+              </View>
+            ) : (
+              <View
+                testID="payslip-pdf-blocked-notice"
+                style={{
+                  padding: spacing.md,
+                  borderRadius: radius.md,
+                  backgroundColor: "#FEF3C7",
+                  borderWidth: 1,
+                  borderColor: "#F59E0B",
+                }}
+              >
+                <T variant="caption" style={{ color: "#92400E", fontWeight: "600" }}>
+                  PDF download is unavailable because required financial data is incomplete. Please contact HR.
+                </T>
+              </View>
+            )}
+          </View>
         )
       }
     >
       {slip && d && (
-        <>
+        <View testID="payslip-printable-root" style={{ gap: spacing.md }}>
           {!d.financialDataComplete && (
             <View
               testID="payslip-incomplete-warning"
@@ -201,13 +290,16 @@ export function PayslipSheet({ slip, onClose }: { slip: Payslip | null; onClose:
             </View>
           )}
           <View style={[styles.net, { backgroundColor: colors.brandPrimary }]}>
-            <T variant="label" color="onBrandPrimary" style={{ opacity: 0.8 }}>
+            <T variant="caption" color="onBrandPrimary" style={{ opacity: 0.9, fontWeight: "700" }}>
+              {d.orgName} · Salary Slip ({d.monthLabel} · {d.financialYear})
+            </T>
+            <T variant="label" color="onBrandPrimary" style={{ opacity: 0.85, marginTop: 4 }}>
               Net pay
             </T>
             <T variant="display" color="onBrandPrimary" testID="payslip-net-pay">
               {formatInrExact(d.netPay)}
             </T>
-            <T variant="caption" color="onBrandPrimary" style={{ opacity: 0.8 }}>
+            <T variant="caption" color="onBrandPrimary" style={{ opacity: 0.85 }}>
               {d.paidDays}/{d.totalDays} paid days · {d.bank}
             </T>
           </View>
@@ -215,13 +307,13 @@ export function PayslipSheet({ slip, onClose }: { slip: Payslip | null; onClose:
           <Section title="Deductions" items={d.deductions} total={d.totalDeductions} totalLabel="Total deductions" negative />
           <View style={{ gap: 4 }}>
             <T variant="caption">
-              {d.employeeName} · {d.employeeCode} · {d.designation}
+              {d.employeeName} · {d.employeeCode} · {d.designation} ({d.department})
             </T>
             <T variant="caption">
               PAN {d.pan} · UAN {d.uan}
             </T>
           </View>
-        </>
+        </View>
       )}
     </Sheet>
   );

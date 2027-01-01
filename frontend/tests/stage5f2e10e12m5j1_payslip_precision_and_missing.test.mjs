@@ -103,7 +103,7 @@ test("pay.tsx and DocSheets.tsx use formatInrExact and block PDF download for in
   assert.match(paySrc, /formatInrExact\(latestDisplay\.netPay\)/);
   assert.match(paySrc, /formatInrExact\(latestDisplay\.gross\)/);
   assert.match(paySrc, /formatInrExact\(latestDisplay\.totalDeductions\)/);
-  assert.match(paySrc, /disabled=\{!latestDisplay\.financialDataComplete\}/);
+  assert.match(paySrc, /disabled=\{!latestDisplay\.financialDataComplete/);
   assert.match(docSrc, /payslip-incomplete-warning/);
   assert.match(docSrc, /payslip-pdf-blocked-notice/);
   assert.match(docSrc, /formatInrExact\(d\.netPay\)/);

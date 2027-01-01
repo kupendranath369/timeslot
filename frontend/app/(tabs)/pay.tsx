@@ -4,7 +4,8 @@ import { Image } from "expo-image";
 import { useLocalSearchParams } from "expo-router";
 import { useMemo, useState } from "react";
 import {
-  Linking,
+  ActivityIndicator,
+  Platform,
   Pressable,
   RefreshControl,
   ScrollView,
@@ -14,7 +15,9 @@ import {
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
-import { API_BASE, api, authHeaders, buildAuthorizedUrl, fileUrl } from "@/src/api";
+import { api, authHeaders, fileUrl } from "@/src/api";
+import { useToast } from "@/src/toast";
+import { downloadAuthenticatedPayslipPdf } from "@/src/utils/payslipDownload";
 import { CancelRequestButton } from "@/src/components/CancelRequestButton";
 import { ClaimSheet } from "@/src/components/ClaimSheet";
 import {
@@ -79,6 +82,30 @@ export default function Pay() {
   const [slip, setSlip] = useState<Payslip | null>(null);
   const [doc, setDoc] = useState<Doc | null>(null);
   const [claimOpen, setClaimOpen] = useState(false);
+  const [busyPdfId, setBusyPdfId] = useState<string | null>(null);
+  const toast = useToast();
+
+  const handleDownloadPayslip = async (target: Payslip) => {
+    const disp = resolvePayslipDisplay(target);
+    if (!disp.financialDataComplete || busyPdfId === target.id) return;
+    setBusyPdfId(target.id);
+    try {
+      const res = await downloadAuthenticatedPayslipPdf({
+        slipId: target.id,
+        employeeCode: disp.employeeCode,
+        month: target.month,
+        monthLabel: disp.monthLabel,
+        action: "download",
+      });
+      if (!res.skippedDuplicate && Platform.OS === "web") {
+        toast(`Downloaded ${res.filename}`, "success");
+      }
+    } catch (err: any) {
+      toast(err?.message || "Unable to download payslip PDF.", "error");
+    } finally {
+      setBusyPdfId((cur) => (cur === target.id ? null : cur));
+    }
+  };
 
   const dash = useDashboard();
   const slips = useQuery({
@@ -259,12 +286,8 @@ export default function Pay() {
                     </Pressable>
                     <Pressable
                       testID={`payslip-pdf-primary-${latest.month}`}
-                      disabled={!latestDisplay.financialDataComplete}
-                      onPress={async () => {
-                        if (!latestDisplay.financialDataComplete) return;
-                        const url = await buildAuthorizedUrl(`${API_BASE}/payroll/payslips/${latest.id}/pdf`, "hr_report");
-                        if (url) Linking.openURL(url);
-                      }}
+                      disabled={!latestDisplay.financialDataComplete || busyPdfId === latest.id}
+                      onPress={() => handleDownloadPayslip(latest)}
                       style={({ pressed }) => ({
                         flex: 1,
                         minHeight: 44,
@@ -274,12 +297,16 @@ export default function Pay() {
                         alignItems: "center",
                         justifyContent: "center",
                         gap: 6,
-                        opacity: !latestDisplay.financialDataComplete ? 0.6 : pressed ? 0.88 : 1,
+                        opacity: !latestDisplay.financialDataComplete || busyPdfId === latest.id ? 0.6 : pressed ? 0.88 : 1,
                       })}
                     >
-                      <Ionicons name="download-outline" size={18} color="#FFFFFF" />
+                      {busyPdfId === latest.id ? (
+                        <ActivityIndicator size="small" color="#FFFFFF" />
+                      ) : (
+                        <Ionicons name="download-outline" size={18} color="#FFFFFF" />
+                      )}
                       <Text style={{ fontFamily: serifFont, fontSize: 15, fontWeight: "700", color: "#FFFFFF" }}>
-                        Download PDF
+                        {busyPdfId === latest.id ? "Downloading…" : "Download PDF"}
                       </Text>
                     </Pressable>
                   </View>
@@ -311,22 +338,24 @@ export default function Pay() {
                     <Pressable
                       hitSlop={8}
                       testID={`payslip-pdf-${p.month}`}
-                      disabled={!rowD.financialDataComplete}
-                      onPress={async (e) => {
+                      disabled={!rowD.financialDataComplete || busyPdfId === p.id}
+                      onPress={(e) => {
                         e.stopPropagation?.();
-                        if (!rowD.financialDataComplete) return;
-                        const url = await buildAuthorizedUrl(`${API_BASE}/payroll/payslips/${p.id}/pdf`, "hr_report");
-                        if (url) Linking.openURL(url);
+                        handleDownloadPayslip(p);
                       }}
                       style={{
                         paddingHorizontal: 10,
                         paddingVertical: 8,
                         borderRadius: 10,
                         backgroundColor: rowD.financialDataComplete ? "#EFF6FF" : "#F1F5F9",
-                        opacity: rowD.financialDataComplete ? 1 : 0.5,
+                        opacity: rowD.financialDataComplete && busyPdfId !== p.id ? 1 : 0.5,
                       }}
                     >
-                      <Ionicons name="download-outline" size={18} color={rowD.financialDataComplete ? colors.brandPrimary : colors.muted} />
+                      {busyPdfId === p.id ? (
+                        <ActivityIndicator size="small" color={colors.brandPrimary} />
+                      ) : (
+                        <Ionicons name="download-outline" size={18} color={rowD.financialDataComplete ? colors.brandPrimary : colors.muted} />
+                      )}
                     </Pressable>
                   </Card>
                   );

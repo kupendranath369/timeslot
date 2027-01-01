@@ -2661,6 +2661,7 @@ app.add_middleware(
     allow_origins=_cors_origins or ["http://localhost:3000"],
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type", "X-Biometric-Key"],
+    expose_headers=["Content-Disposition"],
 )
 
 # Stage 5F.2B / 5F.2D.1: Campus-Wi-Fi-safe rate limiter with optional MongoDB atomic multi-worker store.

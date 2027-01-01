@@ -687,12 +687,71 @@ def _extract_payslip_line_items(slip: dict[str, Any]) -> tuple[list[tuple[str, D
     return earnings_items, deductions_items
 
 
-def render_payslip_pdf_bytes(slip: dict[str, Any], org_name: str) -> bytes:
+def amount_to_indian_words(value: Any) -> str:
+    """Convert a Decimal/numeric INR amount to Indian English words (Crore/Lakh/Thousand/Hundred + Paise)."""
+    d = Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    neg = d < 0
+    d = abs(d)
+    rupees = int(d)
+    paise = int((d - Decimal(rupees)) * 100)
+
+    ones = [
+        "", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine",
+        "Ten", "Eleven", "Twelve", "Thirteen", "Fourteen", "Fifteen", "Sixteen",
+        "Seventeen", "Eighteen", "Nineteen",
+    ]
+    tens = ["", "", "Twenty", "Thirty", "Forty", "Fifty", "Sixty", "Seventy", "Eighty", "Ninety"]
+
+    def _two_digits(n: int) -> str:
+        if n < 20:
+            return ones[n]
+        t, o = divmod(n, 10)
+        return f"{tens[t]}-{ones[o]}" if o else tens[t]
+
+    def _three_digits(n: int) -> str:
+        h, rem = divmod(n, 100)
+        parts: list[str] = []
+        if h:
+            parts.append(f"{ones[h]} Hundred")
+        if rem:
+            parts.append(_two_digits(rem))
+        return " ".join(parts)
+
+    def _indian_int(n: int) -> str:
+        if n == 0:
+            return "Zero"
+        parts: list[str] = []
+        crore, n = divmod(n, 10_000_000)
+        lakh, n = divmod(n, 100_000)
+        thousand, n = divmod(n, 1_000)
+        if crore:
+            parts.append(f"{_indian_int(crore)} Crore")
+        if lakh:
+            parts.append(f"{_two_digits(lakh)} Lakh")
+        if thousand:
+            parts.append(f"{_two_digits(thousand)} Thousand")
+        if n:
+            parts.append(_three_digits(n))
+        return " ".join(parts)
+
+    prefix = "Minus " if neg else ""
+    words = f"{prefix}Rupees {_indian_int(rupees)}"
+    if paise > 0:
+        words += f" and {_two_digits(paise)} Paise"
+    return f"{words} Only"
+
+
+def render_payslip_pdf_bytes(
+    slip: dict[str, Any],
+    org_name: str,
+    org_info: Optional[dict[str, Any]] = None,
+    user_info: Optional[dict[str, Any]] = None,
+) -> bytes:
     """
-    Generate a professional, standards-compliant A4 PDF payslip (595.28 x 841.89 pt)
-    with vector Indian Rupee (₹) glyphs + /ActualText U+20B9, two-decimal Indian
-    currency formatting, automatic line wrapping for long names/allowances, and
-    support for both canonical dict-based and legacy list-based payslips.
+    Generate a professional, institutional-grade, multi-page A4 PDF payslip (595.28 x 841.89 pt)
+    with side-by-side Earnings & Deductions, vector Indian Rupee (₹) glyphs + /ActualText U+20B9,
+    two-decimal Indian currency formatting, Net Payable in Words, automatic multi-page pagination
+    with page numbers, and support for both canonical dict-based and legacy list-based payslips.
     Raises ValueError if required financial totals are missing.
     """
     is_complete, missing, totals = validate_payslip_financial_completeness(slip)
@@ -705,8 +764,9 @@ def render_payslip_pdf_bytes(slip: dict[str, Any], org_name: str) -> bytes:
     assert gross_dec is not None and ded_dec is not None and net_dec is not None
 
     earn_items, ded_items = _extract_payslip_line_items(slip)
+    org_info = org_info or {}
+    user_info = user_info or {}
 
-    # Format month label and financial year
     ym = str(slip.get("month") or "")
     month_label = str(slip.get("month_label") or "").strip()
     if not month_label:
@@ -716,6 +776,15 @@ def render_payslip_pdf_bytes(slip: dict[str, Any], org_name: str) -> bytes:
         except Exception:
             month_label = ym or "Payslip"
     fy_label = financial_year_for_month(ym)
+
+    # Assemble registered address only from real org fields (never invent)
+    addr_parts = [
+        str(org_info.get("registered_address") or org_info.get("address") or "").strip(),
+        str(org_info.get("city") or "").strip(),
+        str(org_info.get("state") or "").strip(),
+        str(org_info.get("pincode") or "").strip(),
+    ]
+    org_address = ", ".join(p for p in addr_parts if p)
 
     def _ascii_safe(txt: Any) -> str:
         s = str(txt if txt is not None else "")
@@ -754,8 +823,6 @@ def render_payslip_pdf_bytes(slip: dict[str, Any], org_name: str) -> bytes:
         factor = 0.56 if bold else 0.52
         return len(_ascii_safe(text)) * font_size * factor
 
-    # Draw a crisp vector Indian Rupee (₹) glyph at (x, baseline_y) scaled to font_size,
-    # wrapped in /Span << /ActualText <FEFF20B9> >> BDC ... EMC for Unicode copy/extraction.
     def _rupee_glyph_ops(x: float, y: float, size: float, rgb: tuple[float, float, float]) -> list[str]:
         s = size / 10.0
         lw = max(0.75, 0.85 * s)
@@ -771,11 +838,8 @@ def render_payslip_pdf_bytes(slip: dict[str, Any], org_name: str) -> bytes:
             "q",
             f"{r:.3f} {g:.3f} {b:.3f} RG",
             f"{lw:.2f} w 1 J 1 j",
-            # Top horizontal bar
             f"{x0:.2f} {y_top:.2f} m {x_end:.2f} {y_top:.2f} l S",
-            # Middle horizontal bar
             f"{x0:.2f} {y_mid:.2f} m {x_end:.2f} {y_mid:.2f} l S",
-            # Upper curved loop + diagonal stem to bottom-right
             f"{x0 + 0.6 * s:.2f} {y_top:.2f} m "
             f"{x_curve:.2f} {y_top:.2f} {x_curve:.2f} {y_curve_bot:.2f} {x0 + 0.4 * s:.2f} {y_curve_bot:.2f} c "
             f"{x0 + 4.4 * s:.2f} {y:.2f} l S",
@@ -786,10 +850,29 @@ def render_payslip_pdf_bytes(slip: dict[str, Any], org_name: str) -> bytes:
     # A4 dimensions in points
     PAGE_W = 595.28
     PAGE_H = 841.89
-    M = 40.0
+    M = 38.0
     CONTENT_W = PAGE_W - 2 * M
+    HALF_W = CONTENT_W / 2.0
+    FOOTER_SAFE_Y = 72.0
 
+    # Palette
+    NAVY = (0.059, 0.090, 0.165)
+    BLUE = (0.114, 0.306, 0.847)
+    SLATE = (0.392, 0.455, 0.545)
+    WHITE = (1.0, 1.0, 1.0)
+    LIGHT_BG = (0.965, 0.980, 0.996)
+    AQUA_BG = (0.867, 0.973, 0.961)
+    RED_TINT = (0.996, 0.949, 0.949)
+    BORDER = (0.800, 0.855, 0.910)
+    ERR_RED = (0.725, 0.110, 0.110)
+
+    pages_ops: list[list[str]] = []
     ops: list[str] = []
+
+    def start_page():
+        nonlocal ops
+        ops = []
+        pages_ops.append(ops)
 
     def rect(x: float, y: float, w: float, h: float, fill: Optional[tuple[float, float, float]] = None,
              stroke: Optional[tuple[float, float, float]] = None, lw: float = 0.6):
@@ -802,13 +885,16 @@ def render_payslip_pdf_bytes(slip: dict[str, Any], org_name: str) -> bytes:
         ops.append(f"{x:.2f} {y:.2f} {w:.2f} {h:.2f} re {op}")
         ops.append("Q")
 
-    def draw_text(x: float, y: float, txt: str, size: float = 10.0, bold: bool = False,
-                  rgb: tuple[float, float, float] = (0.06, 0.09, 0.16)):
+    def line(x1: float, y1: float, x2: float, y2: float, stroke: tuple[float, float, float] = BORDER, lw: float = 0.6):
+        ops.append(f"q {stroke[0]:.3f} {stroke[1]:.3f} {stroke[2]:.3f} RG {lw:.2f} w {x1:.2f} {y1:.2f} m {x2:.2f} {y2:.2f} l S Q")
+
+    def draw_text(x: float, y: float, txt: str, size: float = 9.5, bold: bool = False,
+                  rgb: tuple[float, float, float] = NAVY):
         font = "/F2" if bold else "/F1"
         ops.append(f"BT {font} {size:.1f} Tf {rgb[0]:.3f} {rgb[1]:.3f} {rgb[2]:.3f} rg 1 0 0 1 {x:.2f} {y:.2f} Tm ({_esc(txt)}) Tj ET")
 
-    def draw_right_inr(right_x: float, y: float, amount: Decimal, size: float = 9.5, bold: bool = False,
-                       rgb: tuple[float, float, float] = (0.06, 0.09, 0.16), prefix: str = ""):
+    def draw_right_inr(right_x: float, y: float, amount: Decimal, size: float = 9.0, bold: bool = False,
+                       rgb: tuple[float, float, float] = NAVY, prefix: str = ""):
         num_str = format_indian_currency(amount)
         num_w = _approx_width(num_str, size, bold=bold)
         rupee_w = size * 0.68
@@ -816,153 +902,250 @@ def render_payslip_pdf_bytes(slip: dict[str, Any], org_name: str) -> bytes:
         num_x = right_x - num_w
         rupee_x = num_x - rupee_w - 1.0
         if prefix:
-            draw_text(rupee_x - prefix_w - 1.5, y, prefix, size=size, bold=bold, rgb=rgb)
+            draw_text(rupee_x - prefix_w - 1.2, y, prefix, size=size, bold=bold, rgb=rgb)
         ops.extend(_rupee_glyph_ops(rupee_x, y, size, rgb))
         draw_text(num_x, y, num_str, size=size, bold=bold, rgb=rgb)
 
-    # Palette (Aqua Crystal Navy + Royal Blue)
-    NAVY = (0.059, 0.090, 0.165)
-    BLUE = (0.114, 0.306, 0.847)
-    SLATE = (0.392, 0.455, 0.545)
-    WHITE = (1.0, 1.0, 1.0)
-    LIGHT_BG = (0.961, 0.976, 0.992)
-    AQUA_BG = (0.867, 0.973, 0.961)
-    BORDER = (0.820, 0.867, 0.918)
-    ERR_RED = (0.725, 0.110, 0.110)
-
-    # 1. Header Banner
-    org_lines = _wrap(org_name or "Clock-In", 46)[:2]
-    banner_h = 68.0 if len(org_lines) == 1 else 82.0
+    # ---------------- PAGE 1 HEADER ----------------
+    start_page()
     y_top = PAGE_H - M
+    org_clean = (org_name or "Clock-In").strip()
+    org_initials = "".join(w[0].upper() for w in org_clean.split()[:2] if w) or "CI"
+    org_lines = _wrap(org_clean, 44)[:2]
+    addr_lines = _wrap(org_address, 68)[:2] if org_address else []
+    banner_h = 64.0 + (14.0 if len(org_lines) > 1 else 0.0) + (len(addr_lines) * 11.0)
     rect(M, y_top - banner_h, CONTENT_W, banner_h, fill=BLUE)
-    for idx, oline in enumerate(org_lines):
-        draw_text(M + 16, y_top - 26 - idx * 16, oline, size=14.0, bold=True, rgb=WHITE)
-    draw_text(M + 16, y_top - banner_h + 14, f"SALARY SLIP  |  {month_label} ({fy_label})", size=10.0, bold=False, rgb=(0.86, 0.92, 1.0))
 
-    # 2. Employee & Institution Details Card
-    y = y_top - banner_h - 14.0
+    # Institution monogram emblem badge on left of banner
+    badge_size = 34.0
+    badge_x = M + 14.0
+    badge_y = y_top - 16.0 - badge_size
+    rect(badge_x, badge_y, badge_size, badge_size, fill=WHITE)
+    draw_text(badge_x + (7.5 if len(org_initials) == 2 else 12.0), badge_y + 11.5, org_initials, size=13.0, bold=True, rgb=BLUE)
+
+    tx = badge_x + badge_size + 12.0
+    ty = y_top - 25.0
+    for idx, oline in enumerate(org_lines):
+        draw_text(tx, ty - idx * 15.0, oline, size=13.5, bold=True, rgb=WHITE)
+    sub_y = ty - len(org_lines) * 15.0 + 1.0
+    for al in addr_lines:
+        draw_text(tx, sub_y, al, size=8.0, bold=False, rgb=(0.86, 0.92, 1.0))
+        sub_y -= 11.0
+    draw_text(tx, y_top - banner_h + 10.0, f"SALARY SLIP - {month_label}  |  {fy_label}", size=9.5, bold=True, rgb=(0.90, 0.96, 1.0))
+
+    # ---------------- EMPLOYEE INFORMATION CARD ----------------
+    y = y_top - banner_h - 12.0
     emp_name_lines = _wrap(str(slip.get("employee_name") or "Employee"), 34)[:2]
-    dept_lines = _wrap(str(slip.get("department") or "General"), 34)[:2]
-    desig_lines = _wrap(str(slip.get("designation") or "Staff"), 30)[:2]
-    paid_days = slip.get("paid_days", slip.get("payable_days", 0))
-    total_days = slip.get("total_days", slip.get("standard_days", 30))
+    dept_str = str(slip.get("department") or "General")
+    desig_str = str(slip.get("designation") or "Staff")
+    emp_code = str(slip.get("employee_code") or "-")
+    join_date = str(user_info.get("joining_date") or slip.get("joining_date") or "").strip()
+    pan_val = str(user_info.get("masked_pan") or slip.get("pan") or "Not Provided").strip()
+    uan_val = str(user_info.get("masked_uan") or slip.get("uan") or "Not Provided").strip()
+    bank_val = str(user_info.get("masked_bank") or slip.get("bank") or "Not Provided").strip()
+
+    left_info: list[tuple[str, list[str]]] = [
+        ("Employee Name", _wrap(str(slip.get("employee_name") or "Employee"), 30)[:2]),
+        ("Employee ID", [emp_code]),
+        ("Department", _wrap(dept_str, 30)[:2]),
+        ("Designation", _wrap(desig_str, 30)[:2]),
+    ]
+    right_info: list[tuple[str, list[str]]] = []
+    if join_date:
+        right_info.append(("Joining Date", [join_date]))
+    right_info.extend([
+        ("Bank Account", _wrap(bank_val, 30)[:2]),
+        ("PAN", [pan_val]),
+        ("UAN", [uan_val]),
+    ])
+
+    left_total_lines = sum(len(ls) for _, ls in left_info)
+    right_total_lines = sum(len(ls) for _, ls in right_info)
+    info_h = 26.0 + max(left_total_lines, right_total_lines) * 13.5
+    rect(M, y - info_h, CONTENT_W, info_h, fill=LIGHT_BG, stroke=BORDER)
+    draw_text(M + 10, y - 14.0, "EMPLOYEE INFORMATION", size=8.0, bold=True, rgb=SLATE)
+    line(M, y - 19.0, M + CONTENT_W, y - 19.0, BORDER, 0.5)
+
+    ly = y - 32.0
+    for idx, (k, v_lines) in enumerate(left_info):
+        draw_text(M + 10, ly, f"{k}:", size=8.5, bold=True, rgb=SLATE)
+        for li, vline in enumerate(v_lines):
+            draw_text(M + 86, ly - li * 11.5, vline, size=8.5, bold=(idx == 0), rgb=NAVY)
+        ly -= len(v_lines) * 11.5 + 3.0
+
+    rx = M + HALF_W + 6.0
+    ry = y - 32.0
+    for k, v_lines in right_info:
+        draw_text(rx, ry, f"{k}:", size=8.5, bold=True, rgb=SLATE)
+        for li, vline in enumerate(v_lines):
+            draw_text(rx + 72, ry - li * 11.5, vline, size=8.5, bold=False, rgb=NAVY)
+        ry -= len(v_lines) * 11.5 + 3.0
+
+    # ---------------- ATTENDANCE SUMMARY STRIP ----------------
+    y -= info_h + 10.0
+    cal_days = slip.get("total_days", slip.get("standard_days", 30))
+    pay_days = slip.get("paid_days", slip.get("payable_days", 0))
     lop_days = slip.get("lop_days", 0)
     ot_hours = slip.get("overtime_hours", 0)
-    pan_val = str(slip.get("pan") or "Not Provided")
-    uan_val = str(slip.get("uan") or "Not Provided")
 
-    info_rows = max(len(emp_name_lines) + len(dept_lines) + 1, len(desig_lines) + 3)
-    info_h = max(78.0, 20.0 + info_rows * 14.5)
-    rect(M, y - info_h, CONTENT_W, info_h, fill=LIGHT_BG, stroke=BORDER)
+    att_h = 40.0
+    rect(M, y - att_h, CONTENT_W, att_h, fill=WHITE, stroke=BORDER)
+    col_w = CONTENT_W / 4.0
+    att_metrics = [
+        ("CALENDAR DAYS", str(cal_days)),
+        ("PAYABLE DAYS", str(pay_days)),
+        ("LOSS OF PAY (LOP)", str(lop_days)),
+        ("OVERTIME HOURS", f"{ot_hours} h"),
+    ]
+    for i, (lbl, val) in enumerate(att_metrics):
+        cx = M + i * col_w
+        if i > 0:
+            line(cx, y - att_h, cx, y, BORDER, 0.5)
+        draw_text(cx + 10, y - 14.0, lbl, size=7.5, bold=True, rgb=SLATE)
+        draw_text(cx + 10, y - 30.0, val, size=10.5, bold=True, rgb=NAVY)
 
-    ly = y - 18.0
-    draw_text(M + 12, ly, "EMPLOYEE NAME:", size=8.0, bold=True, rgb=SLATE)
-    for nl in emp_name_lines:
-        ly -= 13.0
-        draw_text(M + 12, ly, nl, size=10.0, bold=True, rgb=NAVY)
-    ly -= 14.0
-    draw_text(M + 12, ly, f"Employee ID: {slip.get('employee_code', '-')}", size=9.0, bold=False, rgb=NAVY)
-    ly -= 13.0
-    draw_text(M + 12, ly, f"Department: {dept_lines[0]}", size=9.0, bold=False, rgb=NAVY)
+    y -= att_h + 12.0
 
-    rx = M + CONTENT_W * 0.52
-    ry = y - 18.0
-    draw_text(rx, ry, "PAY PERIOD & ATTENDANCE:", size=8.0, bold=True, rgb=SLATE)
-    ry -= 13.0
-    draw_text(rx, ry, f"Designation: {desig_lines[0]}", size=9.0, bold=False, rgb=NAVY)
-    if len(desig_lines) > 1:
-        ry -= 12.0
-        draw_text(rx, ry, desig_lines[1], size=9.0, bold=False, rgb=NAVY)
-    ry -= 13.0
-    draw_text(rx, ry, f"Paid Days: {paid_days}/{total_days}  |  LOP: {lop_days}  |  OT: {ot_hours}h", size=9.0, bold=False, rgb=NAVY)
-    ry -= 13.0
-    draw_text(rx, ry, f"PAN: {pan_val}  |  UAN: {uan_val}", size=8.5, bold=False, rgb=SLATE)
+    # ---------------- SIDE-BY-SIDE EARNINGS & DEDUCTIONS (MULTI-PAGE SAFE) ----------------
+    def draw_table_header(cur_y: float) -> float:
+        hh = 22.0
+        rect(M, cur_y - hh, CONTENT_W, hh, fill=NAVY)
+        line(M + HALF_W, cur_y - hh, M + HALF_W, cur_y, (0.25, 0.32, 0.45), 0.7)
+        draw_text(M + 10, cur_y - 14.5, "EARNINGS", size=8.5, bold=True, rgb=WHITE)
+        draw_text(M + HALF_W - 62, cur_y - 14.5, "AMOUNT (INR)", size=7.5, bold=True, rgb=WHITE)
+        draw_text(M + HALF_W + 10, cur_y - 14.5, "DEDUCTIONS", size=8.5, bold=True, rgb=WHITE)
+        draw_text(M + CONTENT_W - 62, cur_y - 14.5, "AMOUNT (INR)", size=7.5, bold=True, rgb=WHITE)
+        return cur_y - hh
 
-    y -= info_h + 14.0
+    def start_continuation_page() -> float:
+        start_page()
+        cy = PAGE_H - M
+        rect(M, cy - 26.0, CONTENT_W, 26.0, fill=BLUE)
+        draw_text(M + 12, cy - 16.5, f"{org_clean}  |  Salary Slip - {month_label} ({fy_label}) (Continued)", size=9.0, bold=True, rgb=WHITE)
+        return draw_table_header(cy - 36.0)
 
-    # Helper to render a clean bordered table section (Earnings / Deductions)
-    def render_table(title: str, items: list[tuple[str, Decimal]], total_label: str, total_val: Decimal,
-                     is_deduction: bool = False) -> float:
-        nonlocal y
-        header_h = 22.0
-        row_h = 19.0
-        # Precompute wrapped rows
-        wrapped_rows: list[tuple[list[str], Decimal]] = []
-        for lbl, amt in items:
-            wrapped_rows.append((_wrap(lbl, 52)[:2], amt))
-        if not wrapped_rows:
-            wrapped_rows.append((["None"], Decimal("0.00")))
+    # Prepare paired rows (Earnings on left, Deductions on right)
+    e_rows = earn_items if earn_items else [("None", Decimal("0.00"))]
+    d_rows = ded_items if ded_items else [("None", Decimal("0.00"))]
+    total_pairs = max(len(e_rows), len(d_rows))
 
-        body_h = sum(row_h if len(ls) == 1 else (row_h + 11.0) for ls, _ in wrapped_rows)
-        total_h = 24.0
-        box_h = header_h + body_h + total_h
+    y = draw_table_header(y)
+    table_top_y = y
 
-        rect(M, y - box_h, CONTENT_W, box_h, fill=WHITE, stroke=BORDER)
-        rect(M, y - header_h, CONTENT_W, header_h, fill=NAVY)
-        draw_text(M + 12, y - 14.5, title, size=9.5, bold=True, rgb=WHITE)
-        draw_text(M + CONTENT_W - 88, y - 14.5, "AMOUNT (INR)", size=8.5, bold=True, rgb=WHITE)
+    for idx in range(total_pairs):
+        e_pair = e_rows[idx] if idx < len(e_rows) else None
+        d_pair = d_rows[idx] if idx < len(d_rows) else None
+        e_lbls = _wrap(e_pair[0], 27)[:2] if e_pair else []
+        d_lbls = _wrap(d_pair[0], 27)[:2] if d_pair else []
+        max_lines = max(len(e_lbls), len(d_lbls), 1)
+        rh = 18.0 if max_lines == 1 else 28.0
 
-        cy = y - header_h
-        for idx, (lbl_lines, amt) in enumerate(wrapped_rows):
-            rh = row_h if len(lbl_lines) == 1 else (row_h + 11.0)
-            if idx % 2 == 1:
-                rect(M + 0.5, cy - rh, CONTENT_W - 1.0, rh, fill=LIGHT_BG)
-            for li, ltxt in enumerate(lbl_lines):
-                draw_text(M + 12, cy - 13.0 - li * 11.0, ltxt, size=9.5, bold=False, rgb=NAVY)
-            if not (len(items) == 0 and lbl_lines == ["None"]):
-                draw_right_inr(
-                    M + CONTENT_W - 12,
-                    cy - 13.0,
-                    amt,
-                    size=9.5,
-                    bold=False,
-                    rgb=ERR_RED if is_deduction else NAVY,
-                    prefix="- " if is_deduction else "",
-                )
-            cy -= rh
+        # Check page overflow before drawing row (reserve room for footer)
+        if y - rh < FOOTER_SAFE_Y + 30.0:
+            # Close outer border on current page
+            line(M, y, M + CONTENT_W, y, BORDER, 0.6)
+            line(M, y, M, table_top_y, BORDER, 0.6)
+            line(M + HALF_W, y, M + HALF_W, table_top_y, BORDER, 0.6)
+            line(M + CONTENT_W, y, M + CONTENT_W, table_top_y, BORDER, 0.6)
+            y = start_continuation_page()
+            table_top_y = y
 
-        # Total row
-        rect(M + 0.5, cy - total_h, CONTENT_W - 1.0, total_h, fill=AQUA_BG if not is_deduction else (0.996, 0.949, 0.949))
-        ops.append(f"q {BORDER[0]:.3f} {BORDER[1]:.3f} {BORDER[2]:.3f} RG 0.7 w {M:.2f} {cy:.2f} m {M + CONTENT_W:.2f} {cy:.2f} l S Q")
-        draw_text(M + 12, cy - 15.5, total_label, size=10.0, bold=True, rgb=NAVY)
-        draw_right_inr(
-            M + CONTENT_W - 12,
-            cy - 15.5,
-            total_val,
-            size=10.0,
-            bold=True,
-            rgb=ERR_RED if is_deduction else NAVY,
-        )
-        y -= box_h + 14.0
-        return y
+        if idx % 2 == 1:
+            rect(M + 0.5, y - rh, CONTENT_W - 1.0, rh, fill=LIGHT_BG)
 
-    # 3. Earnings & Deductions Tables
-    render_table("EARNINGS", earn_items, "Gross Earnings", gross_dec, is_deduction=False)
-    render_table("DEDUCTIONS", ded_items, "Total Deductions", ded_dec, is_deduction=True)
+        if e_pair:
+            for li, ltxt in enumerate(e_lbls):
+                draw_text(M + 10, y - 12.5 - li * 10.0, ltxt, size=8.5, bold=False, rgb=NAVY)
+            if not (len(earn_items) == 0 and e_pair[0] == "None"):
+                draw_right_inr(M + HALF_W - 10, y - 12.5, e_pair[1], size=8.5, bold=False, rgb=NAVY)
 
-    # 4. Net Salary Payable Highlight Box
-    net_h = 48.0
+        if d_pair:
+            for li, ltxt in enumerate(d_lbls):
+                draw_text(M + HALF_W + 10, y - 12.5 - li * 10.0, ltxt, size=8.5, bold=False, rgb=NAVY)
+            if not (len(ded_items) == 0 and d_pair[0] == "None"):
+                draw_right_inr(M + CONTENT_W - 10, y - 12.5, d_pair[1], size=8.5, bold=False, rgb=ERR_RED, prefix="- ")
+
+        y -= rh
+
+    # Totals row (Gross Earnings | Total Deductions)
+    tot_h = 24.0
+    if y - tot_h < FOOTER_SAFE_Y + 90.0:
+        line(M, y, M + CONTENT_W, y, BORDER, 0.6)
+        line(M, y, M, table_top_y, BORDER, 0.6)
+        line(M + HALF_W, y, M + HALF_W, table_top_y, BORDER, 0.6)
+        line(M + CONTENT_W, y, M + CONTENT_W, table_top_y, BORDER, 0.6)
+        y = start_continuation_page()
+        table_top_y = y
+
+    rect(M + 0.5, y - tot_h, HALF_W - 0.5, tot_h, fill=AQUA_BG)
+    rect(M + HALF_W, y - tot_h, HALF_W - 0.5, tot_h, fill=RED_TINT)
+    line(M, y, M + CONTENT_W, y, BORDER, 0.7)
+    draw_text(M + 10, y - 15.5, "Gross Earnings", size=9.5, bold=True, rgb=NAVY)
+    draw_right_inr(M + HALF_W - 10, y - 15.5, gross_dec, size=9.5, bold=True, rgb=NAVY)
+    draw_text(M + HALF_W + 10, y - 15.5, "Total Deductions", size=9.5, bold=True, rgb=NAVY)
+    draw_right_inr(M + CONTENT_W - 10, y - 15.5, ded_dec, size=9.5, bold=True, rgb=ERR_RED)
+    y -= tot_h
+
+    # Close outer & center vertical borders for final table segment
+    line(M, y, M + CONTENT_W, y, BORDER, 0.6)
+    line(M, y, M, table_top_y, BORDER, 0.6)
+    line(M + HALF_W, y, M + HALF_W, table_top_y, BORDER, 0.6)
+    line(M + CONTENT_W, y, M + CONTENT_W, table_top_y, BORDER, 0.6)
+
+    # ---------------- NET SALARY PAYABLE HIGHLIGHT + IN WORDS ----------------
+    y -= 14.0
+    words_str = amount_to_indian_words(net_dec)
+    words_lines = _wrap(f"In Words: {words_str}", 96)[:2]
+    net_h = 50.0 + len(words_lines) * 12.0
+    if y - net_h < FOOTER_SAFE_Y:
+        start_page()
+        y = PAGE_H - M - 10.0
+
     rect(M, y - net_h, CONTENT_W, net_h, fill=BLUE)
-    draw_text(M + 16, y - 20.0, "NET SALARY PAYABLE", size=10.0, bold=True, rgb=(0.86, 0.92, 1.0))
-    draw_text(M + 16, y - 35.0, f"{month_label} ({fy_label})  |  Authoritative Published Payroll", size=8.5, bold=False, rgb=(0.86, 0.92, 1.0))
-    draw_right_inr(M + CONTENT_W - 16, y - 29.0, net_dec, size=15.0, bold=True, rgb=WHITE)
+    draw_text(M + 14, y - 19.0, "NET SALARY PAYABLE", size=10.0, bold=True, rgb=(0.88, 0.94, 1.0))
+    draw_text(M + 14, y - 33.0, f"{month_label} ({fy_label})  |  Authoritative Published Payroll", size=8.0, bold=False, rgb=(0.86, 0.92, 1.0))
+    draw_right_inr(M + CONTENT_W - 14, y - 27.0, net_dec, size=15.0, bold=True, rgb=WHITE)
+    line(M + 14, y - 41.0, M + CONTENT_W - 14, y - 41.0, (0.35, 0.52, 0.92), 0.5)
+    for wi, wl in enumerate(words_lines):
+        draw_text(M + 14, y - 53.0 - wi * 11.5, wl, size=8.5, bold=False, rgb=WHITE)
 
-    # 5. Footer
-    footer_y = M + 14.0
-    ops.append(f"q {BORDER[0]:.3f} {BORDER[1]:.3f} {BORDER[2]:.3f} RG 0.5 w {M:.2f} {footer_y + 12:.2f} m {M + CONTENT_W:.2f} {footer_y + 12:.2f} l S Q")
-    draw_text(M, footer_y, "System-generated payslip from Clock-In. Values reflect the immutable published payroll record.", size=8.0, bold=False, rgb=SLATE)
-    draw_text(M, footer_y - 11.0, "No bank transfer is initiated automatically. All amounts are in Indian Rupees (INR).", size=8.0, bold=False, rgb=SLATE)
+    # ---------------- FOOTER ON EVERY PAGE (WITH PAGE NUMBERS) ----------------
+    total_pages = len(pages_ops)
+    for p_idx, p_ops in enumerate(pages_ops, start=1):
+        ops = p_ops
+        fy = M + 14.0
+        line(M, fy + 12.0, M + CONTENT_W, fy + 12.0, BORDER, 0.5)
+        draw_text(M, fy, "This is a computer-generated salary slip from Clock-In and does not require a physical signature.", size=7.8, bold=False, rgb=SLATE)
+        draw_text(M, fy - 10.5, "No bank transfer is initiated automatically. All monetary values are in Indian Rupees (INR).", size=7.8, bold=False, rgb=SLATE)
+        draw_text(M + CONTENT_W - 58.0, fy, f"Page {p_idx} of {total_pages}", size=8.0, bold=True, rgb=SLATE)
 
-    stream = "\n".join(ops).encode("latin-1", errors="replace")
+    # ---------------- ASSEMBLE MULTI-PAGE PDF 1.4 ----------------
+    # Objects:
+    # 1: Catalog, 2: Pages, 3: Helvetica (/F1), 4: Helvetica-Bold (/F2)
+    # Then for each page i: (5 + 2*i) = Page obj, (6 + 2*i) = Content stream obj
+    page_obj_ids = [5 + 2 * i for i in range(total_pages)]
+    kids_str = " ".join(f"{pid} 0 R" for pid in page_obj_ids)
 
     objs: list[bytes] = [
         b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n",
-        b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n",
-        b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 595.28 841.89] /Contents 4 0 R /Resources << /Font << /F1 5 0 R /F2 6 0 R >> >> >> endobj\n",
-        f"4 0 obj << /Length {len(stream)} >> stream\n".encode("latin-1") + stream + b"\nendstream endobj\n",
-        b"5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n",
-        b"6 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >> endobj\n",
+        f"2 0 obj << /Type /Pages /Kids [{kids_str}] /Count {total_pages} >> endobj\n".encode("latin-1"),
+        b"3 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n",
+        b"4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >> endobj\n",
     ]
+    for i, p_ops in enumerate(pages_ops):
+        pid = 5 + 2 * i
+        cid = 6 + 2 * i
+        stream = "\n".join(p_ops).encode("latin-1", errors="replace")
+        objs.append(
+            f"{pid} 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 595.28 841.89] "
+            f"/Contents {cid} 0 R /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> >> endobj\n".encode("latin-1")
+        )
+        objs.append(
+            f"{cid} 0 obj << /Length {len(stream)} >> stream\n".encode("latin-1")
+            + stream
+            + b"\nendstream endobj\n"
+        )
+
     out = bytearray(b"%PDF-1.4\n")
     offsets = [0]
     for obj in objs:

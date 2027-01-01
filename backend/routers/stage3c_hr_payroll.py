@@ -2555,9 +2555,42 @@ async def download_payslip_pdf(slip_id: str, request: Request):
         raise HTTPException(403, "You are not authorised to download another employee's payslip")
     if not is_hr and (not slip.get("published") or str(slip.get("status") or "").lower() in ("draft", "approved")):
         raise HTTPException(403, "Payslip is not published yet")
-    org = await db.organisations.find_one({"id": oid}, {"_id": 0, "name": 1}) or {}
+    org = await db.organisations.find_one(
+        {"id": oid},
+        {"_id": 0, "name": 1, "address": 1, "registered_address": 1, "city": 1, "state": 1, "pincode": 1},
+    ) or {}
+    emp_user = await db.users.find_one(
+        {"id": slip["user_id"], "org_id": oid},
+        {"_id": 0, "joining_date": 1, "date_of_joining": 1, "pan": 1, "uan": 1, "bank_details": 1, "bank_account": 1, "bank_name": 1},
+    ) or {}
+    from utils.pii_crypto import mask_bank_details, mask_pan, mask_uan
+    masked_pan = mask_pan(emp_user.get("pan")) or (
+        str(slip.get("pan")) if slip.get("pan") and str(slip.get("pan")) != "Not Provided" else ""
+    )
+    masked_uan = mask_uan(emp_user.get("uan")) or (
+        str(slip.get("uan")) if slip.get("uan") and str(slip.get("uan")) != "Not Provided" else ""
+    )
+    masked_bank_str = ""
+    raw_bank = emp_user.get("bank_details") or emp_user.get("bank_account")
+    if raw_bank:
+        mb = mask_bank_details(raw_bank)
+        if isinstance(mb, dict) and mb:
+            bname = str(mb.get("bank_name") or emp_user.get("bank_name") or "").strip()
+            acct = str(mb.get("account_number") or mb.get("account_no") or "").strip()
+            masked_bank_str = " · ".join(p for p in (bname, acct) if p)
+        elif isinstance(raw_bank, str) and raw_bank.strip():
+            s_acc = raw_bank.strip()
+            masked_bank_str = f"****{s_acc[-4:]}" if len(s_acc) >= 4 else "****"
+            if emp_user.get("bank_name"):
+                masked_bank_str = f"{emp_user['bank_name']} · {masked_bank_str}"
+    user_info = {
+        "joining_date": str(emp_user.get("joining_date") or emp_user.get("date_of_joining") or "").strip(),
+        "masked_pan": masked_pan,
+        "masked_uan": masked_uan,
+        "masked_bank": masked_bank_str,
+    }
     try:
-        pdf_bytes = render_payslip_pdf_bytes(slip, org.get("name", "Clock-In"))
+        pdf_bytes = render_payslip_pdf_bytes(slip, org.get("name", "Clock-In"), org_info=org, user_info=user_info)
     except ValueError as exc:
         raise HTTPException(422, str(exc))
     import re as _re
