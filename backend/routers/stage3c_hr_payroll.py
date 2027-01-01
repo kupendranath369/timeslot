@@ -2553,14 +2553,20 @@ async def download_payslip_pdf(slip_id: str, request: Request):
     is_hr = user.get("role") in ("hr_admin", "org_admin")
     if slip["user_id"] != user["id"] and not is_hr:
         raise HTTPException(403, "You are not authorised to download another employee's payslip")
-    if not is_hr and not slip.get("published"):
+    if not is_hr and (not slip.get("published") or str(slip.get("status") or "").lower() in ("draft", "approved")):
         raise HTTPException(403, "Payslip is not published yet")
     org = await db.organisations.find_one({"id": oid}, {"_id": 0, "name": 1}) or {}
-    pdf_bytes = render_payslip_pdf_bytes(slip, org.get("name", "Clock-In"))
+    try:
+        pdf_bytes = render_payslip_pdf_bytes(slip, org.get("name", "Clock-In"))
+    except ValueError as exc:
+        raise HTTPException(422, str(exc))
+    import re as _re
+    safe_code = _re.sub(r"[^A-Za-z0-9_-]+", "_", str(slip.get("employee_code") or "EMP")).strip("_") or "EMP"
+    safe_month = _re.sub(r"[^0-9-]+", "", str(slip.get("month") or "")) or "payslip"
     return Response(
         content=pdf_bytes,
         media_type="application/pdf",
-        headers={"Content-Disposition": f'attachment; filename="payslip_{slip.get("employee_code", "emp")}_{slip.get("month", "")}.pdf"'},
+        headers={"Content-Disposition": f'attachment; filename="Payslip_{safe_code}_{safe_month}.pdf"'},
     )
 
 

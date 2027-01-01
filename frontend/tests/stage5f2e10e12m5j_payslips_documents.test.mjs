@@ -106,7 +106,8 @@ test("resolvePayslipDisplay preserves legacy list-based payslips and handles emp
   assert.equal(sparse.monthLabel, "Payslip");
   assert.deepEqual(sparse.earnings, []);
   assert.deepEqual(sparse.deductions, []);
-  assert.equal(sparse.netPay, 0);
+  assert.equal(sparse.netPay, null);
+  assert.equal(sparse.financialDataComplete, false);
 });
 
 test("pay.tsx lazily gates /api/documents and /api/claims by active tab so Documents failures cannot break Payslips", () => {

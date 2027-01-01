@@ -1373,8 +1373,24 @@ def _extract_tds_from_payslip(slip: dict) -> float:
     return 0.0
 
 
+def _parse_optional_float(raw: Any) -> Optional[float]:
+    """Parse a financial number preserving legitimate 0 / '0.00' and returning None when missing."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, str) and not raw.strip():
+        return None
+    try:
+        v = float(str(raw).strip())
+        if v != v or v in (float("inf"), float("-inf")):
+            return None
+        return round(v, 2)
+    except (TypeError, ValueError):
+        return None
+
+
 def _normalize_payslip_for_client(p: dict, org_name: Optional[str] = None) -> dict:
-    """Ensure canonical dict-based and legacy list-based payslips both expose safe UI fields."""
+    """Ensure canonical dict-based and legacy list-based payslips both expose safe UI fields
+    without silently coercing missing required financial totals to 0.0."""
     out = dict(p)
     out.setdefault("month_label", _format_month_label(p.get("month")))
     if org_name:
@@ -1383,21 +1399,31 @@ def _normalize_payslip_for_client(p: dict, org_name: Optional[str] = None) -> di
     out.setdefault("uan", "Not Provided")
     out.setdefault("bank", "Registered Bank Account")
 
-    # Normalize gross / total_deductions / net_pay / paid_days / total_days
-    if out.get("gross") is None:
-        raw_gross = p.get("gross_earnings", p.get("gross_pay", 0))
-        try:
-            out["gross"] = float(raw_gross or 0)
-        except (TypeError, ValueError):
-            out["gross"] = 0.0
-    try:
-        out["total_deductions"] = float(p.get("total_deductions") or 0)
-    except (TypeError, ValueError):
-        out["total_deductions"] = 0.0
-    try:
-        out["net_pay"] = float(p.get("net_pay", p.get("net_pay_str", 0)) or 0)
-    except (TypeError, ValueError):
-        out["net_pay"] = 0.0
+    # Normalize gross / total_deductions / net_pay preserving legitimate zero while keeping missing as None
+    raw_gross = p.get("gross")
+    if raw_gross is None:
+        raw_gross = p.get("gross_earnings")
+    if raw_gross is None:
+        raw_gross = p.get("gross_pay")
+    gross_val = _parse_optional_float(raw_gross)
+    ded_val = _parse_optional_float(p.get("total_deductions"))
+    raw_net = p.get("net_pay") if p.get("net_pay") is not None else p.get("net_pay_str")
+    net_val = _parse_optional_float(raw_net)
+
+    missing_fields: list[str] = []
+    if gross_val is None:
+        missing_fields.append("gross_earnings")
+    if ded_val is None:
+        missing_fields.append("total_deductions")
+    if net_val is None:
+        missing_fields.append("net_pay")
+
+    out["gross"] = gross_val
+    out["total_deductions"] = ded_val
+    out["net_pay"] = net_val
+    out["financial_data_complete"] = len(missing_fields) == 0
+    out["missing_financial_fields"] = missing_fields
+
     if out.get("paid_days") is None:
         out["paid_days"] = p.get("payable_days", p.get("eligible_days", 0))
     if out.get("total_days") is None:
@@ -1474,7 +1500,7 @@ async def my_payslips(user: dict = Depends(current_user)):
     org_doc = await db.organisations.find_one({"id": oid}, {"_id": 0, "name": 1})
     org_name = (org_doc or {}).get("name")
     raw_slips = await db.payslips.find(
-        org_filter(user, {"user_id": user["id"], "published": True}), NO_ID
+        org_filter(user, {"user_id": user["id"], "published": True, "status": {"$nin": ["draft", "approved"]}}), NO_ID
     ).sort("month", -1).to_list(36)
     return [_normalize_payslip_for_client(s, org_name=org_name) for s in raw_slips]
 
@@ -1485,7 +1511,7 @@ async def payslip(pid: str, user: dict = Depends(current_user)):
     is_hr = user.get("role") in ("hr_admin", "org_admin")
     if not p or (p["user_id"] != user["id"] and not is_hr):
         raise HTTPException(404, "Payslip not found")
-    if not is_hr and not p.get("published"):
+    if not is_hr and (not p.get("published") or str(p.get("status") or "").lower() in ("draft", "approved")):
         raise HTTPException(403, "Payslip is not published yet")
     org_doc = await db.organisations.find_one({"id": org_id_of(user)}, {"_id": 0, "name": 1})
     return _normalize_payslip_for_client(p, org_name=(org_doc or {}).get("name"))
@@ -1508,20 +1534,19 @@ async def documents(user: dict = Depends(current_user)):
     org_doc = await db.organisations.find_one({"id": oid}, {"_id": 0, "name": 1, "tan": 1})
     employer_name = (org_doc or {}).get("name") or "Your Organisation"
     slips = await db.payslips.find(
-        org_filter(user, {"user_id": user["id"], "published": True}),
+        org_filter(user, {"user_id": user["id"], "published": True, "status": {"$nin": ["draft", "approved"]}}),
         {"_id": 0, "gross": 1, "gross_earnings": 1, "total_deductions": 1, "net_pay": 1, "deductions": 1},
     ).to_list(36)
-    try:
-        monthly_gross = float(user.get("monthly_gross") or 0)
-    except (TypeError, ValueError):
-        monthly_gross = 0.0
-    if monthly_gross <= 0 and slips:
-        try:
-            monthly_gross = float(slips[0].get("gross_earnings") or slips[0].get("gross") or 0)
-        except (TypeError, ValueError):
-            monthly_gross = 0.0
-    annual_gross = monthly_gross * 12
-    tds = round(sum(_extract_tds_from_payslip(s) for s in slips))
+    # Compute Form 16 totals strictly from authoritative published payslips (never from current salary)
+    annual_gross = round(
+        sum(
+            val
+            for s in slips
+            if (val := _parse_optional_float(s.get("gross") if s.get("gross") is not None else s.get("gross_earnings"))) is not None
+        ),
+        2,
+    )
+    tds = round(sum(_extract_tds_from_payslip(s) for s in slips), 2)
     from utils.pii_crypto import mask_pan
     pan_display = mask_pan(user.get("pan")) or "Not Provided"
     form16 = {

@@ -6,10 +6,10 @@ import { useState } from "react";
 import { Platform, StyleSheet, View } from "react-native";
 
 import { Button, Sheet, T } from "@/src/components/ui";
-import { inr } from "@/src/format";
 import { useToast } from "@/src/toast";
 import { radius, spacing, useTheme } from "@/src/theme";
 import {
+  formatInrExact,
   formatPayslipMonthLabel,
   normalizeLineItems,
   resolvePayslipDisplay,
@@ -17,14 +17,14 @@ import {
   type PayslipLineItem,
 } from "@/src/utils/payslipFormatting";
 
-export { formatPayslipMonthLabel, normalizeLineItems, resolvePayslipDisplay, type Payslip, type PayslipLineItem };
+export { formatInrExact, formatPayslipMonthLabel, normalizeLineItems, resolvePayslipDisplay, type Payslip, type PayslipLineItem };
 
 export type Doc = { id: string; title: string; category: string; body: string };
 
 // Printed documents use fixed print colours (paper is always white).
 function payslipHtml(p: Payslip) {
   const d = resolvePayslipDisplay(p);
-  const rows = (items: PayslipLineItem[]) => items.map((i) => `<tr><td>${i.label}</td><td class="r">${inr(i.amount)}</td></tr>`).join("");
+  const rows = (items: PayslipLineItem[]) => items.map((i) => `<tr><td>${i.label}</td><td class="r">${formatInrExact(i.amount)}</td></tr>`).join("");
   return `<html><head><meta name="viewport" content="width=device-width, initial-scale=1"/><style>
   body{font-family:-apple-system,Helvetica,Arial,sans-serif;color:#1C1C1E;padding:32px;}
   h1{color:#1B4332;margin:0;font-size:22px} .muted{color:#8E8E93;font-size:12px}
@@ -33,14 +33,14 @@ function payslipHtml(p: Payslip) {
   .r{text-align:right} .cols{display:flex;gap:24px} .cols>div{flex:1}
   .net{margin-top:24px;background:#D8F3DC;padding:16px;border-radius:12px;display:flex;justify-content:space-between;font-size:18px;font-weight:700;color:#081C15}
   </style></head><body>
-  <h1>${d.orgName}</h1><div class="muted">Payslip for ${d.monthLabel}</div>
+  <h1>${d.orgName}</h1><div class="muted">Payslip for ${d.monthLabel} (${d.financialYear})</div>
   <div class="grid"><div><div class="muted">Employee</div><b>${d.employeeName}</b> (${d.employeeCode})</div>
   <div><div class="muted">Designation</div>${d.designation} · ${d.department}</div>
   <div><div class="muted">PAN / UAN</div>${d.pan} / ${d.uan}</div><div><div class="muted">Bank</div>${d.bank}</div>
   <div><div class="muted">Paid days</div>${d.paidDays} / ${d.totalDays}</div></div>
-  <div class="cols"><div><b>Earnings</b><table>${rows(d.earnings)}<tr><th>Gross earnings</th><th class="r">${inr(d.gross)}</th></tr></table></div>
-  <div><b>Deductions</b><table>${rows(d.deductions)}<tr><th>Total deductions</th><th class="r">${inr(d.totalDeductions)}</th></tr></table></div></div>
-  <div class="net"><span>Net Pay</span><span>${inr(d.netPay)}</span></div>
+  <div class="cols"><div><b>Earnings</b><table>${rows(d.earnings)}<tr><th>Gross earnings</th><th class="r">${formatInrExact(d.gross)}</th></tr></table></div>
+  <div><b>Deductions</b><table>${rows(d.deductions)}<tr><th>Total deductions</th><th class="r">${formatInrExact(d.totalDeductions)}</th></tr></table></div></div>
+  <div class="net"><span>Net Pay</span><span>${formatInrExact(d.netPay)}</span></div>
   <p class="muted">This is a computer-generated payslip and does not require a signature.</p></body></html>`;
 }
 
@@ -152,27 +152,60 @@ export function PayslipSheet({ slip, onClose }: { slip: Payslip | null; onClose:
     <Sheet
       visible={!!slip}
       onClose={onClose}
-      title={d?.monthLabel ?? "Payslip"}
+      title={d ? `${d.monthLabel} · ${d.financialYear}` : "Payslip"}
       testID="payslip-sheet"
       footer={
         slip && d && (
-          <PdfActions
-            testID="payslip"
-            html={payslipHtml(slip)}
-            fileName={`Payslip-${safeName(d.monthLabel)}-${safeName(d.employeeCode)}.pdf`}
-            title={`payslip for ${d.monthLabel}`}
-          />
+          d.financialDataComplete ? (
+            <PdfActions
+              testID="payslip"
+              html={payslipHtml(slip)}
+              fileName={`Payslip_${safeName(d.employeeCode)}_${safeName(slip.month)}.pdf`}
+              title={`payslip for ${d.monthLabel}`}
+            />
+          ) : (
+            <View
+              testID="payslip-pdf-blocked-notice"
+              style={{
+                padding: spacing.md,
+                borderRadius: radius.md,
+                backgroundColor: "#FEF3C7",
+                borderWidth: 1,
+                borderColor: "#F59E0B",
+              }}
+            >
+              <T variant="caption" style={{ color: "#92400E", fontWeight: "600" }}>
+                PDF download is unavailable because required financial data is incomplete. Please contact HR.
+              </T>
+            </View>
+          )
         )
       }
     >
       {slip && d && (
         <>
+          {!d.financialDataComplete && (
+            <View
+              testID="payslip-incomplete-warning"
+              style={{
+                padding: spacing.md,
+                borderRadius: radius.md,
+                backgroundColor: "#FEF3C7",
+                borderWidth: 1,
+                borderColor: "#F59E0B",
+              }}
+            >
+              <T variant="caption" style={{ color: "#92400E", fontWeight: "600" }}>
+                Financial data is incomplete for this payslip ({d.missingFinancialFields.join(", ")}). Values are marked Unavailable rather than ₹0.00.
+              </T>
+            </View>
+          )}
           <View style={[styles.net, { backgroundColor: colors.brandPrimary }]}>
             <T variant="label" color="onBrandPrimary" style={{ opacity: 0.8 }}>
               Net pay
             </T>
             <T variant="display" color="onBrandPrimary" testID="payslip-net-pay">
-              {inr(d.netPay)}
+              {formatInrExact(d.netPay)}
             </T>
             <T variant="caption" color="onBrandPrimary" style={{ opacity: 0.8 }}>
               {d.paidDays}/{d.totalDays} paid days · {d.bank}
@@ -194,7 +227,7 @@ export function PayslipSheet({ slip, onClose }: { slip: Payslip | null; onClose:
   );
 }
 
-function Section({ title, items, total, totalLabel, negative }: { title: string; items: PayslipLineItem[]; total: number; totalLabel: string; negative?: boolean }) {
+function Section({ title, items, total, totalLabel, negative }: { title: string; items: PayslipLineItem[]; total: number | null; totalLabel: string; negative?: boolean }) {
   const { colors } = useTheme();
   const safeItems = Array.isArray(items) ? items : [];
   return (
@@ -205,17 +238,17 @@ function Section({ title, items, total, totalLabel, negative }: { title: string;
       ) : (
         safeItems.map((i, idx) => (
           <View key={`${i.label}-${idx}`} style={styles.line}>
-            <T variant="body" color="onSurfaceTertiary">
+            <T variant="body" color="onSurfaceTertiary" style={{ flex: 1, paddingRight: 8 }}>
               {i.label}
             </T>
-            <T variant="mono">{(negative ? "- " : "") + inr(i.amount)}</T>
+            <T variant="mono">{(negative ? "- " : "") + formatInrExact(i.amount)}</T>
           </View>
         ))
       )}
       <View style={[styles.line, styles.total, { borderTopColor: colors.divider }]}>
         <T variant="bodyMedium">{totalLabel}</T>
         <T variant="mono" color={negative ? "error" : "onSurface"}>
-          {inr(total)}
+          {formatInrExact(total)}
         </T>
       </View>
     </View>

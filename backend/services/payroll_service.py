@@ -550,62 +550,418 @@ def compute_employee_payroll_decimal(
     }
 
 
+def format_indian_currency(value: Any) -> str:
+    """Format a numeric or Decimal value using Indian digit grouping with exactly 2 decimal places."""
+    d = Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    neg = d < 0
+    s = f"{abs(d):.2f}"
+    int_part, dec_part = s.split(".")
+    if len(int_part) > 3:
+        last3 = int_part[-3:]
+        rest = int_part[:-3]
+        groups: list[str] = []
+        while len(rest) > 2:
+            groups.append(rest[-2:])
+            rest = rest[:-2]
+        if rest:
+            groups.append(rest)
+        grouped = ",".join(reversed(groups)) + "," + last3
+    else:
+        grouped = int_part
+    return f"{'-' if neg else ''}{grouped}.{dec_part}"
+
+
+def financial_year_for_month(ym: Optional[str]) -> str:
+    """Return Indian Financial Year string (e.g. '2027-03' -> 'FY 2026-27', '2027-04' -> 'FY 2027-28')."""
+    if not ym or len(str(ym)) < 7:
+        return "FY —"
+    try:
+        year = int(str(ym)[:4])
+        month = int(str(ym)[5:7])
+        start_yr = year if month >= 4 else year - 1
+        end_short = str(start_yr + 1)[-2:]
+        return f"FY {start_yr}-{end_short}"
+    except (TypeError, ValueError):
+        return "FY —"
+
+
+def _parse_required_decimal(raw: Any) -> Optional[Decimal]:
+    """Parse a required monetary value, preserving legitimate 0 / '0.00' and returning None when missing."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, str) and not raw.strip():
+        return None
+    try:
+        d = Decimal(str(raw).strip())
+        if not d.is_finite():
+            return None
+        return d.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    except Exception:
+        return None
+
+
+def validate_payslip_financial_completeness(slip: dict[str, Any]) -> tuple[bool, list[str], dict[str, Optional[Decimal]]]:
+    """Validate that required authoritative financial totals exist without coercing missing fields to 0."""
+    raw_gross = slip.get("gross")
+    if raw_gross is None:
+        raw_gross = slip.get("gross_earnings")
+    if raw_gross is None:
+        raw_gross = slip.get("gross_pay")
+    gross = _parse_required_decimal(raw_gross)
+
+    total_ded = _parse_required_decimal(slip.get("total_deductions"))
+
+    raw_net = slip.get("net_pay_str")
+    if raw_net is None:
+        raw_net = slip.get("net_pay")
+    net_pay = _parse_required_decimal(raw_net)
+
+    missing: list[str] = []
+    if gross is None:
+        missing.append("gross_earnings")
+    if total_ded is None:
+        missing.append("total_deductions")
+    if net_pay is None:
+        missing.append("net_pay")
+    return (len(missing) == 0, missing, {"gross": gross, "total_deductions": total_ded, "net_pay": net_pay})
+
+
+def _extract_payslip_line_items(slip: dict[str, Any]) -> tuple[list[tuple[str, Decimal]], list[tuple[str, Decimal]]]:
+    """Extract (label, Decimal) line items from either canonical dict or legacy list payslips."""
+    earnings_items: list[tuple[str, Decimal]] = []
+    earn = slip.get("earnings")
+    if isinstance(earn, list):
+        for item in earn:
+            if isinstance(item, dict):
+                amt = _parse_required_decimal(item.get("amount"))
+                if amt is not None:
+                    earnings_items.append((str(item.get("label") or "Earning"), amt))
+    elif isinstance(earn, dict):
+        for key, label in [
+            ("basic", "Basic Salary"),
+            ("hra", "House Rent Allowance (HRA)"),
+            ("da", "Dearness Allowance (DA)"),
+            ("special_allowance", "Special Allowance"),
+            ("other_earnings", "Other Earnings"),
+            ("overtime_pay", "Overtime Pay"),
+            ("bonus", "Bonus"),
+            ("incentives", "Incentives"),
+        ]:
+            amt = _parse_required_decimal(earn.get(key))
+            if amt is not None and (amt > Decimal("0.00") or key == "basic"):
+                earnings_items.append((label, amt))
+        add_list = earn.get("additional_allowances")
+        if isinstance(add_list, list) and add_list:
+            for al in add_list:
+                if isinstance(al, dict):
+                    amt = _parse_required_decimal(al.get("amount"))
+                    if amt is not None and amt > Decimal("0.00"):
+                        earnings_items.append((str(al.get("name") or "Additional Allowance"), amt))
+        else:
+            add_tot = _parse_required_decimal(earn.get("additional_allowances_total"))
+            if add_tot is not None and add_tot > Decimal("0.00"):
+                earnings_items.append(("Additional Allowances", add_tot))
+
+    deductions_items: list[tuple[str, Decimal]] = []
+    ded = slip.get("deductions")
+    if isinstance(ded, list):
+        for item in ded:
+            if isinstance(item, dict):
+                amt = _parse_required_decimal(item.get("amount"))
+                if amt is not None:
+                    deductions_items.append((str(item.get("label") or "Deduction"), amt))
+    elif isinstance(ded, dict):
+        for key, label in [
+            ("epf_employee", "Employee Provident Fund (EPF)"),
+            ("esi_employee", "Employee State Insurance (ESI)"),
+            ("professional_tax", "Professional Tax (PT)"),
+            ("tds", "Tax Deducted at Source (TDS)"),
+            ("lop_deduction", "Loss of Pay (LOP)"),
+            ("salary_advance", "Salary Advance"),
+            ("other_deductions", "Other Deductions"),
+        ]:
+            amt = _parse_required_decimal(ded.get(key))
+            if amt is not None and amt > Decimal("0.00"):
+                deductions_items.append((label, amt))
+
+    return earnings_items, deductions_items
+
+
 def render_payslip_pdf_bytes(slip: dict[str, Any], org_name: str) -> bytes:
     """
-    Generate a standards-compliant, self-contained single-page PDF payslip
-    without requiring external paid APIs or native C libraries.
+    Generate a professional, standards-compliant A4 PDF payslip (595.28 x 841.89 pt)
+    with vector Indian Rupee (₹) glyphs + /ActualText U+20B9, two-decimal Indian
+    currency formatting, automatic line wrapping for long names/allowances, and
+    support for both canonical dict-based and legacy list-based payslips.
+    Raises ValueError if required financial totals are missing.
     """
-    def _esc(txt: str) -> str:
-        return str(txt).replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+    is_complete, missing, totals = validate_payslip_financial_completeness(slip)
+    if not is_complete:
+        raise ValueError(f"Payslip financial data is incomplete ({', '.join(missing)}); PDF cannot be generated.")
 
-    earn = slip.get("earnings") or {}
-    ded = slip.get("deductions") or {}
-    lines = [
-        f"{org_name} - SALARY SLIP ({slip.get('month', '')})",
-        "--------------------------------------------------------------------",
-        f"Employee: {slip.get('employee_name', '')} ({slip.get('employee_code', '')})",
-        f"Department: {slip.get('department', '')} | Designation: {slip.get('designation', '')}",
-        f"Payable Days: {slip.get('payable_days', 30)} | LOP Days: {slip.get('lop_days', 0)} | OT Hours: {slip.get('overtime_hours', 0)}",
-        "--------------------------------------------------------------------",
-        "EARNINGS (INR):",
-        f"  Basic Salary:      {earn.get('basic', '0.00')}",
-        f"  HRA:               {earn.get('hra', '0.00')}",
-        f"  DA:                {earn.get('da', '0.00')}",
-        f"  Special Allowance: {earn.get('special_allowance', '0.00')}",
-        f"  Other Earnings:    {earn.get('other_earnings', '0.00')}",
-        f"  Overtime Pay:      {earn.get('overtime_pay', '0.00')}",
-        f"  Bonus/Incentives:  {earn.get('bonus', '0.00')} / {earn.get('incentives', '0.00')}",
-        f"  GROSS EARNINGS:    {slip.get('gross_earnings', slip.get('gross_pay', '0.00'))}",
-        "--------------------------------------------------------------------",
-        "DEDUCTIONS (INR):",
-        f"  LOP Deduction:     {ded.get('lop_deduction', '0.00')}",
-        f"  EPF (Employee):    {ded.get('epf_employee', '0.00')}",
-        f"  ESI (Employee):    {ded.get('esi_employee', '0.00')}",
-        f"  Professional Tax:  {ded.get('professional_tax', '0.00')}",
-        f"  TDS:               {ded.get('tds', '0.00')}",
-        f"  Advance / Other:   {ded.get('salary_advance', '0.00')} / {ded.get('other_deductions', '0.00')}",
-        f"  TOTAL DEDUCTIONS:  {slip.get('total_deductions', '0.00')}",
-        "--------------------------------------------------------------------",
-        f"NET SALARY PAYABLE (INR): {slip.get('net_pay_str', slip.get('net_pay', '0.00'))}",
-        "--------------------------------------------------------------------",
-        "System-generated payslip from Clock-In. No bank transfer initiated automatically.",
-    ]
+    gross_dec = totals["gross"]
+    ded_dec = totals["total_deductions"]
+    net_dec = totals["net_pay"]
+    assert gross_dec is not None and ded_dec is not None and net_dec is not None
 
-    content_parts = ["BT", "/F1 10 Tf", "50 760 Td", "15 TL"]
-    for i, line in enumerate(lines):
-        if i == 0:
-            content_parts.append(f"({_esc(line)}) Tj")
-        else:
-            content_parts.append(f"T* ({_esc(line)}) Tj")
-    content_parts.append("ET")
-    stream = "\n".join(content_parts).encode("latin-1", errors="replace")
+    earn_items, ded_items = _extract_payslip_line_items(slip)
+
+    # Format month label and financial year
+    ym = str(slip.get("month") or "")
+    month_label = str(slip.get("month_label") or "").strip()
+    if not month_label:
+        try:
+            from datetime import datetime as _dt
+            month_label = _dt.strptime(ym[:7], "%Y-%m").strftime("%B %Y")
+        except Exception:
+            month_label = ym or "Payslip"
+    fy_label = financial_year_for_month(ym)
+
+    def _ascii_safe(txt: Any) -> str:
+        s = str(txt if txt is not None else "")
+        s = s.replace("\u2013", "-").replace("\u2014", "-").replace("\u2018", "'").replace("\u2019", "'")
+        s = s.replace("\u201c", '"').replace("\u201d", '"').replace("\u00b7", "|")
+        return s.encode("latin-1", errors="replace").decode("latin-1")
+
+    def _esc(txt: Any) -> str:
+        return _ascii_safe(txt).replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+
+    def _wrap(txt: str, max_chars: int) -> list[str]:
+        words = _ascii_safe(txt).split()
+        if not words:
+            return ["-"]
+        out_lines: list[str] = []
+        cur = ""
+        for w in words:
+            if len(w) > max_chars:
+                if cur:
+                    out_lines.append(cur)
+                    cur = ""
+                for i in range(0, len(w), max_chars):
+                    out_lines.append(w[i : i + max_chars])
+            elif not cur:
+                cur = w
+            elif len(cur) + 1 + len(w) <= max_chars:
+                cur = f"{cur} {w}"
+            else:
+                out_lines.append(cur)
+                cur = w
+        if cur:
+            out_lines.append(cur)
+        return out_lines or ["-"]
+
+    def _approx_width(text: str, font_size: float, bold: bool = False) -> float:
+        factor = 0.56 if bold else 0.52
+        return len(_ascii_safe(text)) * font_size * factor
+
+    # Draw a crisp vector Indian Rupee (₹) glyph at (x, baseline_y) scaled to font_size,
+    # wrapped in /Span << /ActualText <FEFF20B9> >> BDC ... EMC for Unicode copy/extraction.
+    def _rupee_glyph_ops(x: float, y: float, size: float, rgb: tuple[float, float, float]) -> list[str]:
+        s = size / 10.0
+        lw = max(0.75, 0.85 * s)
+        r, g, b = rgb
+        x0 = x
+        x_end = x + 5.6 * s
+        y_top = y + 7.2 * s
+        y_mid = y + 4.9 * s
+        y_curve_bot = y + 2.6 * s
+        x_curve = x + 4.2 * s
+        return [
+            "/Span << /ActualText <FEFF20B9> >> BDC",
+            "q",
+            f"{r:.3f} {g:.3f} {b:.3f} RG",
+            f"{lw:.2f} w 1 J 1 j",
+            # Top horizontal bar
+            f"{x0:.2f} {y_top:.2f} m {x_end:.2f} {y_top:.2f} l S",
+            # Middle horizontal bar
+            f"{x0:.2f} {y_mid:.2f} m {x_end:.2f} {y_mid:.2f} l S",
+            # Upper curved loop + diagonal stem to bottom-right
+            f"{x0 + 0.6 * s:.2f} {y_top:.2f} m "
+            f"{x_curve:.2f} {y_top:.2f} {x_curve:.2f} {y_curve_bot:.2f} {x0 + 0.4 * s:.2f} {y_curve_bot:.2f} c "
+            f"{x0 + 4.4 * s:.2f} {y:.2f} l S",
+            "Q",
+            "EMC",
+        ]
+
+    # A4 dimensions in points
+    PAGE_W = 595.28
+    PAGE_H = 841.89
+    M = 40.0
+    CONTENT_W = PAGE_W - 2 * M
+
+    ops: list[str] = []
+
+    def rect(x: float, y: float, w: float, h: float, fill: Optional[tuple[float, float, float]] = None,
+             stroke: Optional[tuple[float, float, float]] = None, lw: float = 0.6):
+        ops.append("q")
+        if fill:
+            ops.append(f"{fill[0]:.3f} {fill[1]:.3f} {fill[2]:.3f} rg")
+        if stroke:
+            ops.append(f"{stroke[0]:.3f} {stroke[1]:.3f} {stroke[2]:.3f} RG {lw:.2f} w")
+        op = "B" if (fill and stroke) else ("f" if fill else "S")
+        ops.append(f"{x:.2f} {y:.2f} {w:.2f} {h:.2f} re {op}")
+        ops.append("Q")
+
+    def draw_text(x: float, y: float, txt: str, size: float = 10.0, bold: bool = False,
+                  rgb: tuple[float, float, float] = (0.06, 0.09, 0.16)):
+        font = "/F2" if bold else "/F1"
+        ops.append(f"BT {font} {size:.1f} Tf {rgb[0]:.3f} {rgb[1]:.3f} {rgb[2]:.3f} rg 1 0 0 1 {x:.2f} {y:.2f} Tm ({_esc(txt)}) Tj ET")
+
+    def draw_right_inr(right_x: float, y: float, amount: Decimal, size: float = 9.5, bold: bool = False,
+                       rgb: tuple[float, float, float] = (0.06, 0.09, 0.16), prefix: str = ""):
+        num_str = format_indian_currency(amount)
+        num_w = _approx_width(num_str, size, bold=bold)
+        rupee_w = size * 0.68
+        prefix_w = _approx_width(prefix, size, bold=bold) if prefix else 0.0
+        num_x = right_x - num_w
+        rupee_x = num_x - rupee_w - 1.0
+        if prefix:
+            draw_text(rupee_x - prefix_w - 1.5, y, prefix, size=size, bold=bold, rgb=rgb)
+        ops.extend(_rupee_glyph_ops(rupee_x, y, size, rgb))
+        draw_text(num_x, y, num_str, size=size, bold=bold, rgb=rgb)
+
+    # Palette (Aqua Crystal Navy + Royal Blue)
+    NAVY = (0.059, 0.090, 0.165)
+    BLUE = (0.114, 0.306, 0.847)
+    SLATE = (0.392, 0.455, 0.545)
+    WHITE = (1.0, 1.0, 1.0)
+    LIGHT_BG = (0.961, 0.976, 0.992)
+    AQUA_BG = (0.867, 0.973, 0.961)
+    BORDER = (0.820, 0.867, 0.918)
+    ERR_RED = (0.725, 0.110, 0.110)
+
+    # 1. Header Banner
+    org_lines = _wrap(org_name or "Clock-In", 46)[:2]
+    banner_h = 68.0 if len(org_lines) == 1 else 82.0
+    y_top = PAGE_H - M
+    rect(M, y_top - banner_h, CONTENT_W, banner_h, fill=BLUE)
+    for idx, oline in enumerate(org_lines):
+        draw_text(M + 16, y_top - 26 - idx * 16, oline, size=14.0, bold=True, rgb=WHITE)
+    draw_text(M + 16, y_top - banner_h + 14, f"SALARY SLIP  |  {month_label} ({fy_label})", size=10.0, bold=False, rgb=(0.86, 0.92, 1.0))
+
+    # 2. Employee & Institution Details Card
+    y = y_top - banner_h - 14.0
+    emp_name_lines = _wrap(str(slip.get("employee_name") or "Employee"), 34)[:2]
+    dept_lines = _wrap(str(slip.get("department") or "General"), 34)[:2]
+    desig_lines = _wrap(str(slip.get("designation") or "Staff"), 30)[:2]
+    paid_days = slip.get("paid_days", slip.get("payable_days", 0))
+    total_days = slip.get("total_days", slip.get("standard_days", 30))
+    lop_days = slip.get("lop_days", 0)
+    ot_hours = slip.get("overtime_hours", 0)
+    pan_val = str(slip.get("pan") or "Not Provided")
+    uan_val = str(slip.get("uan") or "Not Provided")
+
+    info_rows = max(len(emp_name_lines) + len(dept_lines) + 1, len(desig_lines) + 3)
+    info_h = max(78.0, 20.0 + info_rows * 14.5)
+    rect(M, y - info_h, CONTENT_W, info_h, fill=LIGHT_BG, stroke=BORDER)
+
+    ly = y - 18.0
+    draw_text(M + 12, ly, "EMPLOYEE NAME:", size=8.0, bold=True, rgb=SLATE)
+    for nl in emp_name_lines:
+        ly -= 13.0
+        draw_text(M + 12, ly, nl, size=10.0, bold=True, rgb=NAVY)
+    ly -= 14.0
+    draw_text(M + 12, ly, f"Employee ID: {slip.get('employee_code', '-')}", size=9.0, bold=False, rgb=NAVY)
+    ly -= 13.0
+    draw_text(M + 12, ly, f"Department: {dept_lines[0]}", size=9.0, bold=False, rgb=NAVY)
+
+    rx = M + CONTENT_W * 0.52
+    ry = y - 18.0
+    draw_text(rx, ry, "PAY PERIOD & ATTENDANCE:", size=8.0, bold=True, rgb=SLATE)
+    ry -= 13.0
+    draw_text(rx, ry, f"Designation: {desig_lines[0]}", size=9.0, bold=False, rgb=NAVY)
+    if len(desig_lines) > 1:
+        ry -= 12.0
+        draw_text(rx, ry, desig_lines[1], size=9.0, bold=False, rgb=NAVY)
+    ry -= 13.0
+    draw_text(rx, ry, f"Paid Days: {paid_days}/{total_days}  |  LOP: {lop_days}  |  OT: {ot_hours}h", size=9.0, bold=False, rgb=NAVY)
+    ry -= 13.0
+    draw_text(rx, ry, f"PAN: {pan_val}  |  UAN: {uan_val}", size=8.5, bold=False, rgb=SLATE)
+
+    y -= info_h + 14.0
+
+    # Helper to render a clean bordered table section (Earnings / Deductions)
+    def render_table(title: str, items: list[tuple[str, Decimal]], total_label: str, total_val: Decimal,
+                     is_deduction: bool = False) -> float:
+        nonlocal y
+        header_h = 22.0
+        row_h = 19.0
+        # Precompute wrapped rows
+        wrapped_rows: list[tuple[list[str], Decimal]] = []
+        for lbl, amt in items:
+            wrapped_rows.append((_wrap(lbl, 52)[:2], amt))
+        if not wrapped_rows:
+            wrapped_rows.append((["None"], Decimal("0.00")))
+
+        body_h = sum(row_h if len(ls) == 1 else (row_h + 11.0) for ls, _ in wrapped_rows)
+        total_h = 24.0
+        box_h = header_h + body_h + total_h
+
+        rect(M, y - box_h, CONTENT_W, box_h, fill=WHITE, stroke=BORDER)
+        rect(M, y - header_h, CONTENT_W, header_h, fill=NAVY)
+        draw_text(M + 12, y - 14.5, title, size=9.5, bold=True, rgb=WHITE)
+        draw_text(M + CONTENT_W - 88, y - 14.5, "AMOUNT (INR)", size=8.5, bold=True, rgb=WHITE)
+
+        cy = y - header_h
+        for idx, (lbl_lines, amt) in enumerate(wrapped_rows):
+            rh = row_h if len(lbl_lines) == 1 else (row_h + 11.0)
+            if idx % 2 == 1:
+                rect(M + 0.5, cy - rh, CONTENT_W - 1.0, rh, fill=LIGHT_BG)
+            for li, ltxt in enumerate(lbl_lines):
+                draw_text(M + 12, cy - 13.0 - li * 11.0, ltxt, size=9.5, bold=False, rgb=NAVY)
+            if not (len(items) == 0 and lbl_lines == ["None"]):
+                draw_right_inr(
+                    M + CONTENT_W - 12,
+                    cy - 13.0,
+                    amt,
+                    size=9.5,
+                    bold=False,
+                    rgb=ERR_RED if is_deduction else NAVY,
+                    prefix="- " if is_deduction else "",
+                )
+            cy -= rh
+
+        # Total row
+        rect(M + 0.5, cy - total_h, CONTENT_W - 1.0, total_h, fill=AQUA_BG if not is_deduction else (0.996, 0.949, 0.949))
+        ops.append(f"q {BORDER[0]:.3f} {BORDER[1]:.3f} {BORDER[2]:.3f} RG 0.7 w {M:.2f} {cy:.2f} m {M + CONTENT_W:.2f} {cy:.2f} l S Q")
+        draw_text(M + 12, cy - 15.5, total_label, size=10.0, bold=True, rgb=NAVY)
+        draw_right_inr(
+            M + CONTENT_W - 12,
+            cy - 15.5,
+            total_val,
+            size=10.0,
+            bold=True,
+            rgb=ERR_RED if is_deduction else NAVY,
+        )
+        y -= box_h + 14.0
+        return y
+
+    # 3. Earnings & Deductions Tables
+    render_table("EARNINGS", earn_items, "Gross Earnings", gross_dec, is_deduction=False)
+    render_table("DEDUCTIONS", ded_items, "Total Deductions", ded_dec, is_deduction=True)
+
+    # 4. Net Salary Payable Highlight Box
+    net_h = 48.0
+    rect(M, y - net_h, CONTENT_W, net_h, fill=BLUE)
+    draw_text(M + 16, y - 20.0, "NET SALARY PAYABLE", size=10.0, bold=True, rgb=(0.86, 0.92, 1.0))
+    draw_text(M + 16, y - 35.0, f"{month_label} ({fy_label})  |  Authoritative Published Payroll", size=8.5, bold=False, rgb=(0.86, 0.92, 1.0))
+    draw_right_inr(M + CONTENT_W - 16, y - 29.0, net_dec, size=15.0, bold=True, rgb=WHITE)
+
+    # 5. Footer
+    footer_y = M + 14.0
+    ops.append(f"q {BORDER[0]:.3f} {BORDER[1]:.3f} {BORDER[2]:.3f} RG 0.5 w {M:.2f} {footer_y + 12:.2f} m {M + CONTENT_W:.2f} {footer_y + 12:.2f} l S Q")
+    draw_text(M, footer_y, "System-generated payslip from Clock-In. Values reflect the immutable published payroll record.", size=8.0, bold=False, rgb=SLATE)
+    draw_text(M, footer_y - 11.0, "No bank transfer is initiated automatically. All amounts are in Indian Rupees (INR).", size=8.0, bold=False, rgb=SLATE)
+
+    stream = "\n".join(ops).encode("latin-1", errors="replace")
 
     objs: list[bytes] = [
         b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n",
         b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n",
-        b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >> endobj\n",
+        b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 595.28 841.89] /Contents 4 0 R /Resources << /Font << /F1 5 0 R /F2 6 0 R >> >> >> endobj\n",
         f"4 0 obj << /Length {len(stream)} >> stream\n".encode("latin-1") + stream + b"\nendstream endobj\n",
-        b"5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Courier >> endobj\n",
+        b"5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n",
+        b"6 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >> endobj\n",
     ]
     out = bytearray(b"%PDF-1.4\n")
     offsets = [0]

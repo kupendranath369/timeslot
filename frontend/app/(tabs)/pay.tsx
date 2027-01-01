@@ -22,7 +22,9 @@ import {
   DocumentSheet,
   Payslip,
   PayslipSheet,
+  formatInrExact,
   formatPayslipMonthLabel,
+  resolvePayslipDisplay,
 } from "@/src/components/DocSheets";
 import {
   Card,
@@ -167,7 +169,10 @@ export default function Pay() {
                 options={fyOptions}
               />
             )}
-            {filteredSlips.length ? (
+            {filteredSlips.length ? (() => {
+              const latest = filteredSlips[0];
+              const latestDisplay = resolvePayslipDisplay(latest);
+              return (
               <>
                 {/* Aqua Crystal Latest Payslip Summary Card */}
                 <Card
@@ -184,10 +189,11 @@ export default function Pay() {
                       Net Payable
                     </Text>
                     <Text style={{ fontFamily: serifFont, fontSize: 14, fontWeight: "700", color: "#0F766E" }}>
-                      {formatPayslipMonthLabel(filteredSlips[0])}
+                      {latestDisplay.monthLabel}
                     </Text>
                   </View>
                   <Text
+                    testID="payslips-summary-net"
                     style={{
                       fontFamily: serifFont,
                       fontSize: 34,
@@ -196,28 +202,42 @@ export default function Pay() {
                       fontVariant: ["tabular-nums"],
                     }}
                   >
-                    {inr(Number(filteredSlips[0].net_pay ?? 0))}
+                    {formatInrExact(latestDisplay.netPay)}
                   </Text>
+                  {!latestDisplay.financialDataComplete && (
+                    <Text
+                      testID="payslips-summary-incomplete"
+                      style={{ fontFamily: serifFont, fontSize: 13, fontWeight: "600", color: "#92400E" }}
+                    >
+                      Financial data incomplete — please contact HR.
+                    </Text>
+                  )}
                   <View style={{ height: 1, backgroundColor: "#B8E4DC", marginVertical: 2 }} />
                   <View style={{ flexDirection: "row", alignItems: "center" }}>
                     <View style={{ flex: 1 }}>
                       <Text style={{ fontFamily: serifFont, fontSize: 13, color: colors.muted }}>Gross Salary</Text>
-                      <Text style={{ fontFamily: serifFont, fontSize: 18, fontWeight: "700", color: colors.onSurface }}>
-                        {inr(Number(filteredSlips[0].gross ?? filteredSlips[0].gross_earnings ?? 0))}
+                      <Text
+                        testID="payslips-summary-gross"
+                        style={{ fontFamily: serifFont, fontSize: 18, fontWeight: "700", color: colors.onSurface }}
+                      >
+                        {formatInrExact(latestDisplay.gross)}
                       </Text>
                     </View>
                     <View style={{ width: 1, height: 34, backgroundColor: "#B8E4DC", marginHorizontal: spacing.md }} />
                     <View style={{ flex: 1 }}>
                       <Text style={{ fontFamily: serifFont, fontSize: 13, color: colors.muted }}>Deductions</Text>
-                      <Text style={{ fontFamily: serifFont, fontSize: 18, fontWeight: "700", color: colors.onSurface }}>
-                        {inr(Number(filteredSlips[0].total_deductions ?? 0))}
+                      <Text
+                        testID="payslips-summary-deductions"
+                        style={{ fontFamily: serifFont, fontSize: 18, fontWeight: "700", color: colors.onSurface }}
+                      >
+                        {formatInrExact(latestDisplay.totalDeductions)}
                       </Text>
                     </View>
                   </View>
                   <View style={{ flexDirection: "row", gap: spacing.sm, marginTop: 4 }}>
                     <Pressable
-                      testID={`payslip-view-primary-${filteredSlips[0].month}`}
-                      onPress={() => setSlip(filteredSlips[0])}
+                      testID={`payslip-view-primary-${latest.month}`}
+                      onPress={() => setSlip(latest)}
                       style={({ pressed }) => ({
                         flex: 1,
                         minHeight: 44,
@@ -238,21 +258,23 @@ export default function Pay() {
                       </Text>
                     </Pressable>
                     <Pressable
-                      testID={`payslip-pdf-primary-${filteredSlips[0].month}`}
+                      testID={`payslip-pdf-primary-${latest.month}`}
+                      disabled={!latestDisplay.financialDataComplete}
                       onPress={async () => {
-                        const url = await buildAuthorizedUrl(`${API_BASE}/payroll/payslips/${filteredSlips[0].id}/pdf`, "hr_report");
+                        if (!latestDisplay.financialDataComplete) return;
+                        const url = await buildAuthorizedUrl(`${API_BASE}/payroll/payslips/${latest.id}/pdf`, "hr_report");
                         if (url) Linking.openURL(url);
                       }}
                       style={({ pressed }) => ({
                         flex: 1,
                         minHeight: 44,
                         borderRadius: 12,
-                        backgroundColor: "#2563EB",
+                        backgroundColor: latestDisplay.financialDataComplete ? "#2563EB" : "#94A3B8",
                         flexDirection: "row",
                         alignItems: "center",
                         justifyContent: "center",
                         gap: 6,
-                        opacity: pressed ? 0.88 : 1,
+                        opacity: !latestDisplay.financialDataComplete ? 0.6 : pressed ? 0.88 : 1,
                       })}
                     >
                       <Ionicons name="download-outline" size={18} color="#FFFFFF" />
@@ -266,7 +288,9 @@ export default function Pay() {
                 <Text style={{ fontFamily: serifFont, fontSize: 20, fontWeight: "700", color: colors.onSurface, marginTop: spacing.xs }}>
                   Monthly Payslips
                 </Text>
-                {filteredSlips.map((p) => (
+                {filteredSlips.map((p) => {
+                  const rowD = resolvePayslipDisplay(p);
+                  return (
                   <Card
                     key={p.id}
                     onPress={() => setSlip(p)}
@@ -281,14 +305,16 @@ export default function Pay() {
                         {formatPayslipMonthLabel(p)}
                       </Text>
                       <Text style={{ fontFamily: serifFont, fontSize: 13, color: colors.muted }}>
-                        Net {inr(Number(p.net_pay ?? 0))} · Gross {inr(Number(p.gross ?? p.gross_earnings ?? 0))}
+                        Net {formatInrExact(rowD.netPay)} · Gross {formatInrExact(rowD.gross)}
                       </Text>
                     </View>
                     <Pressable
                       hitSlop={8}
                       testID={`payslip-pdf-${p.month}`}
+                      disabled={!rowD.financialDataComplete}
                       onPress={async (e) => {
                         e.stopPropagation?.();
+                        if (!rowD.financialDataComplete) return;
                         const url = await buildAuthorizedUrl(`${API_BASE}/payroll/payslips/${p.id}/pdf`, "hr_report");
                         if (url) Linking.openURL(url);
                       }}
@@ -296,15 +322,18 @@ export default function Pay() {
                         paddingHorizontal: 10,
                         paddingVertical: 8,
                         borderRadius: 10,
-                        backgroundColor: "#EFF6FF",
+                        backgroundColor: rowD.financialDataComplete ? "#EFF6FF" : "#F1F5F9",
+                        opacity: rowD.financialDataComplete ? 1 : 0.5,
                       }}
                     >
-                      <Ionicons name="download-outline" size={18} color={colors.brandPrimary} />
+                      <Ionicons name="download-outline" size={18} color={rowD.financialDataComplete ? colors.brandPrimary : colors.muted} />
                     </Pressable>
                   </Card>
-                ))}
+                  );
+                })}
               </>
-            ) : (
+              );
+            })() : (
               <EmptyState
                 icon="wallet-outline"
                 title="No payslips available"

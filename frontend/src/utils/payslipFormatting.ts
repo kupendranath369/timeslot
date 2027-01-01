@@ -18,10 +18,12 @@ export type Payslip = {
   standard_days?: number;
   earnings?: PayslipLineItem[] | Record<string, any>;
   deductions?: PayslipLineItem[] | Record<string, any>;
-  gross?: number;
-  gross_earnings?: number | string;
-  total_deductions?: number | string;
-  net_pay: number | string;
+  gross?: number | null;
+  gross_earnings?: number | string | null;
+  total_deductions?: number | string | null;
+  net_pay?: number | string | null;
+  financial_data_complete?: boolean;
+  missing_financial_fields?: string[];
 };
 
 const MONTH_NAMES = [
@@ -39,9 +41,39 @@ export function formatPayslipMonthLabel(p: Pick<Payslip, "month" | "month_label"
   return String(p.month || "Payslip");
 }
 
-function toNum(v: any): number {
+export function formatFinancialYear(ym: string | undefined | null): string {
+  const m = /^(\d{4})-(\d{2})/.exec(String(ym || ""));
+  if (!m) return "FY —";
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const startYr = month >= 4 ? year : year - 1;
+  return `FY ${startYr}-${String(startYr + 1).slice(-2)}`;
+}
+
+/**
+ * Parse an optional monetary value while strictly distinguishing legitimate zero (0 / "0.00")
+ * from missing or invalid values (undefined / null / "" / NaN -> null).
+ */
+export function parseOptionalAmount(v: any): number | null {
+  if (v === undefined || v === null || typeof v === "boolean") return null;
+  if (typeof v === "string" && !v.trim()) return null;
   const n = Number(v);
-  return Number.isFinite(n) ? n : 0;
+  if (!Number.isFinite(n)) return null;
+  return Math.round(n * 100) / 100;
+}
+
+/**
+ * Format an authoritative monetary amount using Indian digit grouping with exactly 2 decimal places.
+ * Never silently represents a missing (null) value as ₹0.00.
+ */
+export function formatInrExact(v: number | null | undefined): string {
+  if (v === null || v === undefined || !Number.isFinite(v)) return "Unavailable";
+  const neg = v < 0;
+  const [intPart, decPart] = Math.abs(v).toFixed(2).split(".");
+  const last3 = intPart.slice(-3);
+  const rest = intPart.slice(0, -3).replace(/\B(?=(\d{2})+(?!\d))/g, ",");
+  const grouped = rest ? `${rest},${last3}` : last3;
+  return `${neg ? "-" : ""}₹${grouped}.${decPart}`;
 }
 
 export function normalizeLineItems(
@@ -49,9 +81,13 @@ export function normalizeLineItems(
   kind: "earnings" | "deductions",
 ): PayslipLineItem[] {
   if (Array.isArray(raw)) {
-    return raw
-      .filter((x) => x && typeof x === "object")
-      .map((x) => ({ label: String(x.label ?? "Item"), amount: toNum(x.amount) }));
+    const out: PayslipLineItem[] = [];
+    for (const x of raw) {
+      if (!x || typeof x !== "object") continue;
+      const amt = parseOptionalAmount(x.amount);
+      if (amt !== null) out.push({ label: String(x.label ?? "Item"), amount: amt });
+    }
+    return out;
   }
   if (!raw || typeof raw !== "object") return [];
   const items: PayslipLineItem[] = [];
@@ -67,16 +103,19 @@ export function normalizeLineItems(
       ["incentives", "Incentives"],
     ];
     for (const [k, label] of map) {
-      const val = toNum(raw[k]);
-      if (val > 0 || k === "basic") items.push({ label, amount: val });
+      const val = parseOptionalAmount(raw[k]);
+      if (val !== null && (val > 0 || k === "basic")) items.push({ label, amount: val });
     }
     if (Array.isArray(raw.additional_allowances) && raw.additional_allowances.length > 0) {
       for (const al of raw.additional_allowances) {
-        const val = toNum(al?.amount);
-        if (val > 0) items.push({ label: String(al?.name || "Additional Allowance"), amount: val });
+        const val = parseOptionalAmount(al?.amount);
+        if (val !== null && val > 0) items.push({ label: String(al?.name || "Additional Allowance"), amount: val });
       }
-    } else if (toNum(raw.additional_allowances_total) > 0) {
-      items.push({ label: "Additional Allowances", amount: toNum(raw.additional_allowances_total) });
+    } else {
+      const addTot = parseOptionalAmount(raw.additional_allowances_total);
+      if (addTot !== null && addTot > 0) {
+        items.push({ label: "Additional Allowances", amount: addTot });
+      }
     }
     return items;
   }
@@ -90,23 +129,33 @@ export function normalizeLineItems(
     ["other_deductions", "Other Deductions"],
   ];
   for (const [k, label] of dMap) {
-    const val = toNum(raw[k]);
-    if (val > 0) items.push({ label, amount: val });
+    const val = parseOptionalAmount(raw[k]);
+    if (val !== null && val > 0) items.push({ label, amount: val });
   }
   return items;
 }
 
 export function resolvePayslipDisplay(p: Payslip) {
   const monthLabel = formatPayslipMonthLabel(p);
+  const financialYear = formatFinancialYear(p.month);
   const earnings = normalizeLineItems(p.earnings, "earnings");
   const deductions = normalizeLineItems(p.deductions, "deductions");
-  const gross = toNum(p.gross ?? p.gross_earnings ?? 0);
-  const totalDeductions = toNum(p.total_deductions ?? 0);
-  const netPay = toNum(p.net_pay ?? 0);
+  const gross = parseOptionalAmount(p.gross !== undefined ? p.gross : p.gross_earnings);
+  const totalDeductions = parseOptionalAmount(p.total_deductions);
+  const netPay = parseOptionalAmount(p.net_pay);
+
+  const missingFinancialFields: string[] = [];
+  if (gross === null) missingFinancialFields.push("gross_earnings");
+  if (totalDeductions === null) missingFinancialFields.push("total_deductions");
+  if (netPay === null) missingFinancialFields.push("net_pay");
+  const financialDataComplete =
+    p.financial_data_complete === false ? false : missingFinancialFields.length === 0;
+
   const paidDays = p.paid_days ?? p.payable_days ?? 0;
   const totalDays = p.total_days ?? p.standard_days ?? 30;
   return {
     monthLabel,
+    financialYear,
     orgName: p.organisation_name || "Clock-In",
     employeeName: p.employee_name || "Employee",
     employeeCode: p.employee_code || "EMP",
@@ -122,6 +171,11 @@ export function resolvePayslipDisplay(p: Payslip) {
     gross,
     totalDeductions,
     netPay,
+    financialDataComplete,
+    missingFinancialFields:
+      Array.isArray(p.missing_financial_fields) && p.missing_financial_fields.length > 0
+        ? p.missing_financial_fields
+        : missingFinancialFields,
   };
 }
 
