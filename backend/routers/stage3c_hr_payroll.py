@@ -2146,6 +2146,11 @@ async def approve_payroll_run(run_id: str, user: dict = Depends(require_roles("o
         raise HTTPException(404, "Payroll run not found")
     if run.get("locked"):
         raise HTTPException(409, "Payroll run is already locked")
+    if run.get("status") != "draft":
+        raise HTTPException(
+            409,
+            f"Payroll run for {run['month']} is already {run.get('status') or 'processed'} and cannot be approved again.",
+        )
     if run.get("stale_draft") is True and not run.get("published"):
         reason_lbl = (run.get("stale_reason") or "underlying payroll data changed").replace("_", " ")
         raise HTTPException(
@@ -2164,6 +2169,7 @@ async def approve_payroll_run(run_id: str, user: dict = Depends(require_roles("o
     cond: dict[str, Any] = {
         "id": run_id,
         "org_id": oid,
+        "status": "draft",
         "locked": {"$ne": True},
         "stale_draft": {"$ne": True},
     }
@@ -2193,7 +2199,9 @@ async def publish_payroll_run(
     run = await db.payroll_runs.find_one({"id": run_id, "org_id": oid}, NO_ID)
     if not run:
         raise HTTPException(404, "Payroll run not found")
-    if run.get("status") not in ("approved", "published"):
+    if run.get("published") or run.get("status") == "published":
+        raise HTTPException(409, f"Payroll run for {run['month']} is already published.")
+    if run.get("status") != "approved":
         raise HTTPException(400, "Payroll run must be approved before publication")
     if run.get("stale_draft") is True and not run.get("published"):
         reason_lbl = (run.get("stale_reason") or "underlying payroll data changed").replace("_", " ")
@@ -2275,7 +2283,8 @@ async def publish_payroll_run(
     pub_cond: dict[str, Any] = {
         "id": run_id,
         "org_id": oid,
-        "status": {"$in": ["approved", "published"]},
+        "status": "approved",
+        "published": {"$ne": True},
         "stale_draft": {"$ne": True},
         "unconfigured_employees_count": {"$in": [0, None]},
     }
@@ -2309,7 +2318,7 @@ async def publish_payroll_run(
     if not pub_updated:
         raise HTTPException(
             409,
-            "Payroll run became stale due to a concurrent approval or policy update. Regenerate and re-approve before publishing.",
+            "Payroll run was already published or changed concurrently. Refresh and verify payroll status before retrying.",
         )
     await db.payslips.update_many(
         {"org_id": oid, "run_id": run_id},
