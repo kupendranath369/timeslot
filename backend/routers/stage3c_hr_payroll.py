@@ -1253,6 +1253,41 @@ async def list_salary_structures(
     }
 
 
+def _resolve_salary_predecessor(
+    revisions: list[dict[str, Any]],
+    current_struct: Optional[dict[str, Any]],
+    proposed_effective_from: str,
+) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]], Optional[dict[str, Any]]]:
+    """
+    Resolve effective-date-aware predecessor for a proposed salary revision.
+    Returns (comparison_doc, same_date_doc, prior_doc).
+    - Never blindly relies on today's active salary, insertion order, or furthest future revision.
+    - Includes scheduled future revisions whose effective_from < proposed_effective_from.
+    - Excludes revisions whose effective_from > proposed_effective_from.
+    - Keeps same-date revisions separate for same-date duplicate/replacement handling.
+    """
+    candidates: list[dict[str, Any]] = []
+    for rv in revisions or []:
+        if rv and rv.get("effective_from") and ("basic" in rv or rv.get("fixed_monthly_gross") is not None or rv.get("new_gross") is not None):
+            candidates.append(rv)
+    if current_struct and current_struct.get("effective_from"):
+        candidates.append(current_struct)
+
+    def _sort_key(doc: dict[str, Any]) -> tuple[str, str, int]:
+        eff = str(doc.get("effective_from") or "")
+        ts = str(doc.get("created_at") or doc.get("updated_at") or "")
+        ver = int(doc.get("version") or 0)
+        return (eff, ts, ver)
+
+    same_date_candidates = [c for c in candidates if str(c.get("effective_from") or "") == proposed_effective_from]
+    prior_candidates = [c for c in candidates if str(c.get("effective_from") or "") < proposed_effective_from]
+
+    same_date_doc = max(same_date_candidates, key=_sort_key) if same_date_candidates else None
+    prior_doc = max(prior_candidates, key=_sort_key) if prior_candidates else None
+    comparison_doc = same_date_doc if same_date_doc is not None else prior_doc
+    return comparison_doc, same_date_doc, prior_doc
+
+
 @router.put("/payroll/structures/{emp_id}")
 async def upsert_salary_structure(
     emp_id: str,
@@ -1347,28 +1382,25 @@ async def upsert_salary_structure(
         and str(prev.get("effective_from") or "") <= today_iso
         and body.effective_from > today_iso
     )
+    is_historical_backfill = (
+        prev is not None
+        and str(prev.get("effective_from") or "") > body.effective_from
+    )
 
-    # Canonical exact-duplicate detection (including scheduled future revisions & reordered equivalent allowances)
+    # Load all employee revisions (org-scoped) for chronological effective-date predecessor resolution
+    all_emp_revs = await db.salary_revisions.find(
+        {"org_id": oid, "user_id": emp_id},
+        NO_ID,
+    ).to_list(200)
+
+    comparison_doc, same_date_doc, prior_doc = _resolve_salary_predecessor(
+        all_emp_revs, prev, body.effective_from
+    )
+
+    # Canonical exact-duplicate detection against the authoritative effective-date reference
     new_snap = _canonical_salary_snapshot(normalized_fields)
-    ref_doc = prev
-    if is_future_revision:
-        existing_future = await db.salary_revisions.find_one(
-            {"org_id": oid, "user_id": emp_id, "effective_from": body.effective_from},
-            NO_ID,
-            sort=[("created_at", -1)],
-        )
-        if existing_future and "basic" in existing_future:
-            ref_doc = existing_future
-    elif prev is not None and str(prev.get("effective_from") or "") != body.effective_from:
-        existing_same_eff = await db.salary_revisions.find_one(
-            {"org_id": oid, "user_id": emp_id, "effective_from": body.effective_from},
-            NO_ID,
-            sort=[("created_at", -1)],
-        )
-        if existing_same_eff and "basic" in existing_same_eff:
-            ref_doc = existing_same_eff
-
-    if ref_doc is not None:
+    ref_doc = comparison_doc
+    if ref_doc is not None and "basic" in ref_doc:
         ref_snap = _canonical_salary_snapshot(ref_doc)
         changed_fields = _diff_salary_snapshots(ref_snap, new_snap)
         if not changed_fields:
@@ -1379,24 +1411,37 @@ async def upsert_salary_structure(
     else:
         changed_fields = sorted(new_snap.keys())
 
-    if is_future_revision:
-        # Preserve the currently active structure in salary_structures while scheduling the future revision
+    if is_future_revision or is_historical_backfill:
+        # Preserve the currently active structure in salary_structures while scheduling a future revision
+        # or recording an earlier historical revision without clobbering today's active salary.
         fut_match: dict[str, Any] = {"org_id": oid, "user_id": emp_id}
         if "version" in prev:
             fut_match["version"] = prev["version"]
         else:
             fut_match["version"] = {"$exists": False}
+
+        set_fields: dict[str, Any] = {
+            "version": next_version,
+            "updated_by": user["id"],
+            "updated_at": ts,
+        }
+        if is_future_revision:
+            # Track the earliest upcoming future revision chronologically (> today_iso)
+            upcoming_all = [
+                r for r in all_emp_revs
+                if str(r.get("effective_from") or "") > today_iso
+                and str(r.get("effective_from") or "") != body.effective_from
+            ]
+            upcoming_all.append({"effective_from": body.effective_from, "new_gross": str(gross)})
+            earliest_fut = min(upcoming_all, key=lambda r: str(r.get("effective_from") or ""))
+            set_fields["next_revision_effective_from"] = earliest_fut["effective_from"]
+            set_fields["next_revision_gross"] = str(
+                earliest_fut.get("new_gross") or earliest_fut.get("fixed_monthly_gross") or gross
+            )
+
         updated_doc = await db.salary_structures.find_one_and_update(
             fut_match,
-            {
-                "$set": {
-                    "version": next_version,
-                    "next_revision_effective_from": body.effective_from,
-                    "next_revision_gross": str(gross),
-                    "updated_by": user["id"],
-                    "updated_at": ts,
-                }
-            },
+            {"$set": set_fields},
             projection=NO_ID,
             return_document=ReturnDocument.AFTER,
         )
@@ -1436,15 +1481,22 @@ async def upsert_salary_structure(
             doc = replaced
         await db.users.update_one({"id": emp_id, "org_id": oid}, {"$set": {"monthly_gross": float(gross)}})
 
-    # Record immutable salary revision snapshot with classification (initial/increment/decrement/structural_revision) & changed_fields
-    prev_gross_dec = D(prev.get("fixed_monthly_gross")) if prev and prev.get("fixed_monthly_gross") is not None else None
+    # Record immutable salary revision snapshot using effective-date chronological predecessor
+    comp_gross_raw = None
+    if comparison_doc is not None:
+        if comparison_doc.get("fixed_monthly_gross") is not None:
+            comp_gross_raw = comparison_doc.get("fixed_monthly_gross")
+        elif comparison_doc.get("new_gross") is not None:
+            comp_gross_raw = comparison_doc.get("new_gross")
+    prev_gross_dec = D(comp_gross_raw) if comp_gross_raw is not None else None
+    prev_eff_from = comparison_doc.get("effective_from") if comparison_doc is not None else None
     inc_amt_str = str(money(gross - prev_gross_dec)) if prev_gross_dec is not None else None
     inc_pct_str = (
         str(money(((gross - prev_gross_dec) / prev_gross_dec) * D(100)))
         if (prev_gross_dec is not None and prev_gross_dec > Decimal("0.00"))
         else None
     )
-    if prev is None:
+    if comparison_doc is None:
         change_type = "initial"
     elif prev_gross_dec is not None and gross > prev_gross_dec:
         change_type = "increment"
@@ -1459,6 +1511,7 @@ async def upsert_salary_structure(
         "user_id": emp_id,
         **normalized_fields,
         "previous_gross": str(money(prev_gross_dec)) if prev_gross_dec is not None else None,
+        "previous_effective_from": prev_eff_from,
         "new_gross": str(gross),
         "increment_amount": inc_amt_str,
         "increment_pct": inc_pct_str,
@@ -1493,13 +1546,21 @@ async def upsert_salary_structure(
         "upsert_salary_structure",
         "salary_structure",
         emp_id,
-        before={"fixed_monthly_gross": prev.get("fixed_monthly_gross"), "effective_from": prev.get("effective_from")} if prev else None,
+        before=(
+            {"fixed_monthly_gross": str(money(prev_gross_dec)), "effective_from": prev_eff_from}
+            if comparison_doc is not None and prev_gross_dec is not None
+            else None
+        ),
         after={
             "fixed_monthly_gross": str(gross),
             "effective_from": body.effective_from,
             "version": next_version,
             "change_type": change_type,
             "changed_fields": changed_fields,
+            "previous_gross": str(money(prev_gross_dec)) if prev_gross_dec is not None else None,
+            "previous_effective_from": prev_eff_from,
+            "increment_amount": inc_amt_str,
+            "increment_pct": inc_pct_str,
             "future_scheduled": is_future_revision,
             "stale_drafts_flagged": stale_count,
         },
@@ -1507,6 +1568,10 @@ async def upsert_salary_structure(
     return {
         **doc,
         "revision_id": rev_doc["id"],
+        "previous_gross": str(money(prev_gross_dec)) if prev_gross_dec is not None else None,
+        "previous_effective_from": prev_eff_from,
+        "increment_amount": inc_amt_str,
+        "increment_pct": inc_pct_str,
         "change_type": change_type,
         "changed_fields": changed_fields,
         "future_scheduled": is_future_revision,
@@ -1524,7 +1589,9 @@ async def get_salary_structure(emp_id: str, user: dict = Depends(current_user)):
     if not emp:
         raise HTTPException(404, "Employee not found in your organisation")
     st = await db.salary_structures.find_one({"org_id": oid, "user_id": emp_id}, NO_ID)
-    revs = await db.salary_revisions.find({"org_id": oid, "user_id": emp_id}, NO_ID).sort([("effective_from", -1), ("created_at", -1)]).to_list(50)
+    revs = await db.salary_revisions.find({"org_id": oid, "user_id": emp_id}, NO_ID).sort([("effective_from", -1), ("created_at", -1)]).to_list(100)
+    org = await db.organisations.find_one({"id": oid}, NO_ID) or {}
+    proration_policy = normalize_proration_policy(org.get("payroll_proration_policy"))
     today_iso = now_utc().date().isoformat()
     upcoming = [r for r in revs if str(r.get("effective_from") or "") > today_iso]
     return {
@@ -1540,6 +1607,7 @@ async def get_salary_structure(emp_id: str, user: dict = Depends(current_user)):
         "latest_revision": revs[0] if revs else None,
         "upcoming_revisions": upcoming,
         "revisions": revs,
+        "proration_policy": proration_policy,
     }
 
 

@@ -13,13 +13,15 @@ import {
   applyBreakupTemplateToGross,
   classifySalaryChange,
   computeAnnualisedGrossPaise,
+  computeChangedSalaryFields,
   computeDraftMonthlyGrossPaise,
   formatINR,
   hasMeaningfulSalaryChanges,
   hydrateDraftFromStructure,
+  isMidMonthEffectiveDate,
   isSalaryDraftDirty,
   paiseToDecimalString,
-  parseMoneyToPaise,
+  resolveEffectivePredecessor,
   validateSalaryDraft,
 } from "../utils/salaryFormatting";
 
@@ -119,14 +121,29 @@ export function SalaryStructureCard({ employees, allowed, toast }: Props) {
     });
   };
 
+  const revisions: any[] = dataReady ? salStructQ.data?.revisions ?? [] : [];
+  const predecessorInfo = dataReady
+    ? resolveEffectivePredecessor(revisions, salStructQ.data?.structure ?? null, draft.effective_from)
+    : {
+        predecessor: null,
+        sameDateRevision: null,
+        priorRevision: null,
+        isSameDateConflict: false,
+        predecessorGrossPaise: null,
+        predecessorEffectiveFrom: null,
+      };
+  const duplicateCompareDraft =
+    predecessorInfo.sameDateRevision
+      ? hydrateDraftFromStructure(predecessorInfo.sameDateRevision, todayIso)
+      : baseline;
+
   const isDirty = useMemo(
     () => dataReady && isSalaryDraftDirty(draft, baseline),
     [dataReady, draft, baseline],
   );
-  const hasMeaningfulChanges = useMemo(
-    () => (dataReady ? (!isConfigured || hasMeaningfulSalaryChanges(draft, baseline)) : false),
-    [dataReady, isConfigured, draft, baseline],
-  );
+  const hasMeaningfulChanges = dataReady
+    ? !isConfigured || hasMeaningfulSalaryChanges(draft, duplicateCompareDraft)
+    : false;
 
   const selectedEmp = useMemo(
     () => employees.find((e) => e.id === selectedEmpId) ?? null,
@@ -299,12 +316,28 @@ export function SalaryStructureCard({ employees, allowed, toast }: Props) {
   const liveAnnualisedGrossPaise =
     liveMonthlyGrossPaise !== null ? computeAnnualisedGrossPaise(liveMonthlyGrossPaise) : null;
 
-  const prevGrossRaw = salStructQ.data?.structure?.fixed_monthly_gross;
-  const prevGrossPaise = isConfigured && prevGrossRaw ? parseMoneyToPaise(prevGrossRaw) : null;
+  const prevGrossPaise = predecessorInfo.predecessorGrossPaise;
   const prevAnnualisedPaise = prevGrossPaise !== null ? computeAnnualisedGrossPaise(prevGrossPaise) : null;
-  const changeInfo = classifySalaryChange(isConfigured, prevGrossPaise, liveMonthlyGrossPaise);
+  const annualDiffPaise =
+    prevAnnualisedPaise !== null && liveAnnualisedGrossPaise !== null
+      ? liveAnnualisedGrossPaise - prevAnnualisedPaise
+      : null;
+  const changeInfo = classifySalaryChange(
+    predecessorInfo.predecessor !== null,
+    prevGrossPaise,
+    liveMonthlyGrossPaise,
+  );
+  const changedComponentLabels = computeChangedSalaryFields(draft, predecessorInfo.predecessor);
+  const isMidMonthRevision = isMidMonthEffectiveDate(draft.effective_from);
+  const prorationPolicy = dataReady ? salStructQ.data?.proration_policy ?? null : null;
+  const prorationMethodLabel =
+    prorationPolicy?.proration_method === "working_days"
+      ? "Working Days"
+      : prorationPolicy?.proration_method === "fixed_divisor"
+        ? `Fixed Divisor (${prorationPolicy?.fixed_divisor_days ?? 30} days)`
+        : "Calendar Days";
+  const midMonthPolicyConfirmed = Boolean(prorationPolicy?.mid_month_revision_confirmed);
 
-  const revisions: any[] = dataReady ? salStructQ.data?.revisions ?? [] : [];
   const visibleRevisions = showAllHistory ? revisions : revisions.slice(0, 6);
   const upcomingRevisions: any[] = dataReady ? salStructQ.data?.upcoming_revisions ?? [] : [];
   const selectedDashboardMeta = summaryByEmpId[selectedEmpId];
@@ -888,31 +921,83 @@ export function SalaryStructureCard({ employees, allowed, toast }: Props) {
               <T variant="caption" color="onSurface" style={{ fontWeight: "600" }}>
                 {salStructQ.data?.employee_name} ({salStructQ.data?.employee_code}) · {salStructQ.data?.department} · {salStructQ.data?.designation}
               </T>
-              <T variant="caption" color="onSurfaceSecondary">
-                Effective From: {draft.effective_from} · Reason: {draft.revision_reason.trim() || "Salary structure update"}
+              <T variant="caption" color="onSurfaceSecondary" testID="confirm-prev-effective-date">
+                {predecessorInfo.predecessorEffectiveFrom
+                  ? `Previous Applicable Salary: ${prevGrossPaise !== null ? formatINR(paiseToDecimalString(prevGrossPaise)) : "—"} (effective ${predecessorInfo.predecessorEffectiveFrom})`
+                  : "Previous Applicable Salary: None (Initial Assignment)"}
               </T>
+              <T variant="caption" color="onSurfaceSecondary" testID="confirm-proposed-effective-date">
+                Proposed Effective From: {draft.effective_from} · Reason: {draft.revision_reason.trim() || "Salary structure update"}
+              </T>
+
+              {predecessorInfo.isSameDateConflict && (
+                <View
+                  testID="confirm-same-date-notice"
+                  style={[styles.warnBox, { backgroundColor: colors.warningSoft, borderColor: colors.warning }]}
+                >
+                  <T variant="caption" color="warning" style={{ fontWeight: "600" }}>
+                    Same-date revision notice: An existing salary revision already starts on {draft.effective_from}. Saving will supersede that date&apos;s structure.
+                  </T>
+                </View>
+              )}
+
+              {isMidMonthRevision && (
+                <View
+                  testID="confirm-mid-month-proration-box"
+                  style={[
+                    styles.warnBox,
+                    {
+                      backgroundColor: midMonthPolicyConfirmed ? colors.surface : colors.warningSoft,
+                      borderColor: midMonthPolicyConfirmed ? colors.border : colors.warning,
+                    },
+                  ]}
+                >
+                  <T
+                    variant="caption"
+                    color={midMonthPolicyConfirmed ? "onSurface" : "warning"}
+                    style={{ fontWeight: "600" }}
+                  >
+                    Mid-Month Revision ({draft.effective_from}) · Proration Method: {prorationMethodLabel} · Policy:{" "}
+                    {midMonthPolicyConfirmed ? "Confirmed" : "Unconfirmed"}
+                  </T>
+                  {!midMonthPolicyConfirmed && (
+                    <T variant="caption" color="warning">
+                      Warning: Mid-month proration policy is not yet confirmed. Confirm the proration policy under Payroll Reconciliation before approving payroll for this month.
+                    </T>
+                  )}
+                </View>
+              )}
 
               <View style={styles.metricsGrid}>
                 <View style={[styles.metricBox, { backgroundColor: colors.surface }]}>
                   <T variant="caption" color="muted">Monthly Gross</T>
-                  <T variant="bodyMedium" color="brandPrimary">
+                  <T variant="bodyMedium" color="brandPrimary" testID="confirm-monthly-gross">
                     {prevGrossPaise !== null ? `${formatINR(paiseToDecimalString(prevGrossPaise))} → ` : ""}
                     {liveMonthlyGrossPaise !== null ? formatINR(paiseToDecimalString(liveMonthlyGrossPaise)) : "—"}
                   </T>
                   {changeInfo.diffPaise !== null && (
-                    <T variant="caption" color={changeInfo.diffPaise >= 0 ? "success" : "warning"}>
+                    <T variant="caption" color={changeInfo.diffPaise >= 0 ? "success" : "warning"} testID="confirm-monthly-diff">
                       Δ {changeInfo.diffPaise >= 0 ? "+" : ""}{formatINR(paiseToDecimalString(changeInfo.diffPaise))} ({changeInfo.pctLabel})
                     </T>
                   )}
                 </View>
                 <View style={[styles.metricBox, { backgroundColor: colors.surface }]}>
                   <T variant="caption" color="muted">Annualised Gross (not CTC)</T>
-                  <T variant="bodyMedium" color="onSurface">
+                  <T variant="bodyMedium" color="onSurface" testID="confirm-annual-gross">
                     {prevAnnualisedPaise !== null ? `${formatINR(paiseToDecimalString(prevAnnualisedPaise))} → ` : ""}
                     {liveAnnualisedGrossPaise !== null ? formatINR(paiseToDecimalString(liveAnnualisedGrossPaise)) : "—"}
                   </T>
+                  {annualDiffPaise !== null && (
+                    <T variant="caption" color={annualDiffPaise >= 0 ? "success" : "warning"} testID="confirm-annual-diff">
+                      Δ {annualDiffPaise >= 0 ? "+" : ""}{formatINR(paiseToDecimalString(annualDiffPaise))} / yr
+                    </T>
+                  )}
                 </View>
               </View>
+
+              <T variant="caption" color="onSurface" testID="confirm-changed-components">
+                Changed Components: {changedComponentLabels.length > 0 ? changedComponentLabels.join(", ") : "None"}
+              </T>
 
               <T variant="caption" color="onSurface">
                 Components: Basic {formatINR(draft.basic || 0)} · HRA {formatINR(draft.hra || 0)} · DA {formatINR(draft.da || 0)} · Special {formatINR(draft.special_allowance || 0)}
@@ -1096,6 +1181,7 @@ const styles = StyleSheet.create({
   colAct: { width: 135 },
   banner: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: spacing.sm, padding: spacing.md, borderRadius: radius.md, borderWidth: 1 },
   confirmPanel: { gap: spacing.sm, padding: spacing.md, borderRadius: radius.md, borderWidth: 1 },
+  warnBox: { gap: 4, padding: spacing.sm, borderRadius: radius.sm, borderWidth: 1 },
   loadingBox: { flexDirection: "row", alignItems: "center", gap: spacing.sm, paddingVertical: spacing.lg, justifyContent: "center" },
   notConfiguredBox: { alignItems: "center", gap: spacing.sm, padding: spacing.lg, borderRadius: radius.md, borderWidth: 1 },
   summaryPanel: { padding: spacing.md, borderRadius: radius.md, borderWidth: 1, gap: spacing.sm },

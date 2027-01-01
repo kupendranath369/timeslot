@@ -224,6 +224,117 @@ export interface SalaryChangeClassification {
   pctLabel: string;
 }
 
+export interface EffectivePredecessorResult {
+  predecessor: any | null;
+  sameDateRevision: any | null;
+  priorRevision: any | null;
+  isSameDateConflict: boolean;
+  predecessorGrossPaise: number | null;
+  predecessorEffectiveFrom: string | null;
+}
+
+function revisionChronologyCompare(a: any, b: any): number {
+  const effA = String(a?.effective_from || "");
+  const effB = String(b?.effective_from || "");
+  if (effA !== effB) return effA < effB ? -1 : 1;
+  const tsA = String(a?.created_at || a?.updated_at || "");
+  const tsB = String(b?.created_at || b?.updated_at || "");
+  if (tsA !== tsB) return tsA < tsB ? -1 : 1;
+  return Number(a?.version || 0) - Number(b?.version || 0);
+}
+
+/**
+ * Resolve the effective-date-aware predecessor for a proposed salary revision.
+ * Mirrors backend _resolve_salary_predecessor:
+ * - Includes scheduled future revisions whose effective_from < proposedEffectiveFrom.
+ * - Excludes revisions whose effective_from > proposedEffectiveFrom.
+ * - Handles unsorted revision history deterministically.
+ * - Keeps exact same-date revisions separate for same-date conflict/duplicate checks.
+ */
+export function resolveEffectivePredecessor(
+  revisions: any[],
+  currentStructure: any | null,
+  proposedEffectiveFrom: string,
+): EffectivePredecessorResult {
+  const proposed = (proposedEffectiveFrom || "").trim();
+  const candidates: any[] = [];
+  for (const r of revisions || []) {
+    if (r && r.effective_from && (r.basic !== undefined || r.fixed_monthly_gross != null || r.new_gross != null)) {
+      candidates.push(r);
+    }
+  }
+  if (currentStructure && currentStructure.effective_from) {
+    candidates.push(currentStructure);
+  }
+
+  const sameDateList = proposed
+    ? candidates.filter((c) => String(c.effective_from) === proposed)
+    : [];
+  const priorList = proposed
+    ? candidates.filter((c) => String(c.effective_from) < proposed)
+    : [];
+
+  sameDateList.sort(revisionChronologyCompare);
+  priorList.sort(revisionChronologyCompare);
+
+  const sameDateRevision = sameDateList.length > 0 ? sameDateList[sameDateList.length - 1] : null;
+  const priorRevision = priorList.length > 0 ? priorList[priorList.length - 1] : null;
+  const predecessor = sameDateRevision ?? priorRevision;
+
+  let predecessorGrossPaise: number | null = null;
+  if (predecessor) {
+    const rawGross =
+      predecessor.fixed_monthly_gross !== undefined && predecessor.fixed_monthly_gross !== null
+        ? predecessor.fixed_monthly_gross
+        : predecessor.new_gross;
+    if (rawGross !== undefined && rawGross !== null) {
+      predecessorGrossPaise = parseMoneyToPaise(rawGross);
+    }
+  }
+
+  return {
+    predecessor,
+    sameDateRevision,
+    priorRevision,
+    isSameDateConflict: Boolean(sameDateRevision),
+    predecessorGrossPaise,
+    predecessorEffectiveFrom: predecessor ? String(predecessor.effective_from) : null,
+  };
+}
+
+export function isMidMonthEffectiveDate(effectiveFrom: string): boolean {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec((effectiveFrom || "").trim());
+  if (!m) return false;
+  const day = Number(m[3]);
+  return Number.isInteger(day) && day > 1 && day <= 31;
+}
+
+export function computeChangedSalaryFields(current: SalaryFormDraft, predecessor: any | null): string[] {
+  if (!predecessor) return ["Initial salary structure"];
+  const base = hydrateDraftFromStructure(predecessor, current.effective_from);
+  const changed: string[] = [];
+  if (normalizeMoneyKey(current.basic) !== normalizeMoneyKey(base.basic)) changed.push("Basic");
+  if (normalizeMoneyKey(current.hra) !== normalizeMoneyKey(base.hra)) changed.push("HRA");
+  if (normalizeMoneyKey(current.da) !== normalizeMoneyKey(base.da)) changed.push("DA");
+  if (normalizeMoneyKey(current.special_allowance) !== normalizeMoneyKey(base.special_allowance)) {
+    changed.push("Special Allowance");
+  }
+  if (normalizeMoneyKey(current.other_earnings) !== normalizeMoneyKey(base.other_earnings)) {
+    changed.push("Other Earnings");
+  }
+  if (
+    normalizeAllowancesCanonical(current.additional_allowances) !==
+    normalizeAllowancesCanonical(base.additional_allowances)
+  ) {
+    changed.push("Additional Allowances");
+  }
+  if (current.epf_applicable !== base.epf_applicable) changed.push("EPF");
+  if (current.esi_applicable !== base.esi_applicable) changed.push("ESI");
+  if (current.pt_applicable !== base.pt_applicable) changed.push("PT");
+  if (current.effective_from.trim() !== base.effective_from.trim()) changed.push("Effective Date");
+  return changed;
+}
+
 export function classifySalaryChange(
   isConfigured: boolean,
   prevGrossPaise: number | null,
